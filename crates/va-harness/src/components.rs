@@ -363,13 +363,73 @@ impl HarnessLayers {
     /// yields the pristine base. A present overlay that is a
     /// symlink, not a regular file, oversize, or unreadable
     /// refuses naming it: silently falling back to pristine
-    /// would lie about which prompt the model receives.
+    /// would lie about which prompt the model receives. A
+    /// `.md` file naming no surface refuses the same way
+    /// (ADR-397): the directory is dedicated overlay state, so
+    /// a typo'd surface name states custom rules that would
+    /// otherwise never bind beside a pristine report. The
+    /// removed `c6_skills`/`c8_plugins` files stay ignored
+    /// (ADR-077), and a non-markdown stray states no overlay.
     pub fn load_with_overlays(root: &Path, task_id: &str) -> Result<Self, String> {
         validate_task_id(task_id)?;
         let mut layers = Self::base();
         let dir = refuse_symlinked_overlay_chain(root, task_id)?;
         if !dir.exists() {
             return Ok(layers);
+        }
+        // ADR-397: judge every stated overlay file, not only
+        // the six names the loader probes. The scan is bounded
+        // like the other registry scans: a dedicated directory
+        // holding more entries than this is not overlay state
+        // this loader can judge whole.
+        const OVERLAY_DIR_MAX_ENTRIES: usize = 1_024;
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("overlay directory {}: {e}", dir.display()))?;
+        let mut unknown: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > OVERLAY_DIR_MAX_ENTRIES {
+                return Err(format!(
+                    "overlay directory {} holds more than {OVERLAY_DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as overlay state",
+                    dir.display()
+                ));
+            }
+            let entry = entry.map_err(|e| format!("overlay directory {}: {e}", dir.display()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".md") else {
+                continue;
+            };
+            if SURFACE_IDS.contains(&stem) || matches!(stem, "c6_skills" | "c8_plugins") {
+                continue;
+            }
+            unknown.push(name);
+        }
+        if !unknown.is_empty() {
+            unknown.sort();
+            let shown = unknown
+                .iter()
+                .take(8)
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = if unknown.len() > 8 {
+                format!(" and {} more", unknown.len() - 8)
+            } else {
+                String::new()
+            };
+            return Err(format!(
+                "unknown overlay surface file(s) {shown}{more} in {}; an overlay file must be \
+                 named for one of the six surfaces ({}); rename it to the surface it states \
+                 or remove it, nothing was loaded",
+                dir.display(),
+                SURFACE_IDS
+                    .iter()
+                    .map(|id| format!("{id}.md"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         for id in SURFACE_IDS {
             let path = dir.join(format!("{id}.md"));
@@ -882,6 +942,43 @@ mod tests {
         assert!(HarnessLayers::load_with_overlays(&root, "task-a").is_err());
         assert!(HarnessLayers::save_overlay(&root, "task-a", "c1_system_prompt", "new").is_err());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside secret");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unknown_overlay_surface_file_refuses_instead_of_pristine() {
+        // ADR-397: the overlay directory is dedicated state, so
+        // a `.md` file there states an overlay. A typo'd surface
+        // name used to load as the pristine base, and the audit
+        // surface reported pristine true beside custom rules
+        // that never bound.
+        let root = temp_root("unknown-overlay");
+        let dir = HarnessLayers::overlay_dir(&root, "task-a");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Survivors: a known overlay binds, the removed legacy
+        // surfaces stay ignored (ADR-077), and a non-markdown
+        // stray is not a stated overlay.
+        std::fs::write(dir.join("c4_tool_guidance.md"), "overlay a").unwrap();
+        std::fs::write(dir.join("c6_skills.md"), "legacy").unwrap();
+        std::fs::write(dir.join("c8_plugins.md"), "legacy").unwrap();
+        std::fs::write(dir.join("notes.txt"), "stray").unwrap();
+        let layers = HarnessLayers::load_with_overlays(&root, "task-a").unwrap();
+        assert_eq!(layers.get("c4_tool_guidance").unwrap(), "overlay a");
+        // A typo'd surface name refuses naming the file and the
+        // surfaces that do bind.
+        std::fs::write(dir.join("c1_system_promt.md"), "CUSTOM RULES").unwrap();
+        let err = HarnessLayers::load_with_overlays(&root, "task-a").unwrap_err();
+        assert!(err.contains("c1_system_promt.md"), "error: {err}");
+        assert!(err.contains("c1_system_prompt"), "error: {err}");
+        std::fs::remove_file(dir.join("c1_system_promt.md")).unwrap();
+        // A case variant and a bare unknown name refuse the
+        // same way; neither can bind on any filesystem.
+        for name in ["C1_SYSTEM_PROMPT.md", "custom.md"] {
+            std::fs::write(dir.join(name), "CUSTOM RULES").unwrap();
+            let err = HarnessLayers::load_with_overlays(&root, "task-a").unwrap_err();
+            assert!(err.contains(name), "{name}: {err}");
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1560 tests in the workspace (1558 passing locally; the 2
+**Current status:** 1562 tests in the workspace (1560 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -416,7 +416,7 @@ built on the same native GPUI stack. Its six zones are:
 - a flexible editor with tabs, an 8-character block-hash gutter, Code and Diff
   views, and an inline patch preview;
 - a 180px bottom drawer for pinned compiler Problems, Verify Output, and the
-  Harness² c1..c8 overlays;
+  Harness² six-surface overlays;
 - a 390px assistant panel with collapsible Observe / Think / Patch / Verify /
   Judge rows and an interactive composer;
 - a 24px status bar for mode, language lens, `.ai` lock, branch, DAG spend and
@@ -466,7 +466,7 @@ Chat / Architect remains a hard read-only boundary.
 | `agent` | Agent-facing surface: per-role model map, Router model discovery, structured runs (all with `--json`) |
 | `patch` | Apply a hash-anchored patch by block hash |
 | `blocks` | List block hashes in a file |
-| `harness inspect` | Show the c1..c8 surfaces, per-task overlays, and EXPERIENCE.md lessons |
+| `harness inspect` | Show the six harness surfaces, per-task overlays, and EXPERIENCE.md lessons; an overlay file naming no surface refuses instead of reporting pristine |
 | `computer-use policy` | Print the default Computer Use safety policy (dry-run core) |
 | `computer-use dry-run <plan.json>` | Validate and simulate a Computer Use action batch against the safety policy without touching the OS |
 
@@ -539,8 +539,8 @@ live in `.ai/EXPERIENCE.md`; the trajectory DAG lives in `.ai/session.jsonl`.
 | `judge` | Deterministic gate: slop comments, placeholders, unsafe primitives in production, import-only churn, excessive churn, trailing whitespace, plus language and mode guardrails. One targeted retry, then abort |
 | `sandbox` | Confined command execution with wall-clock timeouts, directory confinement, and bounded output |
 | `tournament` | Multi-branch speculative runner scoring candidates by warnings and line churn, merging the winner into the DAG |
-| `experience` | Harness^2 c1..c8 surfaces with strict reset-to-base, contrastive recovery, and durable `.ai/EXPERIENCE.md` lessons |
-| `components` | The eight modular harness surfaces (`c1..c8`) loaded from `va-core::prompts`, with per-task overlays in `.ai/harness_overlays/<task_id>/` and strict reset-to-base isolation |
+| `experience` | Harness^2 six surfaces with strict reset-to-base, contrastive recovery, and durable `.ai/EXPERIENCE.md` lessons |
+| `components` | The six modular harness surfaces (`c1`..`c5`, `c7`) loaded from `va-core::prompts`, with per-task overlays in `.ai/harness_overlays/<task_id>/` and strict reset-to-base isolation |
 | `recursive` | `Propose -> Probe -> Compose` contrastive loop: zero-overhead fast path, failure/opt-in probing, two-branch DAG fork, and evidence-scored merge |
 | `live_planner` | Real `POST /v1/chat/completions` Boss -> Code -> Verify -> Debug -> Judge loop with Vibe-Link headers and telemetry |
 | `computer_use` | Computer Use action protocol + fail-closed safety policy core: coordinate validation, per-app approval, allowlists, credential/payment takeover, budgets + kill-switch, `DesktopDriver`/`DryRunDriver`, post-action screenshot verification, JSONL audit log (dry-run only, no OS input injection) |

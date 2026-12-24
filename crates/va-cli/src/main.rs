@@ -598,7 +598,8 @@ enum ComputerUseCommand {
 
 #[derive(Subcommand)]
 enum HarnessCommand {
-    /// Show the harness surfaces, active overlays, and EXPERIENCE.md lessons
+    /// Show the six harness surfaces, active overlays, and EXPERIENCE.md lessons;
+    /// an overlay file naming no surface refuses instead of reporting pristine
     Inspect {
         /// Task id whose overlays to load (default: base only)
         #[arg(long)]

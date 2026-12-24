@@ -1,6 +1,6 @@
 //! Token-frugal harness self-improvement (Harness² mechanics).
 //!
-//! The eight modular surfaces live in [`crate::components`]; the contrastive
+//! The six modular surfaces live in [`crate::components`]; the contrastive
 //! `Propose -> Probe -> Compose` loop lives in [`crate::recursive`]. This module
 //! owns the durable, dependency-free pieces they share:
 //!

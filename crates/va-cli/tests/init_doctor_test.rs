@@ -2460,3 +2460,50 @@ fn harness_inspect_refuses_unreadable_or_incoherent_experience() {
     assert!(stdout.contains("EXPERIENCE.md"), "{stdout}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn harness_inspect_refuses_unknown_overlay_surface_file() {
+    // ADR-397: a typo'd overlay file name stated custom rules
+    // that never bound, while harness inspect reported the
+    // pristine base at exit 0. The audit surface refuses
+    // naming the file instead, in both JSON positions and the
+    // human shape; a known overlay still binds.
+    let base = std::env::temp_dir().join(format!(
+        "va-harness-overlay-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir = base.join(".ai/harness_overlays/task1");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Survivor: a known overlay binds and is not pristine.
+    std::fs::write(dir.join("c4_tool_guidance.md"), "CUSTOM GUIDANCE").unwrap();
+    let (code, stdout, stderr) =
+        run_cli_full(&base, &["harness", "inspect", "--task", "task1", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("CUSTOM GUIDANCE"), "{stdout}");
+    assert!(stdout.contains("\"pristine\": false"), "{stdout}");
+    // A typo'd surface file beside it refuses whole.
+    std::fs::write(dir.join("c1_system_promt.md"), "CUSTOM RULES").unwrap();
+    for args in [
+        vec!["harness", "inspect", "--task", "task1", "--json"],
+        vec!["--json", "harness", "inspect", "--task", "task1"],
+        vec!["harness", "inspect", "--task", "task1"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("c1_system_promt.md") || stderr.contains("c1_system_promt.md"),
+            "{args:?}: {stdout} {stderr}"
+        );
+        assert!(!stdout.contains("\"pristine\": true"), "{args:?}: {stdout}");
+        assert!(
+            !stdout.contains("Pristine base: true"),
+            "{args:?}: {stdout}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
