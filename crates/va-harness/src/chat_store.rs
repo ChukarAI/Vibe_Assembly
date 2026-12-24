@@ -1007,6 +1007,18 @@ fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
             path.display()
         )
     })?;
+    // ADR-403: parse before the duplicate census. The
+    // scanner answers true for malformed text by design
+    // (fail-closed) and its contract is text serde already
+    // parsed; running it first named a truncated or
+    // non-JSON line as duplicate keys, a repeated field
+    // that does not exist. Malformed names itself here.
+    let first_value: serde_json::Value = serde_json::from_str(first).map_err(|e| {
+        format!(
+            "{} line 1 is not a conversation header: {e}",
+            path.display()
+        )
+    })?;
     // ADR-255: a repeated key is ambiguous recorded history.
     // Serde's derive already refuses a repeated known field,
     // but a repeated unknown field is dropped silently, so
@@ -1021,13 +1033,11 @@ fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
     // ADR-398: a stated field no reader binds (a typo, a
     // hand edit) was dropped silently and sync export then
     // erased it; the header shape is closed.
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(first) {
-        refuse_unknown_chat_fields(
-            &value,
-            &CHAT_HEADER_FIELDS,
-            &format!("{} line 1", path.display()),
-        )?;
-    }
+    refuse_unknown_chat_fields(
+        &first_value,
+        &CHAT_HEADER_FIELDS,
+        &format!("{} line 1", path.display()),
+    )?;
     let header: HeaderLine = serde_json::from_str(first).map_err(|e| {
         format!(
             "{} line 1 is not a conversation header: {e}",
@@ -1068,6 +1078,15 @@ fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
         if line.trim().is_empty() {
             continue;
         }
+        // ADR-403: same order as the header; a malformed
+        // message line names itself, never duplicate keys.
+        let value: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+            format!(
+                "{} line {} is not a chat message: {e}",
+                path.display(),
+                index + 1
+            )
+        })?;
         if has_duplicate_keys(line) {
             return Err(format!(
                 "{} line {} carries duplicate object keys; the conversation is corrupt",
@@ -1077,13 +1096,11 @@ fn parse_conversation(raw: &str, path: &Path) -> Result<Conversation, String> {
         }
         // ADR-398: the message and call-record shapes are
         // closed the same way as the header.
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-            refuse_unknown_chat_message_fields(
-                &value,
-                true,
-                &format!("{} line {}", path.display(), index + 1),
-            )?;
-        }
+        refuse_unknown_chat_message_fields(
+            &value,
+            true,
+            &format!("{} line {}", path.display(), index + 1),
+        )?;
         let parsed: MessageLine = serde_json::from_str(line).map_err(|e| {
             format!(
                 "{} line {} is not a chat message: {e}",
@@ -1543,6 +1560,60 @@ mod tests {
         assert_eq!(
             load_conversation(&root, "chat-dup").unwrap().messages.len(),
             1
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_chat_lines_are_not_named_duplicate_keys() {
+        // ADR-403: the duplicate-key scanner answers true for
+        // malformed text by design (fail-closed), and its
+        // contract is text serde already parsed. The chat
+        // loader ran it before parsing, so a truncated or
+        // non-JSON line was reported as duplicate keys and
+        // sent the operator hunting a repeated field that
+        // does not exist. Malformed names itself; a real
+        // repeat still names the duplicate.
+        let root = temp_root("malformed_not_duplicate");
+        let conversation = Conversation::new("chat-malformed".to_string(), "T".to_string(), None);
+        create_conversation(&root, &conversation).unwrap();
+        let path = conversation_path(&root, "chat-malformed").unwrap();
+        let header = r#"{"type":"conversation","id":"chat-malformed","title":"T","created_ms":1}"#;
+        let cases = [
+            (
+                "not json\n".to_string(),
+                "line 1 is not a conversation header",
+            ),
+            (
+                format!("{header}\nnot json\n"),
+                "line 2 is not a chat message",
+            ),
+            (
+                format!("{header}\n{{\"type\":\"message\",\"text\":\"cut\n"),
+                "line 2 is not a chat message",
+            ),
+        ];
+        for (case, expected) in &cases {
+            std::fs::write(&path, case).unwrap();
+            let error = load_conversation(&root, "chat-malformed").unwrap_err();
+            assert!(error.contains(expected), "case {case}: {error}");
+            assert!(
+                !error.contains("duplicate object keys"),
+                "malformed must not be named duplicate: {error}"
+            );
+        }
+        std::fs::write(
+            &path,
+            format!(
+                "{header}\n{}\n",
+                r#"{"type":"message","role":"user","text":"a","text":"b","at_ms":2}"#
+            ),
+        )
+        .unwrap();
+        let error = load_conversation(&root, "chat-malformed").unwrap_err();
+        assert!(
+            error.contains("duplicate object keys"),
+            "real repeat: {error}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
