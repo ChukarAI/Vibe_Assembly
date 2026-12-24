@@ -3824,7 +3824,12 @@ mod tests {
     fn depth_guard_refuses_a_nested_run() {
         let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let root = temp_root("depth");
-        std::env::set_var(AGENT_DEPTH_ENV, "1");
+        // ADR-369: the production depth guard restores the ambient
+        // value on drop, so a panic inside the run cannot leak the
+        // raised depth into the next test and a passing run does
+        // not destroy an ambient depth. The old inline remove also
+        // ran only after run_agent_task returned.
+        let _depth = EnvDepthGuard::raise(1);
         let result = run_agent_task(
             &root,
             AgentRunRequest {
@@ -3834,9 +3839,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        // Restore before asserting: a panic here must not leak the raised
-        // depth into the next test in this process.
-        std::env::remove_var(AGENT_DEPTH_ENV);
         assert_eq!(result.status, "refused");
         assert!(result.error.unwrap().contains("nested Assembly run"));
         let _ = std::fs::remove_dir_all(&root);

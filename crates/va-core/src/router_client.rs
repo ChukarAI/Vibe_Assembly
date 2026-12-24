@@ -4197,6 +4197,18 @@ fn fetch_v1_models_body_with_auth(auth: &RouterAuth, timeout_ms: u64) -> Result<
     // malformed override errors here, before any call, instead of
     // silently probing the default Router.
     let endpoint = resolve_router_endpoint()?;
+    fetch_v1_models_body_with_auth_at(&endpoint, auth, timeout_ms)
+}
+
+/// The models fetch against one stated endpoint (ADR-369). Split out
+/// so a test can point the fetch at its fake server by value instead
+/// of mutating the process environment, which parallel tests in the
+/// same binary resolve their own endpoint from.
+fn fetch_v1_models_body_with_auth_at(
+    endpoint: &RouterEndpoint,
+    auth: &RouterAuth,
+    timeout_ms: u64,
+) -> Result<String, String> {
     let timeout = Duration::from_millis(timeout_ms);
     let (status, _headers, body) = http_get(
         &endpoint.host,
@@ -4234,7 +4246,20 @@ pub fn fetch_v1_models_detailed_with_auth(
     auth: &RouterAuth,
     timeout_ms: u64,
 ) -> Result<Vec<GatewayModel>, String> {
-    parse_v1_models_detailed(&fetch_v1_models_body_with_auth(auth, timeout_ms)?)
+    let endpoint = resolve_router_endpoint()?;
+    fetch_v1_models_detailed_with_auth_at(&endpoint, auth, timeout_ms)
+}
+
+/// The detailed catalogue fetch against one stated endpoint
+/// (ADR-369), the injection seam the per-call auth test uses.
+fn fetch_v1_models_detailed_with_auth_at(
+    endpoint: &RouterEndpoint,
+    auth: &RouterAuth,
+    timeout_ms: u64,
+) -> Result<Vec<GatewayModel>, String> {
+    parse_v1_models_detailed(&fetch_v1_models_body_with_auth_at(
+        endpoint, auth, timeout_ms,
+    )?)
 }
 
 /// Parse an OpenAI-style provider base URL into (host, port, path prefix,
@@ -6298,12 +6323,6 @@ mod tests {
         assert!(err.contains("127.0.0.1"), "{err}");
     }
 
-    // The models fetch reads its endpoint from the environment, so the
-    // test that points it at a fake server holds this lock for its whole
-    // duration — otherwise a parallel test could observe the redirected
-    // endpoint mid-flight.
-    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// A fake `GET /v1/models` endpoint that records the request head it
     /// saw and answers with `body`. Returns the port and a handle to the
     /// recorded head.
@@ -6345,27 +6364,27 @@ mod tests {
 
     #[test]
     fn per_call_auth_is_sent_on_the_models_fetch() {
-        let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        // ADR-369: the endpoint is injected by value, never written
+        // into the process environment. The old shape set
+        // VIBE_ROUTER_HOST/PORT under a lock no other test took, so a
+        // parallel resolve_assignment test resolved the fake server
+        // as its Router, stole the single accept, and this fetch
+        // failed with connection refused; the panic at the unwrap
+        // then skipped the restore and leaked the fake port into
+        // every later test in the process. An ambient malformed
+        // VIBE_ROUTER_PATH broke it deterministically the same way.
         let body = r#"{"data":[{"id":"model-a"},{"id":"model-b"}]}"#;
         let (port, server, seen) = run_recording_models_server(body);
-        let prev_host = std::env::var("VIBE_ROUTER_HOST").ok();
-        let prev_port = std::env::var("VIBE_ROUTER_PORT").ok();
-        std::env::set_var("VIBE_ROUTER_HOST", "127.0.0.1");
-        std::env::set_var("VIBE_ROUTER_PORT", port.to_string());
+        let endpoint = RouterEndpoint {
+            port,
+            ..RouterEndpoint::default_endpoint()
+        };
         let auth = RouterAuth {
             bearer: Some("per-call-token".to_string()),
             api_key: Some("per-call-key".to_string()),
         };
-        let models = fetch_v1_models_detailed_with_auth(&auth, 5_000).unwrap();
+        let models = fetch_v1_models_detailed_with_auth_at(&endpoint, &auth, 5_000).unwrap();
         server.join().expect("fake server thread");
-        match prev_host {
-            Some(v) => std::env::set_var("VIBE_ROUTER_HOST", v),
-            None => std::env::remove_var("VIBE_ROUTER_HOST"),
-        }
-        match prev_port {
-            Some(v) => std::env::set_var("VIBE_ROUTER_PORT", v),
-            None => std::env::remove_var("VIBE_ROUTER_PORT"),
-        }
         assert_eq!(
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             vec!["model-a", "model-b"]

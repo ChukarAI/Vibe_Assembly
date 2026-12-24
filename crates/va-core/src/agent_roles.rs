@@ -2294,21 +2294,55 @@ mod tests {
         assert!(!is_free_model("gpt-5.2", &advertised));
     }
 
+    /// Save the ambient depth and restore it on drop (ADR-369):
+    /// the old shape removed the variable inline between asserts,
+    /// so a panic leaked the planted value into the rest of the
+    /// process and a passing run destroyed an ambient depth the
+    /// suite was started under. No other va-core test reads the
+    /// variable, so no lock is taken; the guard is panic safety
+    /// and ambient preservation, not mutual exclusion.
+    struct DepthEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl DepthEnvGuard {
+        fn capture() -> Self {
+            Self {
+                previous: std::env::var_os(AGENT_DEPTH_ENV),
+            }
+        }
+
+        fn set(&self, value: &str) {
+            std::env::set_var(AGENT_DEPTH_ENV, value);
+        }
+
+        fn remove(&self) {
+            std::env::remove_var(AGENT_DEPTH_ENV);
+        }
+    }
+
+    impl Drop for DepthEnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(AGENT_DEPTH_ENV, value),
+                None => std::env::remove_var(AGENT_DEPTH_ENV),
+            }
+        }
+    }
+
     #[test]
     fn depth_check_refuses_at_the_limit() {
-        // SAFETY: single-threaded test mutating process env; the crate has
-        // no other test touching this variable.
-        std::env::set_var(AGENT_DEPTH_ENV, "1");
+        let depth_env = DepthEnvGuard::capture();
+        depth_env.set("1");
         assert!(check_depth(1).is_err());
         assert_eq!(check_depth(2).unwrap(), 2);
-        std::env::remove_var(AGENT_DEPTH_ENV);
+        depth_env.remove();
         assert_eq!(check_depth(1).unwrap(), 1);
         // ADR-205: a malformed depth refuses, never reads as 0.
-        std::env::set_var(AGENT_DEPTH_ENV, "garbage");
+        depth_env.set("garbage");
         let err = check_depth(5).unwrap_err();
         assert!(err.contains("VIBE_ASSEMBLY_DEPTH"), "{err}");
         assert_eq!(current_depth(), u32::MAX);
-        std::env::remove_var(AGENT_DEPTH_ENV);
     }
 
     #[test]
