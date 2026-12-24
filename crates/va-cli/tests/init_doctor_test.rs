@@ -1581,3 +1581,75 @@ fn shipped_template_init_passes_doctor() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn init_next_command_binds_the_stated_root() {
+    // ADR-376: a stated --root binds where init creates
+    // (ADR-346), but the printed next command still named the
+    // bare project, so `init demo --root ../b` from a sibling
+    // directory prescribed `cd demo` where no demo exists,
+    // and `init . --root ../c` prescribed doctor alone in a
+    // directory that is not the workspace. The next command
+    // must enter the directory init actually created; the
+    // plain shape keeps the short form.
+    let base = std::env::temp_dir().join(format!("va-init-root-next-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let here = base.join("a");
+    let there = base.join("b");
+    let inplace = base.join("c");
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::create_dir_all(&inplace).unwrap();
+
+    let (code, stdout, stderr) = run_cli_full(&here, &["--root", "../b", "init", "demo"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(there.join("demo/.ai").is_dir());
+    assert!(
+        stdout.contains("cd \"../b/demo\" && vibe-assembly doctor"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("`cd demo &&"), "{stdout}");
+
+    // The JSON next_action_detail carries the same command.
+    let (code, stdout, stderr) =
+        run_cli_full(&here, &["--root", "../b", "init", "demo2", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("cd \\\"../b/demo2\\\" && vibe-assembly doctor"),
+        "{stdout}"
+    );
+
+    // In-place init under a stated root elsewhere must enter
+    // that directory before doctor, never doctor here.
+    let (code, stdout, stderr) = run_cli_full(&here, &["--root", "../c", "init", "."]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(inplace.join(".ai").is_dir());
+    assert!(
+        stdout.contains("cd \"../c\" && vibe-assembly doctor"),
+        "{stdout}"
+    );
+
+    // A retry against the existing directory prescribes
+    // entering the stated target, not the bare name.
+    let (code, _, stderr) = run_cli_full(&here, &["--root", "../b", "init", "demo"]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("cd \"../b/demo\""), "{stderr}");
+    assert!(!stderr.contains("`cd demo`"), "{stderr}");
+
+    // The plain shape and a root naming the cwd keep the
+    // short exact command.
+    let (code, stdout, stderr) = run_cli_full(&here, &["init", "plain"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("cd plain && vibe-assembly doctor"),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli_full(&here, &["--root", ".", "init", "dotted"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("cd dotted && vibe-assembly doctor"),
+        "{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

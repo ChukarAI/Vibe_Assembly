@@ -868,8 +868,12 @@ pub fn init_workspace(
         // symlink included — `exists()` read it as absent and
         // seeding followed it outside the workspace.
         if project_dir.join(".ai").symlink_metadata().is_ok() {
+            // ADR-376: the prescription names the stated
+            // target, never "here": under a stated --root
+            // elsewhere the caller does not stand in it.
             return Err(format!(
-                "'{}' already has a .ai/ directory; refusing to overwrite it. next_action: run `doctor` here if it is already a workspace, or move the existing .ai/ aside and retry `init .`.",
+                "'{}' already has a .ai/ directory; refusing to overwrite it. next_action: run `doctor` in '{}' if it is already a workspace, or move the existing .ai/ aside and retry `init .`.",
+                project_dir.display(),
                 project_dir.display()
             ));
         }
@@ -879,10 +883,13 @@ pub fn init_workspace(
         // (`init .` inside it, `cd` into it) is impossible to
         // follow. Name what is actually there.
         if project_dir.is_dir() {
+            // ADR-376: enter the stated target, never the bare
+            // name: under a stated --root elsewhere the bare
+            // name names a directory the caller does not have.
             return Err(format!(
-                "Directory '{}' already exists. next_action: choose another name, run `init .` inside it to initialise it in place, or `cd {}` and run `doctor` if it is already a workspace.",
+                "Directory '{}' already exists. next_action: choose another name, run `init .` inside it to initialise it in place, or `cd \"{}\"` and run `doctor` if it is already a workspace.",
                 project_dir.display(),
-                project_name
+                project_dir.display()
             ));
         }
         return Err(format!(

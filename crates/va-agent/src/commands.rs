@@ -989,13 +989,46 @@ fn strip_auto_resume_flag(
 /// so running it in the parent (where `init` was invoked) fails the
 /// workspace check — the `cd` is part of the instruction, not a guess
 /// left to a first-time user (ADR-152).
-pub fn init_next_command(name: &str, doctor_command: &str) -> String {
-    // ADR-163: `init .` already stands in the workspace, so the
-    // next command is doctor alone — a `cd .` would be noise.
+pub fn init_next_command(target: &Path, name: &str, doctor_command: &str) -> String {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    init_next_command_from(target, name, &cwd, doctor_command)
+}
+
+/// ADR-376: the next command enters the directory init
+/// actually created. A stated --root binds creation
+/// (ADR-346), so `init demo --root ../b` from a sibling
+/// directory must prescribe `cd "../b/demo"`, never the bare
+/// `cd demo` where no demo exists, and `init . --root ../c`
+/// must enter that directory instead of doctoring here.
+/// The plain shape (target directly under the cwd, a root
+/// naming the cwd included) keeps the short exact command,
+/// and in-place init in the cwd keeps doctor alone
+/// (ADR-163). The stated target is double-quoted so a path
+/// with spaces still enters as one argument.
+fn init_next_command_from(target: &Path, name: &str, cwd: &Path, doctor_command: &str) -> String {
+    // Components drop a trailing `.` (`../c/.` reads back as
+    // `../c`) while keeping `..` and the root as stated.
+    let mut clean: PathBuf = target.components().collect();
+    if clean.as_os_str().is_empty() {
+        clean = PathBuf::from(".");
+    }
+    let same_dir = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
     if bootstrap::is_current_dir_init(name) {
-        doctor_command.to_string()
-    } else {
+        if same_dir(&clean, cwd) {
+            doctor_command.to_string()
+        } else {
+            format!("cd \"{}\" && {doctor_command}", clean.display())
+        }
+    } else if clean
+        .parent()
+        .is_some_and(|parent| parent.as_os_str().is_empty() || same_dir(parent, cwd))
+    {
         format!("cd {name} && {doctor_command}")
+    } else {
+        format!("cd \"{}\" && {doctor_command}", clean.display())
     }
 }
 
@@ -1051,7 +1084,7 @@ pub fn run_init(
                         "next_action": "doctor",
                         "next_action_detail": format!(
                             "pre-flight it: {}",
-                            init_next_command(name, doctor_command)
+                            init_next_command(target, name, doctor_command)
                         ),
                     })
                 );
@@ -1067,7 +1100,7 @@ pub fn run_init(
             }
             println!(
                 "   Next: `{}` to pre-flight it.",
-                init_next_command(name, doctor_command)
+                init_next_command(target, name, doctor_command)
             );
             ExitCode::SUCCESS
         }
@@ -5038,13 +5071,43 @@ mod tests {
         // parent fails the workspace check), and `up` names a next
         // action for every endpoint combination.
         assert_eq!(
-            init_next_command("demo", "vibe-assembly-agent doctor --json"),
+            init_next_command_from(
+                Path::new("/work/demo"),
+                "demo",
+                Path::new("/work"),
+                "vibe-assembly-agent doctor --json"
+            ),
             "cd demo && vibe-assembly-agent doctor --json"
         );
         // ADR-163: `init .` already stands in the workspace.
         assert_eq!(
-            init_next_command(".", "vibe-assembly-agent doctor --json"),
+            init_next_command_from(
+                Path::new("/work/."),
+                ".",
+                Path::new("/work"),
+                "vibe-assembly-agent doctor --json"
+            ),
             "vibe-assembly-agent doctor --json"
+        );
+        // ADR-376: a stated root elsewhere binds the next
+        // command to the created target, named and in-place.
+        assert_eq!(
+            init_next_command_from(
+                Path::new("../b/demo"),
+                "demo",
+                Path::new("/work/a"),
+                "vibe-assembly-agent doctor --json"
+            ),
+            "cd \"../b/demo\" && vibe-assembly-agent doctor --json"
+        );
+        assert_eq!(
+            init_next_command_from(
+                Path::new("../c/."),
+                ".",
+                Path::new("/work/a"),
+                "vibe-assembly-agent doctor --json"
+            ),
+            "cd \"../c\" && vibe-assembly-agent doctor --json"
         );
         assert_eq!(up_next_action(true, false, false).0, "none_live");
         assert_eq!(
