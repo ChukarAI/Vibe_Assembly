@@ -420,6 +420,36 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Incident knowledge base (ADR-427): record one failure
+    /// with symptom, root cause, verified fix, and regression
+    /// guard, searchable through prior-art. A duplicate
+    /// signature refuses.
+    IncidentRecord {
+        /// Stable short name, unique in the store
+        #[arg(long)]
+        signature: String,
+        /// What was observed
+        #[arg(long)]
+        symptom: String,
+        /// Why it happened, diagnosed
+        #[arg(long)]
+        root_cause: String,
+        /// The fix that was verified
+        #[arg(long)]
+        verified_fix: String,
+        /// The test or check that keeps it from returning
+        #[arg(long)]
+        regression_guard: String,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recorded incidents (ADR-427), newest first.
+    IncidentList {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run compiler checks and pinpoint errors to exact code block hashes
     Diagnose {
         /// Compiler check command (defaults to `cargo check --message-format=json`)
@@ -856,6 +886,8 @@ fn command_wants_json(cli: &Cli) -> bool {
         | Some(Command::Repomap { json, .. })
         | Some(Command::Orient { json, .. })
         | Some(Command::PriorArt { json, .. })
+        | Some(Command::IncidentRecord { json, .. })
+        | Some(Command::IncidentList { json })
         | Some(Command::Graph { json, .. })
         | Some(Command::Diagnose { json, .. })
         | Some(Command::Prompt { json, .. })
@@ -1085,6 +1117,53 @@ fn real_main() -> ExitCode {
         Some(Command::PriorArt { query, json }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
             return run_prior_art(&root, query, cli.json || *json);
+        }
+        Some(Command::IncidentRecord {
+            signature,
+            symptom,
+            root_cause,
+            verified_fix,
+            regression_guard,
+            json,
+        }) => {
+            let root = Workspace::discover(&start).unwrap_or(start);
+            let entry = va_harness::incident::IncidentEntry {
+                date: va_harness::incident::today(),
+                signature: signature.clone(),
+                symptom: symptom.clone(),
+                root_cause: root_cause.clone(),
+                verified_fix: verified_fix.clone(),
+                regression_guard: regression_guard.clone(),
+            };
+            return match va_harness::incident::record_incident(&root, entry) {
+                Ok(recorded) => {
+                    let total = va_harness::incident::load_incidents(&root)
+                        .map(|entries| entries.len())
+                        .unwrap_or(0);
+                    va_agent::commands::print_incident_doc(
+                        &va_harness::incident::IncidentDoc {
+                            status: "recorded".to_string(),
+                            total,
+                            entries: vec![recorded],
+                            next_action: "search_prior_art".to_string(),
+                            next_action_detail: "the incident is searchable through prior-art now; the next matching symptom names this fix and guard instead of debugging twice".to_string(),
+                        },
+                        cli.json || *json,
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(message) => refuse(cli.json || *json, 2, &message),
+            };
+        }
+        Some(Command::IncidentList { json }) => {
+            let root = Workspace::discover(&start).unwrap_or(start);
+            return match va_harness::incident::list_incidents(&root) {
+                Ok(doc) => {
+                    va_agent::commands::print_incident_doc(&doc, cli.json || *json);
+                    ExitCode::SUCCESS
+                }
+                Err(message) => refuse(cli.json || *json, 2, &message),
+            };
         }
         Some(Command::Graph {
             json,

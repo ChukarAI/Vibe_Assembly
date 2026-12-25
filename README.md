@@ -465,6 +465,7 @@ Chat / Architect remains a hard read-only boundary.
 | `repomap` | Print the token-budgeted, hash-anchored repository symbol map |
 | `orient` | Boss orientation (ADR-422): ranked file/symbol map in receipted chunks inside an explicit total byte budget, before cutting a slice |
 | `prior-art` | Prior-art gate (ADR-425): search experience/decisions/changelog/known-bugs/incidents for what was already tried, before implementing an idea |
+| `incident-record` / `incident-list` | Incident knowledge base (ADR-427): record symptom/root cause/verified fix/regression guard once, searchable through prior-art |
 | `graph` | Dependency graph: import/call edges, cycles, dead-code candidates, symbol path, `export-diagram` architecture spec from the workspace manifests (ADR-201, drift-guarded); `--resolved` serves cached rust-analyzer edges only when every cached edge coheres with the current scan, else it recomputes or falls back to text edges (ADR-389) |
 | `sync export\|import\|inspect` | Local-first sync bundle (beta): conversations, run metadata, workspace manifest in one checksummed file |
 | `diagnose` | Run compiler checks and pinpoint errors to block hashes |
@@ -940,7 +941,7 @@ fallback chain — while per-role `max_tokens`, a per-call timeout knob, and a
 budget downgrade at 80% of the cost cap bound the run. Past runs teach the
 next plan through a run-experience section in the Boss prompt.
 
-The same surface exists as 29 MCP tools over stdio (`vibe-assembly-agent` with
+The same surface exists as 30 MCP tools over stdio (`vibe-assembly-agent` with
 no args, or `vibe-assembly mcp`); `tools/list` is a slim catalog (schema shape with machine-readable
 `minimum`/`maximum`/`default` kept, prose descriptions stripped) and
 `vibe_assembly_tool_detail` loads any tool's full description on demand
@@ -970,6 +971,8 @@ candidates — candidates only, never claimed dead),
 chunks inside an explicit byte budget),
 `vibe_assembly_prior_art` (prior-art gate: archive precedent search
 before implementing),
+`vibe_assembly_record_incident` (record one incident for prior-art
+search),
 `vibe_assembly_list_blocks` / `vibe_assembly_patch_block` /
 `vibe_assembly_diagnose_blocks` (hash-anchored block inspection and
 patching), `vibe_assembly_judge_diff` (deterministic diff gate),
@@ -1124,6 +1127,19 @@ archive, so a broken record never reads as "never tried". Read-only.
 ```bash
 vibe-assembly-agent prior-art --query "receipted orientation chunks" --json
 ```
+
+**Incident knowledge base (ADR-427).** Each error or bug is recorded
+once in `.ai/INCIDENTS.md` with symptom, root cause, verified fix,
+and regression guard under a unique signature
+(`vibe_assembly_record_incident`, `vibe-assembly-agent
+incident-record`, `vibe-assembly incident-record`; list with
+`incident-list`). A duplicate signature refuses naming the recorded
+entry, blank/padded/multi-line fields refuse naming the field, and
+the store is bounded (1000 incidents, 2000 bytes per field) beside
+the experience lessons it complements: experience teaches recovery,
+incidents name the exact failure. The prior-art gate searches
+incidents with the rest of the archive, so the same bug is never
+debugged twice.
 
 **`next_action` vocabulary.** Every agent surface names its next move
 the same way: a `next_action` value to switch on plus a

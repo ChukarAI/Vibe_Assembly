@@ -980,6 +980,21 @@ fn tool_catalog() -> Value {
             }
         },
         {
+            "name": "vibe_assembly_record_incident",
+            "description": "Incident knowledge base (ADR-427): record one failure with symptom, root_cause, verified_fix, and regression_guard under a unique signature in .ai/INCIDENTS.md, searchable through vibe_assembly_prior_art so the same bug is never debugged twice. A duplicate signature refuses naming the recorded entry; blank, padded, multi-line, or over-cap fields refuse naming the field. Writes only .ai/INCIDENTS.md. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "signature": { "type": "string", "description": "Stable short name, unique in the store (required)" },
+                    "symptom": { "type": "string", "description": "What was observed (required, one line)" },
+                    "root_cause": { "type": "string", "description": "Why it happened, diagnosed (required, one line)" },
+                    "verified_fix": { "type": "string", "description": "The fix that was verified (required, one line)" },
+                    "regression_guard": { "type": "string", "description": "The test or check that keeps it from returning (required, one line)" }
+                },
+                "required": ["signature", "symptom", "root_cause", "verified_fix", "regression_guard"]
+            }
+        },
+        {
             "name": "vibe_assembly_tool_detail",
             "description": "Load the full description and argument semantics for one or more tools by name (progressive disclosure, ADR-166): tools/list is a slim catalog (name, one-line summary, schema shape with property descriptions stripped but minimum/maximum/default kept), so call this before the first use of a tool, or whenever the summary leaves any doubt, instead of guessing argument meaning, ranges, defaults, or side effects. Pass `tool` (one name) or `tools` (array of names); returns the full catalog entries. An unknown name fails closed and lists every valid name. Works anywhere, inside or outside a workspace, and reads/writes nothing.",
             "inputSchema": {
@@ -1470,6 +1485,9 @@ fn tool_summary(name: &str) -> &'static str {
         }
         "vibe_assembly_prior_art" => {
             "Prior-art gate: search experience/decisions/changelog/known-bugs/incidents before implementing; switch on next_action. [workspace]"
+        }
+        "vibe_assembly_record_incident" => {
+            "Record one incident (symptom, root cause, verified fix, regression guard) for prior-art search. [workspace]"
         }
         "vibe_assembly_tool_detail" => {
             "Full description and argument semantics for named tool(s); tools/list is slim, load detail before first use."
@@ -2146,7 +2164,8 @@ fn mcp_tool_requires_workspace(name: &str, args: &Value) -> bool {
         | "vibe_assembly_sync_import"
         | "vibe_assembly_graph_health"
         | "vibe_assembly_orient"
-        | "vibe_assembly_prior_art" => true,
+        | "vibe_assembly_prior_art"
+        | "vibe_assembly_record_incident" => true,
         _ => false,
     }
 }
@@ -4956,6 +4975,40 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 &serde_json::to_value(&doc).unwrap_or(Value::Null),
             ))
         }
+        "vibe_assembly_record_incident" => {
+            let r = workspace_root(root, start, name)?;
+            let field = |key: &str| -> Result<String, Value> {
+                args.get(key)
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.to_string())
+                    .ok_or_else(|| {
+                        json!({"code": -32602, "message": format!("Missing required argument `{key}`")})
+                    })
+            };
+            let entry = va_harness::incident::IncidentEntry {
+                date: va_harness::incident::today(),
+                signature: field("signature")?,
+                symptom: field("symptom")?,
+                root_cause: field("root_cause")?,
+                verified_fix: field("verified_fix")?,
+                regression_guard: field("regression_guard")?,
+            };
+            let recorded = va_harness::incident::record_incident(r, entry)
+                .map_err(|message| json!({"code": -32602, "message": message}))?;
+            let total = va_harness::incident::load_incidents(r)
+                .map(|entries| entries.len())
+                .unwrap_or(0);
+            let doc = va_harness::incident::IncidentDoc {
+                status: "recorded".to_string(),
+                total,
+                entries: vec![recorded],
+                next_action: "search_prior_art".to_string(),
+                next_action_detail: "the incident is searchable through vibe_assembly_prior_art now; the next matching symptom names this fix and guard instead of debugging twice".to_string(),
+            };
+            Ok(tool_text(
+                &serde_json::to_value(&doc).unwrap_or(Value::Null),
+            ))
+        }
         unknown => Err(json!({
             "code": -32601,
             "message": format!("Unknown tool: {unknown}")
@@ -5326,6 +5379,7 @@ mod tests {
         assert!(names.contains(&"vibe_assembly_graph_health"));
         assert!(names.contains(&"vibe_assembly_orient"));
         assert!(names.contains(&"vibe_assembly_prior_art"));
+        assert!(names.contains(&"vibe_assembly_record_incident"));
     }
 
     /// ADR-166: `tools/list` is a slim catalog under a byte
@@ -5357,15 +5411,18 @@ mod tests {
         // the enforced one. Raised 19,000 -> 19,500 in ADR-425,
         // measured 19,110: orient (ADR-422) and prior-art each
         // add one lean tool; the surface stays one tool per
-        // gate, never a tool per verb.
+        // gate, never a tool per verb. Raised 19,500 -> 20,000
+        // in ADR-427, measured 19,592: record-incident is the
+        // third lean gate tool; listing incidents rides
+        // prior-art search instead of a fourth.
         assert!(
-            resp_str.len() < 19_500,
-            "slim tools/list is {} bytes, budget 19500",
+            resp_str.len() < 20_000,
+            "slim tools/list is {} bytes, budget 20000",
             resp_str.len()
         );
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 29, "28 tools plus tool_detail");
+        assert_eq!(tools.len(), 30, "29 tools plus tool_detail");
         fn assert_no_property_descriptions(value: &Value) {
             match value {
                 Value::Object(map) => {
@@ -6270,6 +6327,10 @@ mod tests {
             (
                 "vibe_assembly_prior_art",
                 json!({"query": "receipted orientation"}),
+            ),
+            (
+                "vibe_assembly_record_incident",
+                json!({"signature": "x", "symptom": "x", "root_cause": "x", "verified_fix": "x", "regression_guard": "x"}),
             ),
             (
                 "vibe_assembly_agent_roles",

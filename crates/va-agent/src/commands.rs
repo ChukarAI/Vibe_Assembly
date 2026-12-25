@@ -1162,7 +1162,9 @@ pub fn agent_command_requires_workspace(action: &AgentCommand) -> bool {
         | AgentCommand::Resume { .. }
         | AgentCommand::Cancel { .. }
         | AgentCommand::Orient { .. }
-        | AgentCommand::PriorArt { .. } => true,
+        | AgentCommand::PriorArt { .. }
+        | AgentCommand::IncidentRecord { .. }
+        | AgentCommand::IncidentList { .. } => true,
     }
 }
 
@@ -1188,7 +1190,9 @@ pub fn agent_command_json(action: &AgentCommand) -> bool {
         | AgentCommand::Eval { json, .. }
         | AgentCommand::Recommend { json, .. }
         | AgentCommand::Orient { json, .. }
-        | AgentCommand::PriorArt { json, .. } => *json,
+        | AgentCommand::PriorArt { json, .. }
+        | AgentCommand::IncidentRecord { json, .. }
+        | AgentCommand::IncidentList { json } => *json,
         AgentCommand::Runs { action, json, .. } => {
             *json
                 || matches!(
@@ -1902,6 +1906,36 @@ pub enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Incident knowledge base (ADR-427): record one failure
+    /// with symptom, root cause, verified fix, and regression
+    /// guard, searchable through prior-art so the same bug is
+    /// never debugged twice. A duplicate signature refuses.
+    IncidentRecord {
+        /// Stable short name, unique in the store
+        #[arg(long)]
+        signature: String,
+        /// What was observed
+        #[arg(long)]
+        symptom: String,
+        /// Why it happened, diagnosed
+        #[arg(long)]
+        root_cause: String,
+        /// The fix that was verified
+        #[arg(long)]
+        verified_fix: String,
+        /// The test or check that keeps it from returning
+        #[arg(long)]
+        regression_guard: String,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recorded incidents (ADR-427), newest first.
+    IncidentList {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// One Boss orientation document for `root` (ADR-422),
@@ -1910,6 +1944,15 @@ pub enum AgentCommand {
 /// nothing and the receipt rides in the document.
 pub fn orient_doc(root: &Path, request: &OrientRequest) -> Result<OrientDoc, String> {
     RepoMap::scan(root).orient(request)
+}
+
+/// Print one incident document in the asked shape (ADR-427).
+pub fn print_incident_doc(doc: &va_harness::incident::IncidentDoc, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(doc).unwrap_or_default());
+    } else {
+        print!("{}", va_harness::incident::render_incident_text(doc));
+    }
 }
 
 /// Print one prior-art document in the asked shape
@@ -3673,6 +3716,49 @@ pub fn run_agent(
                 Err(message) => agent_error(&message, *json),
             }
         }
+        AgentCommand::IncidentRecord {
+            signature,
+            symptom,
+            root_cause,
+            verified_fix,
+            regression_guard,
+            json,
+        } => {
+            let entry = va_harness::incident::IncidentEntry {
+                date: va_harness::incident::today(),
+                signature: signature.clone(),
+                symptom: symptom.clone(),
+                root_cause: root_cause.clone(),
+                verified_fix: verified_fix.clone(),
+                regression_guard: regression_guard.clone(),
+            };
+            match va_harness::incident::record_incident(root, entry) {
+                Ok(recorded) => {
+                    let total = va_harness::incident::load_incidents(root)
+                        .map(|entries| entries.len())
+                        .unwrap_or(0);
+                    print_incident_doc(
+                        &va_harness::incident::IncidentDoc {
+                            status: "recorded".to_string(),
+                            total,
+                            entries: vec![recorded],
+                            next_action: "search_prior_art".to_string(),
+                            next_action_detail: "the incident is searchable through prior-art now; the next matching symptom names this fix and guard instead of debugging twice".to_string(),
+                        },
+                        *json,
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(message) => agent_error(&message, *json),
+            }
+        }
+        AgentCommand::IncidentList { json } => match va_harness::incident::list_incidents(root) {
+            Ok(doc) => {
+                print_incident_doc(&doc, *json);
+                ExitCode::SUCCESS
+            }
+            Err(message) => agent_error(&message, *json),
+        },
         AgentCommand::Recommend { role, top, json } => {
             // ADR-343: the stated count binds in the same
             // 1..=500 range the MCP twin enforces; --top 0

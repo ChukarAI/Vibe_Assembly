@@ -44,6 +44,7 @@ pub mod eval;
 pub mod experience;
 pub mod failure;
 pub mod finder;
+pub mod incident;
 pub mod judge;
 pub mod live_planner;
 pub mod meter;

@@ -2759,10 +2759,7 @@ mod tests {
             &aborted,
         )
         .unwrap_err();
-        assert!(
-            err.to_string().contains("`.ai/computer-use-stop`"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("`.ai/computer-use-stop`"), "{err}");
         assert!(driver.executed.is_empty() && driver.captures == 0);
         let mut custom = enable.clone();
         custom.stop_file = Some(dir.join("STOP"));

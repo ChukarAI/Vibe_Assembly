@@ -1860,7 +1860,7 @@ fn run_experience_lesson(stop_reason: StopReason, budget_kind: Option<BudgetKind
     }
 }
 
-fn today() -> String {
+pub(crate) fn today() -> String {
     // Dependency-free local date: days since the Unix epoch formatted as
     // YYYY-MM-DD. No chrono/time crate is available offline.
     let secs = std::time::SystemTime::now()
