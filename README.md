@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1615 tests in the workspace (1613 passing locally; the 2
+**Current status:** 1616 tests in the workspace (1614 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1162,7 +1162,11 @@ silently skipped), and one exact `next_action`
 than the per-source cap judged states itself in
 `sources_truncated`, and a no-match searched prefix answers
 `truncated_archive` instead of certifying `proceed` over
-documents never judged (ADR-441).
+documents never judged (ADR-441). Each match excerpt anchors on a
+matched segment in the original text, so an archive carrying
+length-changing Unicode lowercase states its precedent instead of
+panicking, and a stem never anchors inside a longer word that
+merely contains it (ADR-442).
 Question stopwords never seed; an empty or stopword-only query
 refuses naming `query`. An archive file that exists but cannot be
 read refuses naming the file instead of answering as an empty
@@ -1335,7 +1339,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1615 tests (1613 passing locally; 2 pre-existing sandbox
+Current workspace: **1616 tests (1614 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

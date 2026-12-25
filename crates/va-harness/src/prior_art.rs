@@ -103,15 +103,37 @@ fn split_sections(raw: &str) -> Vec<(String, String)> {
 }
 
 fn excerpt_around(text: &str, tokens: &BTreeSet<String>) -> String {
-    let lower = text.to_lowercase();
+    // ADR-442: the anchor is a matched segment in the
+    // original text, never a byte offset taken from a
+    // `to_lowercase()` copy. Unicode lowercase changes
+    // byte length (dotted capital I U+0130 grows 2 bytes
+    // to 3, Kelvin sign U+212A shrinks 3 bytes to 1), so
+    // an offset from the copy sliced the original at a
+    // shifted position and panicked on a non-char
+    // boundary, the shape ADR-235 closed for think tags.
+    // A segment anchor also keeps a stem from anchoring
+    // inside a longer word that merely contains it
+    // (`tax` inside `syntax` is not the taxes record).
     let mut at = 0usize;
-    for token in tokens {
-        if let Some(pos) = lower.find(token.as_str()) {
-            at = pos;
-            break;
+    let mut run_start: Option<usize> = None;
+    for (index, ch) in text.char_indices().chain([(text.len(), ' ')]) {
+        if ch.is_alphanumeric() {
+            if run_start.is_none() {
+                run_start = Some(index);
+            }
+            continue;
+        }
+        if let Some(start) = run_start.take() {
+            let matched = orient_segments(&text[start..index])
+                .iter()
+                .any(|segment| tokens.contains(&orient_stem(segment)));
+            if matched {
+                at = start;
+                break;
+            }
         }
     }
-    let start = lower[..at]
+    let start = text[..at]
         .char_indices()
         .rev()
         .nth(PRIOR_ART_MAX_EXCERPT_CHARS / 4)
@@ -1358,6 +1380,59 @@ mod tests {
         assert_eq!(doc.status, "no_precedent", "{doc:?}");
         assert_eq!(doc.next_action, "proceed", "{doc:?}");
         assert!(doc.sources_truncated.is_empty(), "{doc:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prior_art_excerpt_survives_length_changing_lowercase() {
+        // ADR-442: the excerpt anchor was searched in a
+        // `to_lowercase()` copy and its byte offsets were
+        // applied to the original text, the shape ADR-235
+        // closed for think tags. A character whose
+        // lowercase form changes byte length before the
+        // match (dotted capital I U+0130 grows 2 bytes to
+        // 3, Kelvin sign U+212A shrinks 3 bytes to 1)
+        // shifted the excerpt start into the middle of a
+        // character and panicked at exit 101 instead of
+        // stating the precedent. The anchor is now a
+        // matched segment in the original text, so a stem
+        // also never anchors inside a longer word that
+        // merely contains it.
+        let root = temp_root("excerpt-unicode");
+        for filler in ["\u{130}".repeat(91), "\u{212A}".repeat(91)] {
+            std::fs::write(
+                root.join(".ai/decisions.md"),
+                format!(
+                    "# Decisions\n\n## [ADR-1] Telescope\n{filler} quantum telescope scheduling precedent decided\n"
+                ),
+            )
+            .unwrap();
+            let doc = prior_art(&root, "quantum telescope scheduling").unwrap();
+            assert_eq!(doc.status, "precedent_found", "{doc:?}");
+            assert!(
+                doc.matches[0].excerpt.contains("quantum telescope scheduling"),
+                "{doc:?}"
+            );
+        }
+
+        // The stem `tax` inside `syntax` is not the match:
+        // the excerpt anchors on the taxes record itself,
+        // stated far past the excerpt window from syntax.
+        std::fs::write(
+            root.join(".ai/decisions.md"),
+            format!(
+                "# Decisions\n\n## [ADR-2] Billing\nsyntax highlighting notes {} taxes and invoices decided\n",
+                "filler ".repeat(80)
+            ),
+        )
+        .unwrap();
+        let doc = prior_art(&root, "taxes invoices").unwrap();
+        assert_eq!(doc.status, "precedent_found", "{doc:?}");
+        assert!(
+            doc.matches[0].excerpt.contains("taxes and invoices"),
+            "{doc:?}"
+        );
+        assert!(!doc.matches[0].excerpt.contains("syntax"), "{doc:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
