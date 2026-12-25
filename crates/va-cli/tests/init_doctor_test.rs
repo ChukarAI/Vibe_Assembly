@@ -2904,3 +2904,68 @@ fn cli_run_offline_mock_and_plain_preview_never_call_the_router() {
     let _ = server.join();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn unknown_chat_slash_commands_refuse_locally_instead_of_sending_to_the_model() {
+    // ADR-467: the interactive chat banner states its
+    // commands (/exit, /status, /handoff), but only the
+    // exact spellings bound: a typo or a guessed command
+    // (/bogus, /help, /EXIT) and a known command with
+    // trailing words (/exit extra) fell through to the
+    // architect question path, so the stated command was
+    // persisted as a user turn and sent to the Router,
+    // hanging on retries where no Router answered instead
+    // of refusing by name. A slash-command-shaped line now
+    // refuses locally, sends nothing, and persists no turn;
+    // the exact commands still bind.
+    let base = std::env::temp_dir().join(format!("va-chat-slash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .arg("chat")
+        .current_dir(&base)
+        .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn vibe-assembly chat");
+    {
+        use std::io::Write as _;
+        let stdin = child.stdin.as_mut().expect("chat stdin");
+        stdin
+            .write_all(
+                b"/bogus\n/help\n/EXIT\n/exit extra\n/status extra\n/handoff extra\n/status\n/handoff\n/exit\n",
+            )
+            .expect("write chat stdin");
+    }
+    let output = child.wait_with_output().expect("wait for chat");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(output.status.code(), Some(0), "{stdout} {stderr}");
+    for phrase in [
+        "unknown chat command `/bogus`",
+        "unknown chat command `/help`",
+        "unknown chat command `/EXIT`",
+        "`/exit` takes no arguments",
+        "`/status` takes no arguments",
+        "`/handoff` takes no arguments",
+        "nothing was sent",
+        "/exit, /quit, /status, /handoff",
+    ] {
+        assert!(stdout.contains(phrase), "missing {phrase:?}: {stdout}");
+    }
+    assert!(!stdout.contains("architect>"), "{stdout}");
+    // Survivors: the exact /status and /handoff commands
+    // still bind after the refusals, and /exit still exits.
+    assert!(stdout.contains("model="), "{stdout}");
+    assert!(stdout.contains("saved"), "{stdout}");
+    // No refused line persisted as a user turn.
+    let (code, stdout, stderr) = run_cli_full(&base, &["chat", "list", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"user_turns\": 0"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&base);
+}

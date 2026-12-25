@@ -4179,9 +4179,11 @@ fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitC
                 ExitCode::from(1)
             }
         }
-        ChatAction::Show { id, json } if !valid_conversation_id(id) => {
-            refuse(global_json || *json, 2, &invalid_conversation_id_refusal(id))
-        }
+        ChatAction::Show { id, json } if !valid_conversation_id(id) => refuse(
+            global_json || *json,
+            2,
+            &invalid_conversation_id_refusal(id),
+        ),
         ChatAction::Show { id, json } => match load_conversation(root, id) {
             Ok(conversation) => {
                 if global_json || *json {
@@ -4234,6 +4236,44 @@ fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitC
             }
         },
     }
+}
+
+/// ADR-467: a slash-command-shaped chat line that is not
+/// an exact command refuses locally instead of falling
+/// through to the architect question path, where a typo
+/// (/bogus, /help, /EXIT) or a known command with trailing
+/// words (/exit extra) was persisted as a user turn and
+/// sent to the Router. The shape is one leading slash
+/// token of letters, digits, `-`, or `_` (one trailing
+/// sentence mark allowed): a path-like question such as
+/// `/etc/passwd is readable, why?` states a second slash
+/// in its first token and stays a question. Returns the
+/// refusal to print, or `None` for a real question.
+fn unknown_chat_command_refusal(question: &str) -> Option<String> {
+    let mut words = question.split_whitespace();
+    let first = words.next()?;
+    let has_more = words.next().is_some();
+    if matches!(first, "/exit" | "/quit" | "/status" | "/handoff") {
+        if has_more {
+            return Some(format!(
+                "`{first}` takes no arguments; state it alone (commands: /exit, /quit, /status, /handoff); nothing was sent"
+            ));
+        }
+        return None;
+    }
+    let name = first.strip_prefix('/')?;
+    let name = name.strip_suffix(['.', '!', '?']).unwrap_or(name);
+    let command_shaped = !name.is_empty()
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if command_shaped {
+        return Some(format!(
+            "unknown chat command `{first}`; commands: /exit, /quit, /status, /handoff; nothing was sent"
+        ));
+    }
+    None
 }
 
 fn run_chat(
@@ -4357,6 +4397,10 @@ fn run_chat(
         }
         if question == "/handoff" {
             println!("\n{}\n", conversation.handoff_task(HANDOFF_MAX_BYTES));
+            continue;
+        }
+        if let Some(refusal) = unknown_chat_command_refusal(question) {
+            println!(" {}{}{}", p.red, refusal, p.reset);
             continue;
         }
 

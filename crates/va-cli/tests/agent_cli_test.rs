@@ -1835,7 +1835,10 @@ fn invalid_plan_and_chat_ids_name_fix_arguments_not_inspect() {
         let (code, stdout, stderr) = run_cli_full(&root, &args);
         assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
         let doc = json_of(&stdout);
-        assert_eq!(doc["error"]["code"], "invalid_plan_id", "{args:?}: {stdout}");
+        assert_eq!(
+            doc["error"]["code"], "invalid_plan_id",
+            "{args:?}: {stdout}"
+        );
         assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
         assert!(
             doc["next_action_detail"]
@@ -1855,10 +1858,7 @@ fn invalid_plan_and_chat_ids_name_fix_arguments_not_inspect() {
                 .is_some_and(|e| e.contains("invalid conversation id") && e.contains("chat list")),
             "{stdout}"
         );
-        for args in [
-            vec!["chat", "handoff", id],
-            vec!["chat", "--continue", id],
-        ] {
+        for args in [vec!["chat", "handoff", id], vec!["chat", "--continue", id]] {
             let (code, stdout, stderr) = run_cli_full(&root, &args);
             assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
             assert!(
@@ -1869,8 +1869,10 @@ fn invalid_plan_and_chat_ids_name_fix_arguments_not_inspect() {
     }
     // Survivors: a well-formed id with no record stays a
     // missing record to inspect, on both surfaces.
-    let (code, stdout, stderr) =
-        run_cli_full(&root, &["agent", "plan-status", "plan-0123456789abcdef", "--json"]);
+    let (code, stdout, stderr) = run_cli_full(
+        &root,
+        &["agent", "plan-status", "plan-0123456789abcdef", "--json"],
+    );
     assert_eq!(code, 1, "{stdout} {stderr}");
     let doc = json_of(&stdout);
     assert_eq!(doc["error"]["code"], "plan_not_found", "{stdout}");

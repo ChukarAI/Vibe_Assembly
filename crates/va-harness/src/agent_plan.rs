@@ -34,8 +34,8 @@ use crate::agent_run::{
 };
 use crate::agent_runs::{
     acquire_plan_lock, append_event, invalid_plan_id_error, misplaced_plan_files, now_ms,
-    read_registry_file,
-    refuse_symlinked_registry_dirs, runs_dir, RegistryReadError, RUN_RECORD_MAX_BYTES,
+    read_registry_file, refuse_symlinked_registry_dirs, runs_dir, RegistryReadError,
+    RUN_RECORD_MAX_BYTES,
 };
 use crate::session::Session;
 
