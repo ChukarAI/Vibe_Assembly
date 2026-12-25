@@ -170,10 +170,12 @@ enum GraphAction {
     },
     /// Export the architecture diagram spec (candidate.json shape)
     /// generated from the workspace Cargo.toml manifests (ADR-201);
-    /// prints to stdout, or --out writes the file, or --check
-    /// fails when the file has drifted from the manifests
+    /// prints to stdout, or --out writes the file (refusing a
+    /// destination inside .ai/, at a secret path, or over an
+    /// existing file that is not a previous diagram spec), or
+    /// --check fails when the file has drifted from the manifests
     ExportDiagram {
-        /// Write the generated spec to this path
+        /// Write the generated spec to this path (a previous diagram spec regenerates in place; any other existing file, a secret path, and a path inside .ai/ refuse)
         #[arg(long)]
         out: Option<PathBuf>,
         /// Compare the generated spec against this file; exit 1
@@ -4840,6 +4842,46 @@ fn run_export_diagram(
             2,
             "--out and --check contradict: --check only compares and would leave the --out file unwritten; pass one of them",
         );
+    }
+    // ADR-470: the stated destination binds before anything
+    // is generated or written. `--out` used to overwrite
+    // whatever file the caller named at exit 0, a `.env`
+    // secret and a path inside `.ai/` included; the sync
+    // export destination guard (ADR-400) never reached this
+    // writer. An existing file regenerates only when it is
+    // a previous diagram spec, the documented drift remedy;
+    // anything else at the path is the caller's data.
+    if let Some(out_path) = out {
+        if let Some(error) = va_harness::operator_out_destination_error(
+            root,
+            out_path,
+            "diagram spec",
+            "diagram.json",
+        ) {
+            return refuse(json, 2, &error);
+        }
+        if out_path.symlink_metadata().is_ok() {
+            let previous_spec =
+                va_core::router::read_operator_text(out_path, va_core::router::SOURCE_MAX_BYTES)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .is_some_and(|doc| {
+                        doc.get("schema_version").and_then(|v| v.as_u64()) == Some(1)
+                            && doc.get("diagram_type").and_then(|v| v.as_str())
+                                == Some("architecture")
+                            && doc.get("components").is_some_and(|v| v.is_array())
+                    });
+            if !previous_spec {
+                return refuse(
+                    json,
+                    2,
+                    &format!(
+                        "--out {} already exists and is not a diagram spec; refusing to overwrite it, choose a new path for the diagram spec or remove the file first",
+                        out_path.display()
+                    ),
+                );
+            }
+        }
     }
     let generated = match va_harness::diagram_export::export_diagram_json(root) {
         Ok(text) => text,

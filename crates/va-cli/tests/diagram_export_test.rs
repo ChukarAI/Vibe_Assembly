@@ -59,3 +59,96 @@ fn diagram_check_fails_closed_on_drift() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn diagram_out_refuses_to_destroy_a_stated_destination() {
+    // ADR-470: `graph export-diagram --out` overwrote whatever
+    // file the caller named at exit 0: an ordinary existing
+    // file, a `.env` secret, and a new file inside `.ai/` all
+    // became the diagram spec. The sync export destination
+    // guard (ADR-400) never reached this writer. A previous
+    // diagram spec still regenerates in place, which is the
+    // documented drift remedy.
+    let base = std::env::temp_dir().join(format!("va-diagram-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".ai")).unwrap();
+    std::fs::write(
+        base.join("Cargo.toml"),
+        "[workspace]\nmembers = [\".\"]\n\n[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \"demo\"\n",
+    )
+    .unwrap();
+    let run_out = |path: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(["graph", "--json", "export-diagram", "--out", path])
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run diagram export");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    };
+
+    // An existing file that is not a diagram spec is the
+    // caller's data, not a regeneration target.
+    std::fs::write(base.join("diagram.json"), "ORIGINAL\n").unwrap();
+    let (code, stdout, stderr) = run_out("diagram.json");
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("\"next_action\":\"fix_arguments\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("not a diagram spec"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(base.join("diagram.json")).unwrap(),
+        "ORIGINAL\n"
+    );
+
+    // A secret-named destination refuses by name, stated or
+    // reached through an innocent symlink.
+    std::fs::write(base.join(".env"), "SECRET=1\n").unwrap();
+    let (code, stdout, stderr) = run_out(".env");
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.contains("secret"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(base.join(".env")).unwrap(),
+        "SECRET=1\n"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(base.join(".env"), base.join("link.json")).unwrap();
+        let (code, stdout, stderr) = run_out("link.json");
+        assert_eq!(code, 2, "{stdout} {stderr}");
+        assert_eq!(
+            std::fs::read_to_string(base.join(".env")).unwrap(),
+            "SECRET=1\n"
+        );
+    }
+
+    // The workspace state tree is never a diagram destination.
+    let (code, stdout, stderr) = run_out(".ai/diagram.json");
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.contains(".ai/"), "{stdout}");
+    assert!(!base.join(".ai/diagram.json").exists());
+
+    // Survivors: a new ordinary path writes, and regenerating
+    // over the previous spec (the drift remedy) still binds.
+    std::fs::remove_file(base.join("diagram.json")).unwrap();
+    let (code, stdout, stderr) = run_out("diagram.json");
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let spec = std::fs::read_to_string(base.join("diagram.json")).unwrap();
+    assert!(
+        spec.contains("\"diagram_type\": \"architecture\""),
+        "{spec}"
+    );
+    let (code, stdout, stderr) = run_out("diagram.json");
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(base.join("diagram.json")).unwrap(),
+        spec
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

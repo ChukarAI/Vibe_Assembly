@@ -274,6 +274,63 @@ pub fn is_secret_path(relative: &Path) -> bool {
     })
 }
 
+/// Judge an operator-stated `--out` destination before any
+/// writer touches it (ADR-470): the sync export guard
+/// (ADR-400) as one shared boundary, so a generated artifact
+/// never overwrites the workspace state tree or a secret.
+/// The judgement is canonical, so a symlinked spelling of
+/// either shape refuses as the file it resolves to. Outside
+/// the workspace the operator-named path keeps its
+/// authority, except a secret name: overwriting a secret
+/// with a generated artifact is the same loss wherever it
+/// sits. `None` means the destination may be written; an
+/// existing ordinary file is the caller's surface to judge
+/// (a previous artifact regenerates, anything else is data).
+pub fn operator_out_destination_error(
+    root: &Path,
+    path: &Path,
+    artifact: &str,
+    example: &str,
+) -> Option<String> {
+    let canonical_destination = path.canonicalize().ok().or_else(|| {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())?;
+        let name = path.file_name()?;
+        parent.canonicalize().ok().map(|parent| parent.join(name))
+    })?;
+    if let Ok(canonical_root) = root.canonicalize() {
+        if let Ok(relative) = canonical_destination.strip_prefix(&canonical_root) {
+            if relative
+                .components()
+                .next()
+                .is_some_and(|component| component.as_os_str().eq_ignore_ascii_case(".ai"))
+            {
+                return Some(format!(
+                    "{artifact} path {} is inside .ai/, the workspace agent-state tree; refusing to write there, choose a path outside .ai/, e.g. `{example}`",
+                    path.display()
+                ));
+            }
+            if is_secret_path(relative) {
+                return Some(format!(
+                    "{artifact} path {} matches the ADR-042 secret denylist and is never overwritten with the {artifact}; choose a path outside secret-looking locations, e.g. `{example}`",
+                    path.display()
+                ));
+            }
+            return None;
+        }
+    }
+    if let Some(name) = canonical_destination.file_name() {
+        if is_secret_path(Path::new(name)) {
+            return Some(format!(
+                "{artifact} path {} matches the ADR-042 secret denylist and is never overwritten with the {artifact}; choose a path outside secret-looking locations, e.g. `{example}`",
+                path.display()
+            ));
+        }
+    }
+    None
+}
+
 /// Read a workspace source file for a model-facing surface
 /// (ADR-213): confined to the workspace, bounded, regular
 /// file only, and secret-refusing on BOTH the requested
