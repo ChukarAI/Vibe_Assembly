@@ -81,3 +81,40 @@ fn desktop_help_version_write_failure_is_fail_closed() {
 
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn desktop_window_open_failure_is_fail_closed_not_a_panic() {
+    // ADR-463: every window-open site used expect, so a
+    // first launch with no display (SSH, a headless box, a
+    // service unit) panicked at 101 with a thread message
+    // instead of naming the failure like the overlay demo
+    // and the argument parser already do.
+    let cwd = temp_dir("window-open");
+    for args in [&[][..], &["--design-preview"][..], &["--workbench"][..]] {
+        let output = command(&cwd, args)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr_of(&output)
+        );
+        assert!(
+            stderr_of(&output).contains("failed to open"),
+            "{args:?}: {}",
+            stderr_of(&output)
+        );
+        assert!(
+            !stderr_of(&output).contains("panicked"),
+            "{args:?}: {}",
+            stderr_of(&output)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&cwd);
+}

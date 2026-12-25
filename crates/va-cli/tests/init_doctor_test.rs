@@ -2785,7 +2785,10 @@ fn cli_run_offline_mock_and_plain_preview_never_call_the_router() {
     // The preview survivor still resolves from the Router.
     let (code, stdout, stderr, seen) = run_counted(&["run", "--auto-combo"]);
     assert_eq!(code, 0, "{stdout} {stderr}");
-    assert_eq!(seen, 1, "preview --auto-combo must fetch once: {stdout} {stderr}");
+    assert_eq!(
+        seen, 1,
+        "preview --auto-combo must fetch once: {stdout} {stderr}"
+    );
 
     stop.store(true, Ordering::SeqCst);
     let _ = server.join();

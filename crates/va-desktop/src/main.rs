@@ -442,6 +442,21 @@ fn main() {
     }
 }
 
+/// ADR-463: a window that cannot open (no display on a
+/// headless first launch, a refused window server) names
+/// the failure and exits 1, like the overlay demo and the
+/// argument parser, instead of panicking at 101 through
+/// expect with a thread message a stranger cannot act on.
+fn open_window_or_exit<T>(opened: Result<T, impl std::fmt::Display>, what: &str) -> T {
+    match opened {
+        Ok(window) => window,
+        Err(error) => {
+            eprintln!("vibe-assembly-desktop: failed to open {what}: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn run(
     workspace: Workspace,
     error: Option<String>,
@@ -466,15 +481,16 @@ fn run(
                 ..Default::default()
             };
 
-            let _window = cx
-                .open_window(options, move |window, cx| {
+            let _window = open_window_or_exit(
+                cx.open_window(options, move |window, cx| {
                     let state = WorkbenchState::new(workspace, error, mode, language, model);
                     let view = cx.new(|cx| Workbench::new(state, cx));
                     let focus = view.read(cx).composer_focus.clone();
                     focus.focus(window);
                     view
-                })
-                .expect("failed to open the Vibe Assembly workbench window");
+                }),
+                "the Vibe Assembly workbench window",
+            );
 
             cx.activate(true);
         });
@@ -524,34 +540,44 @@ fn run_preview_window(mode: ExecutionMode, sample: Sample, title: &'static str) 
 
             match sample {
                 Sample::Obsidian => {
-                    cx.open_window(options, move |_window, cx| {
-                        cx.new(|_| design::preview::DesignPreview::new(mode))
-                    })
-                    .expect("failed to open the design preview window");
+                    open_window_or_exit(
+                        cx.open_window(options, move |_window, cx| {
+                            cx.new(|_| design::preview::DesignPreview::new(mode))
+                        }),
+                        "the design preview window",
+                    );
                 }
                 Sample::Paper => {
-                    cx.open_window(options, move |_window, cx| {
-                        cx.new(|_| design::friendly::FriendlyPreview::new(mode))
-                    })
-                    .expect("failed to open the design preview window");
+                    open_window_or_exit(
+                        cx.open_window(options, move |_window, cx| {
+                            cx.new(|_| design::friendly::FriendlyPreview::new(mode))
+                        }),
+                        "the design preview window",
+                    );
                 }
                 Sample::Midnight => {
-                    cx.open_window(options, move |_window, cx| {
-                        cx.new(|_| design::midnight::MidnightPreview::new(mode))
-                    })
-                    .expect("failed to open the design preview window");
+                    open_window_or_exit(
+                        cx.open_window(options, move |_window, cx| {
+                            cx.new(|_| design::midnight::MidnightPreview::new(mode))
+                        }),
+                        "the design preview window",
+                    );
                 }
                 Sample::Studio => {
-                    cx.open_window(options, move |_window, cx| {
-                        cx.new(|_| design::studio::StudioPreview::new(mode))
-                    })
-                    .expect("failed to open the design preview window");
+                    open_window_or_exit(
+                        cx.open_window(options, move |_window, cx| {
+                            cx.new(|_| design::studio::StudioPreview::new(mode))
+                        }),
+                        "the design preview window",
+                    );
                 }
                 Sample::Glass => {
-                    cx.open_window(options, move |_window, cx| {
-                        cx.new(|cx| design::glass::GlassPreview::new(mode, cx))
-                    })
-                    .expect("failed to open the design preview window");
+                    open_window_or_exit(
+                        cx.open_window(options, move |_window, cx| {
+                            cx.new(|cx| design::glass::GlassPreview::new(mode, cx))
+                        }),
+                        "the design preview window",
+                    );
                 }
             }
 
