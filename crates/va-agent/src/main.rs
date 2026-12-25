@@ -29,6 +29,9 @@ use va_core::va_eprintln as eprintln;
 )]
 struct Cli {
     /// Workspace root (defaults to searching upward from the current directory)
+    // ADR-461: a root stated in two placements refuses
+    // instead of silently keeping the last; clap globals
+    // otherwise override across levels.
     #[arg(long, global = true)]
     root: Option<PathBuf>,
 
@@ -100,8 +103,24 @@ fn main() -> ExitCode {
 /// as `Cli::parse()` rendered it.
 fn parse_cli() -> Cli {
     use clap::Parser as _;
-    match Cli::try_parse() {
-        Ok(cli) => cli,
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    match Cli::try_parse_from(&argv) {
+        Ok(cli) => {
+            // ADR-461: a --root stated in two placements
+            // refuses instead of silently keeping the last,
+            // as the JSON usage document when --json was
+            // stated.
+            if let Some(message) = va_core::process::duplicate_root_refusal(&argv) {
+                if va_core::process::argv_requests_json(&argv) {
+                    let doc = va_core::process::usage_error_json(&message);
+                    va_core::process::print_stdout(format_args!("{doc}"), true);
+                } else {
+                    va_core::process::print_stderr(format_args!("{message}"), true);
+                }
+                std::process::exit(2);
+            }
+            cli
+        }
         Err(error) => {
             let to_stderr = error.use_stderr();
             let rendered = error.render();
@@ -122,7 +141,6 @@ fn parse_cli() -> Cli {
                 // never prose the machine caller must parse
                 // by eye. Help and version answer as documents
                 // below (ADR-451).
-                let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
                 // ADR-457: an exact command name stated on
                 // the wrong surface names its home instead
                 // of clap's bare unrecognized subcommand or
@@ -160,7 +178,6 @@ fn parse_cli() -> Cli {
             // a document on the help and version displays too,
             // not prose at exit 0 it must parse by eye. Without
             // --json the human rendering below is unchanged.
-            let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
             // ADR-455: clap never validates what follows a
             // display flag, so a stated trailing argument
             // dropped behind the help or version at exit 0.

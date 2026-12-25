@@ -1526,3 +1526,56 @@ fn summary_refusal_honours_a_leaf_json_instead_of_answering_prose() {
     assert_eq!(code, 0, "{stdout} {stderr}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn a_root_stated_twice_across_placements_refuses_instead_of_dropping_one() {
+    // ADR-461: --root is a clap global, so it binds before
+    // the subcommand, after it, and inside the delegated
+    // agent group, but stating it in two placements silently
+    // kept the last and dropped the first, even a stated
+    // root that does not exist: `--root nope status --root .
+    // --json` answered the status document at exit 0 while
+    // the same placement twice refused cannot-be-used-
+    // multiple-times, so a cold agent that restated --root
+    // beside the leaf, as every leaf teaches, ran against a
+    // workspace it never chose and had to guess which stated
+    // root bound. Two stated roots now refuse by name.
+    let (base, root) = fresh_workspace("root-twice");
+    for args in [
+        vec!["--root", "nope", "status", "--root", ".", "--json"],
+        vec!["--root", ".", "status", "--root", "nope", "--json"],
+        vec!["--root=.", "status", "--root=.", "--json"],
+        vec!["--root", "nope", "agent", "roles", "--root", ".", "--json"],
+        vec!["--root", "nope", "agent", "--root", ".", "roles", "--json"],
+        vec!["--root", ".", "chat", "list", "--root", ".", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&root, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        let doc = json_of(&stdout);
+        assert_eq!(doc["kind"], "usage_error", "{args:?}: {stdout}");
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["error"]
+                .as_str()
+                .is_some_and(|e| { e.contains("--root") && e.contains("more than once") }),
+            "{args:?}: {stdout}"
+        );
+    }
+    // Survivors: one stated root binds in either placement,
+    // and --root stated as data after -- is the handoff id
+    // it states, never a second root.
+    for args in [
+        vec!["--root", ".", "status", "--json"],
+        vec!["status", "--root", ".", "--json"],
+        vec!["agent", "roles", "--root", ".", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&root, &args);
+        assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+    }
+    let (code, stdout, stderr) = run_cli_full(&root, &["chat", "handoff", "--", "--root"]);
+    assert!(
+        !stdout.contains("more than once") && !stderr.contains("more than once"),
+        "{code}: {stdout} {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

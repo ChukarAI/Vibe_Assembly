@@ -837,6 +837,41 @@ pub fn leaf_json_refusal(argv: &[OsString], agent_binary: bool, rendered: &str) 
     Some(message.to_string())
 }
 
+/// The refusal for a `--root` stated more than once
+/// (ADR-461): `--root` is a clap global, so it binds
+/// before the subcommand, after it, and inside the
+/// delegated agent group, but stating it in two placements
+/// silently kept the last and dropped the first, even a
+/// stated root that does not exist (`--root nope status
+/// --root . --json` answered the status document at exit
+/// 0), while the same placement twice refused cannot-be-
+/// used-multiple-times, so a cold agent that restated
+/// --root beside the leaf ran against a workspace it never
+/// chose and had to guess which stated root bound. Called
+/// only from each binary's successful-parse branch, where
+/// clap has already bound every token: no surface allows a
+/// hyphen value, so an exact `--root` or `--root=` token
+/// before a bare `--` is a stated root, never data, and
+/// data after `--` is never counted.
+pub fn duplicate_root_refusal(argv: &[OsString]) -> Option<String> {
+    let mut stated = 0usize;
+    for arg in argv.iter().skip(1) {
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if text == "--root" || text.starts_with("--root=") {
+            stated += 1;
+        }
+    }
+    (stated > 1).then(|| {
+        "error: --root stated more than once: state one --root in one placement, before or after the subcommand; nothing was executed"
+            .to_string()
+    })
+}
+
 /// Fold a recorded stderr failure into a binary's exit
 /// code: success becomes 1, failure codes pass through.
 pub fn exit_code_after_stderr_failure(code: ExitCode) -> ExitCode {

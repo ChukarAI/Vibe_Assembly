@@ -168,5 +168,17 @@ fn stated_root_refusal_names_fix_arguments_not_inspect() {
     // Survivor: an existing stated root still binds.
     let (code, stdout, stderr) = run_agent(&base, &["--root", ".", "roles", "--json"]);
     assert_eq!(code, 0, "{stdout} {stderr}");
+    // ADR-461: a root stated in two placements refuses
+    // instead of silently keeping the last, on this binary
+    // as on the human CLI.
+    for args in [
+        vec!["--root", "nope", "roles", "--root", ".", "--json"],
+        vec!["--root=.", "roles", "--root=.", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_agent(&base, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        assert!(stdout.contains("more than once"), "{args:?}: {stdout}");
+        assert!(stdout.contains("fix_arguments"), "{args:?}: {stdout}");
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
