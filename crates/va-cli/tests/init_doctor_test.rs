@@ -3098,7 +3098,11 @@ fn blocks_and_patch_refuse_secret_and_ai_state_files() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join(".ai")).unwrap();
     std::fs::write(base.join(".env"), "placeholder-first-line\nsecond\n").unwrap();
-    std::fs::write(base.join(".ai/state.txt"), "placeholder-state-line\nsecond\n").unwrap();
+    std::fs::write(
+        base.join(".ai/state.txt"),
+        "placeholder-state-line\nsecond\n",
+    )
+    .unwrap();
     std::fs::write(base.join("code.rs"), "fn main() {}\n").unwrap();
     #[cfg(unix)]
     {
@@ -3160,7 +3164,10 @@ fn blocks_and_patch_refuse_secret_and_ai_state_files() {
             );
         }
         assert!(
-            stdout.contains("secret") || stdout.contains(".ai/") || stderr.contains("secret") || stderr.contains(".ai/"),
+            stdout.contains("secret")
+                || stdout.contains(".ai/")
+                || stderr.contains("secret")
+                || stderr.contains(".ai/"),
             "{args:?} must name the refusal: {stdout} {stderr}"
         );
     }
@@ -3183,7 +3190,14 @@ fn blocks_and_patch_refuse_secret_and_ai_state_files() {
     assert_eq!(code, 0, "{stdout} {stderr}");
     let (code, stdout, stderr) = run_cli_full(
         &base,
-        &["patch", "code.rs", "--target", &hash, "fn main() { let _x = 1; }\n", "--json"],
+        &[
+            "patch",
+            "code.rs",
+            "--target",
+            &hash,
+            "fn main() { let _x = 1; }\n",
+            "--json",
+        ],
     );
     assert_eq!(code, 0, "{stdout} {stderr}");
     assert_eq!(

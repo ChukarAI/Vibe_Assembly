@@ -241,9 +241,10 @@ enum SyncAction {
     },
     /// Import a sync bundle: append-only merge, conflicts
     /// stated, never a silent overwrite; re-importing the
-    /// same bundle changes nothing
+    /// same bundle changes nothing (a secret-looking bundle
+    /// path refuses, symlink included)
     Import {
-        /// Bundle file to import
+        /// Bundle file to import (never a secret-looking path)
         path: PathBuf,
         /// Also write bundle file contents to workspace paths
         /// that do not exist yet (existing files are never
@@ -259,8 +260,9 @@ enum SyncAction {
     /// Verify a sync bundle (schema + every checksum) and
     /// summarize it without importing anything; a stated
     /// field no reader binds refuses instead of being dropped
+    /// (a secret-looking bundle path refuses, symlink included)
     Inspect {
-        /// Bundle file to inspect
+        /// Bundle file to inspect (never a secret-looking path)
         path: PathBuf,
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -3830,25 +3832,42 @@ fn run_prompt(
     }
 }
 
-/// Print one sync report as JSON, or one structured sync
-/// error. With `--json` the error is a JSON document on
-/// stdout (`{"error":{"kind":...,"message":...}}`) so a
-/// scripting caller parses one stream; without it, a human
-/// line on stderr. Exit code is 1 either way.
+/// Print one structured sync error. With `--json` the error
+/// is a JSON document on stdout
+/// (`{"error":{"kind":...,"message":...}}`) so a scripting
+/// caller parses one stream; without it, a human line on
+/// stderr. ADR-473: the next action follows who can fix
+/// the refusal. A stated bundle path the caller can correct
+/// (secret-looking, inside `.ai/`, or already existing
+/// without `--force`) names fix_arguments at exit 2, a
+/// missing workspace names init_workspace like every other
+/// surface, and bundle or workspace state names inspect at
+/// exit 1. Every sync error used to answer inspect, so a
+/// caller holding the wrong path was sent to inspect state
+/// that was never read.
 fn sync_error_exit(error: &SyncError, json: bool) -> ExitCode {
+    let (next_action, code) = match error.kind.as_str() {
+        "secret_path" | "invalid_bundle_path" => ("fix_arguments", 2),
+        "no_workspace" => ("init_workspace", 1),
+        _ => ("inspect", 1),
+    };
+    sync_error_exit_as(error, json, next_action, code)
+}
+
+fn sync_error_exit_as(error: &SyncError, json: bool, next_action: &str, code: u8) -> ExitCode {
     if json {
         println!(
             "{}",
             serde_json::json!({
                 "error": {"kind": error.kind, "message": error.message},
-                "next_action": "inspect",
+                "next_action": next_action,
                 "next_action_detail": error.message,
             })
         );
     } else {
         eprintln!("❌ sync {}: {}", error.kind, error.message);
     }
-    ExitCode::from(1)
+    ExitCode::from(code)
 }
 
 fn print_json_report<T: serde::Serialize>(report: &T) -> ExitCode {
@@ -3864,7 +3883,68 @@ fn print_json_report<T: serde::Serialize>(report: &T) -> ExitCode {
     }
 }
 
-fn read_bundle_file(path: &Path) -> Result<String, SyncError> {
+/// ADR-473: judge the stated bundle path before any read,
+/// the CLI read twin of the MCP refusal (ADR-214). A valid
+/// bundle copied under a secret name inspected and imported
+/// at success, and an innocent-named symlink alias to a
+/// secret file did the same, because import and inspect
+/// handed the caller-named path straight to the reader
+/// while export already refused the same shapes as a
+/// destination. The judgement mirrors the export
+/// destination (ADR-400): the canonical target judged
+/// root-relative inside the workspace, so an alias to a
+/// secret file refuses as the file it resolves to, and by
+/// its final name outside it, so a bundle under an ordinary
+/// directory that merely carries a secret-looking ancestor
+/// name still reads; a missing secret-looking path refuses
+/// the same way, so the refusal is no existence oracle. An
+/// ordinary bundle, a symlink to one included, reads as
+/// before.
+fn read_bundle_file(root: Option<&Path>, path: &Path) -> Result<String, SyncError> {
+    let canonical_destination = path.canonicalize().ok().or_else(|| {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())?;
+        let name = path.file_name()?;
+        parent.canonicalize().ok().map(|parent| parent.join(name))
+    });
+    let secret = match (&canonical_destination, root) {
+        (Some(destination), Some(root)) => match root.canonicalize() {
+            Ok(canonical_root) => match destination.strip_prefix(&canonical_root) {
+                Ok(relative) => va_harness::is_secret_path(relative),
+                Err(_) => destination
+                    .file_name()
+                    .is_some_and(|name| va_harness::is_secret_path(Path::new(name))),
+            },
+            Err(_) => destination
+                .file_name()
+                .is_some_and(|name| va_harness::is_secret_path(Path::new(name))),
+        },
+        (Some(destination), None) => destination
+            .file_name()
+            .is_some_and(|name| va_harness::is_secret_path(Path::new(name))),
+        // Nothing canonical to judge (a missing path under a
+        // missing parent): the stated spelling binds, so a
+        // secret-looking name refuses whether or not the
+        // file exists.
+        (None, _) => {
+            if path.is_relative() {
+                va_harness::is_secret_path(path)
+            } else {
+                path.file_name()
+                    .is_some_and(|name| va_harness::is_secret_path(Path::new(name)))
+            }
+        }
+    };
+    if secret {
+        return Err(SyncError {
+            kind: "secret_path".to_string(),
+            message: format!(
+                "bundle path {} matches the ADR-042 secret denylist and is never read as a sync bundle; choose a bundle path outside secret-looking locations, e.g. `sync.va-sync.jsonl`",
+                path.display()
+            ),
+        });
+    }
     read_bundle_text(path)
 }
 
@@ -3947,7 +4027,7 @@ fn run_sync(
                 return sync_error_exit(
                     &SyncError {
                         kind: "no_workspace".to_string(),
-                        message: "no .ai/ directory found at or above the current                                   directory; sync export needs a workspace"
+                        message: "no .ai/ directory found at or above the current directory; sync export needs a workspace; run `vibe-assembly init .` to initialise this directory, or cd into an existing workspace; nothing was created"
                             .to_string(),
                     },
                     global_json || *json,
@@ -3958,15 +4038,20 @@ fn run_sync(
                 return sync_error_exit(&error, global_json || *json);
             }
             if path.exists() && !force {
-                return sync_error_exit(
+                // ADR-473: the stated destination and the
+                // missing flag are the caller's to fix, not
+                // state to inspect.
+                return sync_error_exit_as(
                     &SyncError {
                         kind: "io".to_string(),
                         message: format!(
-                            "bundle file {} already exists; pass --force to overwrite it",
+                            "bundle file {} already exists; pass --force to overwrite it, or choose a new bundle path",
                             path.display()
                         ),
                     },
                     global_json || *json,
+                    "fix_arguments",
+                    2,
                 );
             }
             let (bundle, report) = match export_bundle(
@@ -4054,14 +4139,14 @@ fn run_sync(
                 return sync_error_exit(
                     &SyncError {
                         kind: "no_workspace".to_string(),
-                        message: "no .ai/ directory found at or above the current                                   directory; sync import needs a workspace"
+                        message: "no .ai/ directory found at or above the current directory; sync import needs a workspace; run `vibe-assembly init .` to initialise this directory, or cd into an existing workspace; nothing was created"
                             .to_string(),
                     },
                     global_json || *json,
                 );
             };
             let path = &resolve_under_root(stated_root, path);
-            let text = match read_bundle_file(path) {
+            let text = match read_bundle_file(Some(root), path) {
                 Ok(text) => text,
                 Err(error) => return sync_error_exit(&error, global_json || *json),
             };
@@ -4120,7 +4205,7 @@ fn run_sync(
         }
         SyncAction::Inspect { path, json } => {
             let path = &resolve_under_root(stated_root, path);
-            let text = match read_bundle_file(path) {
+            let text = match read_bundle_file(root, path) {
                 Ok(text) => text,
                 Err(error) => return sync_error_exit(&error, global_json || *json),
             };

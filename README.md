@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1646 tests in the workspace (1644 passing locally; the 2
+**Current status:** 1647 tests in the workspace (1645 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -303,8 +303,9 @@ bundle (`.va-sync.jsonl`) carrying your conversations, run metadata, and a
 workspace manifest (paths, sizes, SHA-256 hashes — no file contents unless
 you pass `--include-contents`; secret-denied paths like `.env` are never
 included and are named in the export report). The export destination
-refuses inside `.ai/` or at a secret path, and a previous bundle at the
-destination is kept out of its own manifest. Move the file to another
+refuses inside `.ai/` or at a secret path, import and inspect refuse a
+secret-looking bundle path (a symlink alias included), and a previous
+bundle at the destination is kept out of its own manifest. Move the file to another
 device by any channel and `sync import <file>` merges it append-only:
 new conversations and runs are added, existing ones gain only what they
 lack, conflicts are stated and the local copy always wins, and importing
@@ -1391,7 +1392,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1646 tests (1644 passing locally; 2 pre-existing sandbox
+Current workspace: **1647 tests (1645 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

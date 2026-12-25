@@ -211,6 +211,132 @@ fn sync_export_destination_binds_and_never_carries_itself() {
     let _ = std::fs::remove_dir_all(source.parent().unwrap());
 }
 
+fn run_cli_code(root: &Path, args: &[&str]) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("run vibe-assembly");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+#[test]
+fn sync_read_refuses_secret_bundle_paths_and_stated_refusals_name_the_next_action() {
+    // ADR-473: the CLI read twin of the MCP secret-bundle
+    // refusal (ADR-214) was missing, and every sync error
+    // answered next_action inspect at exit 1. A valid bundle
+    // copied under a secret name inspected and imported at
+    // success, a symlink alias to it did the same, and the
+    // export destination refusals ADR-400 added sent a
+    // caller who could fix the stated path to inspect state
+    // instead, as did the no-workspace refusal every other
+    // surface answers with init_workspace.
+    let source = temp_workspace("secret_read_src");
+    seed(&source);
+    let (ok, stdout, stderr) =
+        run_cli(&source, &["sync", "export", "real.va-sync.jsonl", "--json"]);
+    assert!(ok, "export failed: {stdout} {stderr}");
+    // The same valid bundle under a secret name, plus an
+    // innocent-named symlink alias to it.
+    std::fs::copy(source.join("real.va-sync.jsonl"), source.join(".env")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".env", source.join("alias.va-sync.jsonl")).unwrap();
+
+    for args in [
+        vec!["sync", "inspect", ".env", "--json"],
+        vec!["sync", "import", ".env", "--json"],
+        #[cfg(unix)]
+        vec!["sync", "inspect", "alias.va-sync.jsonl", "--json"],
+        #[cfg(unix)]
+        vec!["sync", "import", "alias.va-sync.jsonl", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_cli_code(&source, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        let error: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(error["error"]["kind"], "secret_path", "{args:?}: {error}");
+        assert_eq!(error["next_action"], "fix_arguments", "{args:?}: {error}");
+    }
+    // A missing secret-looking path refuses the same way, so
+    // the refusal is no existence oracle.
+    let (code, stdout, _) = run_cli_code(&source, &["sync", "inspect", "missing/.env", "--json"]);
+    assert_eq!(code, 2, "{stdout}");
+    let error: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(error["error"]["kind"], "secret_path", "{error}");
+
+    // The ordinary bundle still inspects and imports.
+    let (ok, stdout, stderr) = run_cli(
+        &source,
+        &["sync", "inspect", "real.va-sync.jsonl", "--json"],
+    );
+    assert!(ok, "inspect failed: {stdout} {stderr}");
+
+    // Stated export destinations name fix_arguments at exit
+    // 2, and an existing destination without --force names
+    // the flag the caller can add.
+    for (args, kind) in [
+        (
+            vec!["sync", "export", ".env", "--force", "--json"],
+            "secret_path",
+        ),
+        (
+            vec![
+                "sync",
+                "export",
+                ".ai/chats/chat-cli.jsonl",
+                "--force",
+                "--json",
+            ],
+            "invalid_bundle_path",
+        ),
+        (vec!["sync", "export", "real.va-sync.jsonl", "--json"], "io"),
+    ] {
+        let (code, stdout, stderr) = run_cli_code(&source, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        let error: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(error["error"]["kind"], kind, "{args:?}: {error}");
+        assert_eq!(error["next_action"], "fix_arguments", "{args:?}: {error}");
+    }
+
+    // A corrupt ordinary bundle is state to inspect, exit 1.
+    std::fs::write(source.join("bad.va-sync.jsonl"), "{\"type\":\"x\"}\n").unwrap();
+    let (code, stdout, _) =
+        run_cli_code(&source, &["sync", "inspect", "bad.va-sync.jsonl", "--json"]);
+    assert_eq!(code, 1, "{stdout}");
+    let error: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(error["error"]["kind"], "corrupt_bundle", "{error}");
+    assert_eq!(error["next_action"], "inspect", "{error}");
+
+    // Outside a workspace, export and import name
+    // init_workspace like every other surface.
+    let bare = source.parent().unwrap().join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    for args in [
+        vec!["sync", "export", "b.va-sync.jsonl", "--json"],
+        vec!["sync", "import", "b.va-sync.jsonl", "--json"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .current_dir(&bare)
+            .args(&args)
+            .output()
+            .expect("run vibe-assembly");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let error: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(error["error"]["kind"], "no_workspace", "{args:?}: {error}");
+        assert_eq!(error["next_action"], "init_workspace", "{args:?}: {error}");
+        assert!(
+            !error["error"]["message"].as_str().unwrap().contains("  "),
+            "{args:?}: {error}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(source.parent().unwrap());
+}
+
 #[test]
 fn sync_corrupt_bundle_fails_with_structured_error() {
     let target = temp_workspace("corrupt_dst");
