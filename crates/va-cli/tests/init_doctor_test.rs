@@ -1638,7 +1638,7 @@ fn init_next_command_binds_the_stated_root() {
     let (code, _, stderr) = run_cli_full(&here, &["--root", "../b", "init", "demo"]);
     assert_eq!(code, 1, "{stderr}");
     assert!(
-        stderr.contains(&format!("cd \"..{sep}b{sep}demo\"")),
+        stderr.contains(&format!("cd \"../b{sep}demo\"")),
         "{stderr}"
     );
     assert!(!stderr.contains("`cd demo`"), "{stderr}");

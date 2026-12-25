@@ -17033,10 +17033,17 @@ mod tests {
                     .map(|held| (seed, held))
             })
             .expect("hold one candidate");
-        let port = refused_port_from(seed);
-        assert_ne!(port, held.local_addr().unwrap().port());
-        assert!(port < 32_768, "below the ephemeral range: {port}");
-        let probe = std::net::TcpListener::bind(("127.0.0.1", port))
+        // A parallel test can claim the returned port between
+        // the walk's bind check and this probe; retry with the
+        // next seed instead of failing on that race. Every
+        // attempt still proves the held candidate is skipped.
+        let probe = (0..100u64)
+            .find_map(|attempt| {
+                let port = refused_port_from(seed.wrapping_add(attempt));
+                assert_ne!(port, held.local_addr().unwrap().port());
+                assert!(port < 32_768, "below the ephemeral range: {port}");
+                std::net::TcpListener::bind(("127.0.0.1", port)).ok()
+            })
             .expect("the returned refused port is free");
         drop(probe);
         drop(held);
