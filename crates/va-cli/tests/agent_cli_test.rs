@@ -1110,6 +1110,236 @@ fn stated_argument_refusals_name_fix_arguments_not_inspect() {
 }
 
 #[test]
+fn archive_surface_argument_refusals_name_fix_arguments_not_inspect() {
+    // ADR-465: the orient, prior-art, and incident-record
+    // agent commands answered every harness refusal through
+    // the plain inspect boundary, so a stated argument the
+    // caller can correct (an empty query, an out-of-range
+    // budget, an expansion step with no receipt, a blank
+    // incident field) read as runtime state to inspect, while
+    // the human CLI twin answered fix_arguments at exit 2 and
+    // the MCP twin answered invalid_params with fix_arguments
+    // for the same stated values. The cold agent switching on
+    // next_action was sent to inspect the workspace instead of
+    // fixing its arguments. Stated-argument refusals on these
+    // surfaces now name fix_arguments; archive state failures
+    // (a duplicate signature, an incoherent incident store)
+    // stay inspect. The twins mislabelled the other direction:
+    // the human CLI answered exit 2 fix_arguments for archive
+    // state failures too, and MCP answered invalid_params, so
+    // a caller was sent to fix arguments that were already
+    // right; state failures now answer inspect at exit 1 on
+    // the human CLI and a tool error on MCP.
+    let (base, root) = fresh_workspace("archive-fix-arguments");
+    let run = |args: &[&str]| -> (bool, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(args)
+            .current_dir(&root)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run vibe-assembly");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+        )
+    };
+    for args in [
+        vec![
+            "agent",
+            "orient",
+            "--query",
+            "",
+            "--budget-bytes",
+            "4000",
+            "--json",
+        ],
+        vec![
+            "agent",
+            "orient",
+            "--query",
+            "hi",
+            "--budget-bytes",
+            "0",
+            "--json",
+        ],
+        vec![
+            "agent",
+            "orient",
+            "--query",
+            "quantum telescope",
+            "--budget-bytes",
+            "4000",
+            "--step",
+            "1",
+            "--json",
+        ],
+        vec![
+            "agent",
+            "orient",
+            "--query",
+            "quantum telescope",
+            "--budget-bytes",
+            "4000",
+            "--seen-file",
+            "nope.rs",
+            "--json",
+        ],
+        vec!["agent", "prior-art", "--query", "", "--json"],
+        vec!["agent", "prior-art", "--query", "the and of", "--json"],
+        vec![
+            "agent",
+            "incident-record",
+            "--signature",
+            "",
+            "--symptom",
+            "s",
+            "--root-cause",
+            "r",
+            "--verified-fix",
+            "f",
+            "--regression-guard",
+            "g",
+            "--json",
+        ],
+        vec![
+            "agent",
+            "incident-record",
+            "--signature",
+            "sig",
+            "--symptom",
+            " ",
+            "--root-cause",
+            "r",
+            "--verified-fix",
+            "f",
+            "--regression-guard",
+            "g",
+            "--json",
+        ],
+    ] {
+        let (ok, stdout) = run(&args);
+        assert!(!ok, "{args:?}: {stdout}");
+        assert_eq!(
+            json_of(&stdout)["next_action"],
+            "fix_arguments",
+            "{args:?}: {stdout}"
+        );
+    }
+    // State failures stay inspect: recording the same
+    // signature twice, then a store stating it twice.
+    let record = [
+        "agent",
+        "incident-record",
+        "--signature",
+        "dup-sig",
+        "--symptom",
+        "s",
+        "--root-cause",
+        "r",
+        "--verified-fix",
+        "f",
+        "--regression-guard",
+        "g",
+        "--json",
+    ];
+    let (ok, stdout) = run(&record);
+    assert!(ok, "{stdout}");
+    let (ok, stdout) = run(&record);
+    assert!(!ok, "{stdout}");
+    assert_eq!(json_of(&stdout)["next_action"], "inspect", "{stdout}");
+    let store = root.join(".ai/INCIDENTS.md");
+    let text = std::fs::read_to_string(&store).unwrap();
+    let block = text[text.find("### ").unwrap()..].to_string();
+    std::fs::write(&store, format!("{text}\n{block}")).unwrap();
+    for args in [
+        vec![
+            "agent",
+            "prior-art",
+            "--query",
+            "quantum telescope",
+            "--json",
+        ],
+        vec!["agent", "incident-list", "--json"],
+    ] {
+        let (ok, stdout) = run(&args);
+        assert!(!ok, "{args:?}: {stdout}");
+        assert_eq!(
+            json_of(&stdout)["next_action"],
+            "inspect",
+            "{args:?}: {stdout}"
+        );
+    }
+    // Human CLI twin: stated arguments refuse at exit 2
+    // fix_arguments, archive state at exit 1 inspect, with
+    // the incoherent store above still stated.
+    let run_code = |args: &[&str]| -> (Option<i32>, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(args)
+            .current_dir(&root)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run vibe-assembly");
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+        )
+    };
+    for args in [
+        vec!["prior-art", "--query", "", "--json"],
+        vec![
+            "incident-record",
+            "--signature",
+            "",
+            "--symptom",
+            "s",
+            "--root-cause",
+            "r",
+            "--verified-fix",
+            "f",
+            "--regression-guard",
+            "g",
+            "--json",
+        ],
+    ] {
+        let (code, stdout) = run_code(&args);
+        assert_eq!(code, Some(2), "{args:?}: {stdout}");
+        assert_eq!(
+            json_of(&stdout)["next_action"],
+            "fix_arguments",
+            "{args:?}: {stdout}"
+        );
+    }
+    for args in [
+        vec!["prior-art", "--query", "quantum telescope", "--json"],
+        vec!["incident-list", "--json"],
+        vec!["archive-baseline", "--json"],
+        vec![
+            "incident-record",
+            "--signature",
+            "fresh-sig",
+            "--symptom",
+            "s",
+            "--root-cause",
+            "r",
+            "--verified-fix",
+            "f",
+            "--regression-guard",
+            "g",
+            "--json",
+        ],
+    ] {
+        let (code, stdout) = run_code(&args);
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        assert_eq!(
+            json_of(&stdout)["next_action"],
+            "inspect",
+            "{args:?}: {stdout}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn help_and_version_refuse_stated_trailing_arguments_instead_of_dropping_them() {
     // ADR-455: clap answers --help and --version the moment it
     // reaches them and never validates what follows, so

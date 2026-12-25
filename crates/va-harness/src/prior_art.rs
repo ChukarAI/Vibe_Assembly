@@ -146,13 +146,12 @@ fn excerpt_around(text: &str, tokens: &BTreeSet<String>) -> String {
     excerpt.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Search the workspace archive for precedent on `query`
-/// (ADR-425, wave 340). Fail-closed: an archive file that
-/// exists but cannot be read (symlink, special file, over
-/// cap) refuses naming the file; a misplaced experience file
-/// refuses through the checked experience load. Absent
-/// sources are stated in the document.
-pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
+/// Validate the stated prior-art query (ADR-465): every
+/// refusal here is a stated argument the caller can correct,
+/// so a surface can label it `fix_arguments` before the
+/// archive state is read, whose failures stay `inspect`.
+/// Returns the searchable tokens the search binds.
+pub fn validate_prior_art_query(query: &str) -> Result<BTreeSet<String>, String> {
     let query = query.trim();
     if query.is_empty() {
         return Err(
@@ -179,6 +178,18 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
                 .to_string(),
         );
     }
+    Ok(tokens)
+}
+
+/// Search the workspace archive for precedent on `query`
+/// (ADR-425, wave 340). Fail-closed: an archive file that
+/// exists but cannot be read (symlink, special file, over
+/// cap) refuses naming the file; a misplaced experience file
+/// refuses through the checked experience load. Absent
+/// sources are stated in the document.
+pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
+    let query = query.trim();
+    let tokens = validate_prior_art_query(query)?;
 
     // A stated incident store that cannot bind refuses
     // here too (ADR-430), instead of an empty archive or

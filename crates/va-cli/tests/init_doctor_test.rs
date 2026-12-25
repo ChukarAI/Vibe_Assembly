@@ -813,8 +813,7 @@ fn recursive_and_tournament_refuse_where_they_cannot_bind() {
         );
         if args.contains(&"--stream-jsonl") {
             assert!(
-                stdout.contains("\"status\":\"error\"")
-                    || stdout.contains("\"status\": \"error\""),
+                stdout.contains("\"status\":\"error\"") || stdout.contains("\"status\": \"error\""),
                 "{args:?} refusal stays JSON: {stdout}"
             );
         }
@@ -829,10 +828,8 @@ fn recursive_and_tournament_refuse_where_they_cannot_bind() {
     let (code, stdout, stderr) = run_cli_full(&base, &["run", "--tournament"]);
     assert_eq!(code, 0, "{stdout} {stderr}");
     assert!(stdout.contains("Tournament Mode: ACTIVE"), "{stdout}");
-    let (code, stdout, stderr) =
-        run_cli_full(&base, &["run", "--offline-mock", "--prompt", "hi"]);
+    let (code, stdout, stderr) = run_cli_full(&base, &["run", "--offline-mock", "--prompt", "hi"]);
     assert_eq!(code, 0, "{stdout} {stderr}");
-
 
     let _ = std::fs::remove_dir_all(&base);
 }

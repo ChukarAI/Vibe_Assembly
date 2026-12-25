@@ -3833,10 +3833,22 @@ pub fn run_agent(
                     print_orient_doc(&doc, *json);
                     ExitCode::SUCCESS
                 }
-                Err(message) => agent_error(&message, *json),
+                // ADR-465: every orient refusal states an
+                // argument the caller can correct (the query,
+                // the budgets, the receipt shape, a seen file
+                // that does not bind), as the human CLI and MCP
+                // twins already label it; nothing here reads
+                // archive state that could fail instead.
+                Err(message) => agent_refuse_arguments(&message, *json),
             }
         }
         AgentCommand::PriorArt { query, json } => {
+            // ADR-465: a stated query that cannot bind
+            // refuses as fix_arguments before the archive is
+            // read; archive state failures below stay inspect.
+            if let Err(message) = va_harness::prior_art::validate_prior_art_query(query) {
+                return agent_refuse_arguments(&message, *json);
+            }
             match va_harness::prior_art::prior_art(root, query) {
                 Ok(doc) => {
                     print_prior_art_doc(&doc, *json);
@@ -3861,6 +3873,13 @@ pub fn run_agent(
                 verified_fix: verified_fix.clone(),
                 regression_guard: regression_guard.clone(),
             };
+            // ADR-465: a stated incident field that cannot
+            // bind refuses as fix_arguments before the store
+            // is read; store state failures (a duplicate
+            // signature, an incoherent store) stay inspect.
+            if let Err(message) = va_harness::incident::validate_incident_shape(&entry) {
+                return agent_refuse_arguments(&message, *json);
+            }
             match va_harness::incident::record_incident(root, entry) {
                 Ok(recorded) => {
                     let total = va_harness::incident::load_incidents(root)

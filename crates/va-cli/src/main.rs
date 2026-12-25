@@ -1308,6 +1308,13 @@ fn real_main() -> ExitCode {
                 verified_fix: verified_fix.clone(),
                 regression_guard: regression_guard.clone(),
             };
+            // ADR-465: a stated field that cannot bind
+            // refuses at exit 2 (fix_arguments) before the
+            // store is read; store state failures below are
+            // inspect at exit 1.
+            if let Err(message) = va_harness::incident::validate_incident_shape(&entry) {
+                return refuse(cli.json || *json, 2, &message);
+            }
             return match va_harness::incident::record_incident(&root, entry) {
                 Ok(recorded) => {
                     let total = va_harness::incident::load_incidents(&root)
@@ -1325,27 +1332,32 @@ fn real_main() -> ExitCode {
                     );
                     ExitCode::SUCCESS
                 }
-                Err(message) => refuse(cli.json || *json, 2, &message),
+                Err(message) => refuse(cli.json || *json, 1, &message),
             };
         }
         Some(Command::IncidentList { json }) => {
+            // ADR-465: no stated argument can fail here, so a
+            // store that cannot bind is inspect at exit 1.
             let root = Workspace::discover(&start).unwrap_or(start);
             return match va_harness::incident::list_incidents(&root) {
                 Ok(doc) => {
                     va_agent::commands::print_incident_doc(&doc, cli.json || *json);
                     ExitCode::SUCCESS
                 }
-                Err(message) => refuse(cli.json || *json, 2, &message),
+                Err(message) => refuse(cli.json || *json, 1, &message),
             };
         }
         Some(Command::ArchiveBaseline { record, json }) => {
+            // ADR-465: the stated --record flag cannot fail,
+            // so an archive that cannot bind is inspect at
+            // exit 1, not fix_arguments.
             let root = Workspace::discover(&start).unwrap_or(start);
             return match va_harness::prior_art::archive_baseline(&root, *record) {
                 Ok(doc) => {
                     va_agent::commands::print_archive_baseline_doc(&doc, cli.json || *json);
                     ExitCode::SUCCESS
                 }
-                Err(message) => refuse(cli.json || *json, 2, &message),
+                Err(message) => refuse(cli.json || *json, 1, &message),
             };
         }
         Some(Command::Graph {
@@ -4517,14 +4529,22 @@ fn run_orient(root: &Path, request: &va_harness::repomap::OrientRequest, json: b
 
 /// Prior-art gate (ADR-425): the shared archive search,
 /// printed in the asked shape; a query that cannot bind
-/// refuses at exit 2 naming it.
+/// refuses at exit 2 naming it, archive state at exit 1
+/// (ADR-465).
 fn run_prior_art(root: &Path, query: &str, json: bool) -> ExitCode {
+    // ADR-465: a stated query that cannot bind refuses at
+    // exit 2 (fix_arguments) before the archive is read;
+    // archive state failures below are inspect at exit 1,
+    // never mislabelled as an argument the caller can fix.
+    if let Err(message) = va_harness::prior_art::validate_prior_art_query(query) {
+        return refuse(json, 2, &message);
+    }
     match va_harness::prior_art::prior_art(root, query) {
         Ok(doc) => {
             va_agent::commands::print_prior_art_doc(&doc, json);
             ExitCode::SUCCESS
         }
-        Err(message) => refuse(json, 2, &message),
+        Err(message) => refuse(json, 1, &message),
     }
 }
 

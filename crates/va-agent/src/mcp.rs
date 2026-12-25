@@ -5178,8 +5178,14 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     json!({"code": -32602, "message": "Missing required argument `query` (the idea or wave to check for precedent)"})
                 })?
                 .to_string();
-            let doc = va_harness::prior_art::prior_art(r, &query)
+            // ADR-465: a stated query that cannot bind is
+            // invalid_params (fix_arguments) before the
+            // archive is read; archive state failures are a
+            // tool error (inspect), never invalid_params.
+            va_harness::prior_art::validate_prior_art_query(&query)
                 .map_err(|message| json!({"code": -32602, "message": message}))?;
+            let doc = va_harness::prior_art::prior_art(r, &query)
+                .map_err(|message| json!({"code": -32000, "message": message}))?;
             Ok(tool_text(
                 &serde_json::to_value(&doc).unwrap_or(Value::Null),
             ))
@@ -5202,8 +5208,14 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 verified_fix: field("verified_fix")?,
                 regression_guard: field("regression_guard")?,
             };
-            let recorded = va_harness::incident::record_incident(r, entry)
+            // ADR-465: a stated field that cannot bind is
+            // invalid_params (fix_arguments) before the store
+            // is read; store state failures are a tool error
+            // (inspect), never invalid_params.
+            va_harness::incident::validate_incident_shape(&entry)
                 .map_err(|message| json!({"code": -32602, "message": message}))?;
+            let recorded = va_harness::incident::record_incident(r, entry)
+                .map_err(|message| json!({"code": -32000, "message": message}))?;
             let total = va_harness::incident::load_incidents(r)
                 .map(|entries| entries.len())
                 .unwrap_or(0);
@@ -6115,6 +6127,61 @@ mod tests {
         assert_eq!(resp["error"]["code"], -32000, "{resp}");
         assert_eq!(resp["error"]["data"]["kind"], "tool_error", "{resp}");
         assert_eq!(resp["error"]["data"]["next_action"], "inspect", "{resp}");
+        // ADR-465: archive surfaces split the same way. A
+        // stated prior-art query or incident field that cannot
+        // bind is invalid_params fix_arguments; archive state
+        // that cannot bind (here a store stating one signature
+        // twice) is a tool error inspect, never invalid_params
+        // for arguments that were already right.
+        let resp = call_tool(&root, "vibe_assembly_prior_art", json!({ "query": "" }));
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        assert_eq!(
+            resp["error"]["data"]["next_action"], "fix_arguments",
+            "{resp}"
+        );
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_record_incident",
+            json!({
+                "signature": "", "symptom": "s", "root_cause": "r",
+                "verified_fix": "f", "regression_guard": "g"
+            }),
+        );
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        assert_eq!(
+            resp["error"]["data"]["next_action"], "fix_arguments",
+            "{resp}"
+        );
+        let entry = "### dup-sig\n- date: 2026-12-25\n- symptom: s\n- root_cause: r\n- verified_fix: f\n- regression_guard: g\n";
+        std::fs::write(
+            root.join(".ai/INCIDENTS.md"),
+            format!("# Incidents\n\n{entry}\n{entry}"),
+        )
+        .unwrap();
+        for (tool, args) in [
+            (
+                "vibe_assembly_prior_art",
+                json!({ "query": "quantum telescope" }),
+            ),
+            (
+                "vibe_assembly_record_incident",
+                json!({
+                    "signature": "fresh-sig", "symptom": "s", "root_cause": "r",
+                    "verified_fix": "f", "regression_guard": "g"
+                }),
+            ),
+        ] {
+            let resp = call_tool(&root, tool, args);
+            assert_eq!(resp["error"]["code"], -32000, "{tool}: {resp}");
+            assert_eq!(
+                resp["error"]["data"]["kind"], "tool_error",
+                "{tool}: {resp}"
+            );
+            assert_eq!(
+                resp["error"]["data"]["next_action"], "inspect",
+                "{tool}: {resp}"
+            );
+        }
         // An error with its own structured data keeps it whole.
         let resp = call_tool(&root, "vibe_assembly_orientt", json!({}));
         assert_eq!(resp["error"]["data"]["kind"], "unknown_tool", "{resp}");
