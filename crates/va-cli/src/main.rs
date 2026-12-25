@@ -453,6 +453,8 @@ enum Command {
     /// Archive-as-baseline (ADR-429): fingerprint the archive
     /// plus environment; a canary is owed only on drift.
     /// --record writes the baseline; without it, read-only.
+    /// A stated baseline at the root or under an underscore
+    /// or backup name refuses by name (ADR-431).
     ArchiveBaseline {
         /// Record the current archive as the baseline
         #[arg(long)]

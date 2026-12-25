@@ -393,6 +393,112 @@ fn archive_sources(root: &Path) -> Result<std::collections::BTreeMap<String, Str
     Ok(sources)
 }
 
+/// Refuse a stated archive baseline that cannot bind
+/// where it sits (ADR-431): a baseline stated at the
+/// workspace root, or under an underscore, case-variant,
+/// or backup json name inside `.ai/`, in the shapes a
+/// cold agent guesses first beside the one hyphenated
+/// name in a directory of underscore names. The check
+/// judged only `.ai/archive-baseline.json`, so a stated
+/// baseline read as no baseline and owed a record, a
+/// record beside it claimed success while the stated
+/// copy still could not bind, and beside a coherent
+/// canonical baseline the canonical read as the whole
+/// while the stated copy kept an older fingerprint. The
+/// scan covers the two flat shapes only, bounded per
+/// directory like the incident scan (ADR-430); a nested
+/// document and an unrelated stray state no baseline. A
+/// missing directory states nothing, and a `.ai` wearing
+/// a plain-file or symlink shape keeps the canonical
+/// read refusal that owns it.
+fn refuse_misplaced_archive_baseline_files(root: &Path) -> Result<(), String> {
+    const BASELINE_DIR_MAX_ENTRIES: usize = 8_192;
+    fn cannot_bind(name: &str, in_ai: bool) -> bool {
+        if in_ai && name == "archive-baseline.json" {
+            return false;
+        }
+        // On a case-insensitive filesystem a case-variant
+        // name inside `.ai/` is the canonical file itself,
+        // so it binds instead of refusing a file the
+        // canonical read would open.
+        if in_ai && cfg!(windows) && name.eq_ignore_ascii_case("archive-baseline.json") {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        ["archive-baseline.json", "archive_baseline.json"]
+            .iter()
+            .any(|stem| {
+                lower == *stem
+                    || lower.starts_with(&format!("{stem}."))
+                    || lower == format!("{stem}~")
+            })
+    }
+    let mut unknown: Vec<String> = Vec::new();
+    for (dir, in_ai) in [(root.to_path_buf(), false), (root.join(".ai"), true)] {
+        if in_ai {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                _ => continue,
+            }
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if !in_ai && error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot judge stated archive baseline files in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                ));
+            }
+        };
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > BASELINE_DIR_MAX_ENTRIES {
+                return Err(format!(
+                    "{} holds more than {BASELINE_DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as archive baseline state",
+                    dir.display()
+                ));
+            }
+            let entry = entry.map_err(|error| {
+                format!(
+                    "cannot judge stated archive baseline files in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                )
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if cannot_bind(&name, in_ai) {
+                unknown.push(if in_ai { format!(".ai/{name}") } else { name });
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort();
+    let shown = unknown
+        .iter()
+        .take(8)
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if unknown.len() > 8 {
+        format!(" and {} more", unknown.len() - 8)
+    } else {
+        String::new()
+    };
+    Err(format!(
+        "archive baseline file(s) that cannot bind {shown}{more}; the recorded \
+         baseline lives in .ai/archive-baseline.json; move the stated file \
+         there, or remove it, nothing was judged or recorded"
+    ))
+}
+
 fn environment_fingerprint() -> String {
     crate::sync_bundle::sha256_hex(
         format!(
@@ -411,6 +517,7 @@ fn environment_fingerprint() -> String {
 /// is read-only. A baseline file that cannot be read or
 /// parsed refuses by name instead of reading as no baseline.
 pub fn archive_baseline(root: &Path, record: bool) -> Result<ArchiveBaselineDoc, String> {
+    refuse_misplaced_archive_baseline_files(root)?;
     let sources = archive_sources(root)?;
     let mut material = String::new();
     for (source, hash) in &sources {
@@ -616,6 +723,67 @@ mod tests {
         assert_eq!(doc.status, "drift", "{doc:?}");
         assert_eq!(doc.next_action, "run_canary");
         assert_eq!(doc.drifted_sources, vec!["decisions".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn misplaced_archive_baseline_refuses_instead_of_no_baseline() {
+        // ADR-431: a stated baseline at the root, or under
+        // an underscore, case-variant, or backup json name
+        // inside `.ai/`, refuses by name on check and on
+        // record, beside a coherent canonical baseline and
+        // beside none alike, instead of reading as
+        // no_baseline or recording beside a stated copy
+        // that still cannot bind. The canonical baseline
+        // beside a stray still binds.
+        let root = temp_root("baseline-misplaced");
+        std::fs::write(root.join(".ai/decisions.md"), "# Decisions\n").unwrap();
+        assert_eq!(archive_baseline(&root, true).unwrap().status, "recorded");
+        for stated in [
+            "archive-baseline.json",
+            "archive_baseline.json",
+            ".ai/archive_baseline.json",
+            ".ai/Archive-Baseline.json",
+            ".ai/archive-baseline.json.bak",
+            ".ai/archive_baseline.json~",
+        ] {
+            if cfg!(windows) && stated.eq_ignore_ascii_case(".ai/archive-baseline.json") {
+                continue;
+            }
+            let path = root.join(stated);
+            std::fs::write(&path, "{}\n").unwrap();
+            let err = archive_baseline(&root, false).unwrap_err();
+            assert!(err.contains(stated), "{stated}: {err}");
+            assert!(err.contains(".ai/archive-baseline.json"), "{stated}: {err}");
+            assert!(archive_baseline(&root, true).unwrap_err().contains(stated));
+            std::fs::remove_file(&path).unwrap();
+            // The canonical baseline survived every refusal.
+            assert_eq!(archive_baseline(&root, false).unwrap().status, "no_drift");
+        }
+        // A folder wearing a misplaced name refuses too.
+        std::fs::create_dir(root.join(".ai/archive_baseline.json")).unwrap();
+        assert!(archive_baseline(&root, false)
+            .unwrap_err()
+            .contains(".ai/archive_baseline.json"));
+        std::fs::remove_dir(root.join(".ai/archive_baseline.json")).unwrap();
+        // An unrelated stray states no baseline.
+        std::fs::write(root.join("notes.json"), "{}\n").unwrap();
+        std::fs::write(root.join(".ai/archive-baseline.txt"), "hello\n").unwrap();
+        assert_eq!(archive_baseline(&root, false).unwrap().status, "no_drift");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Beside no canonical baseline the stated copy is
+        // named instead of no_baseline, and record creates
+        // no canonical file beside it.
+        let root = temp_root("baseline-misplaced-none");
+        std::fs::write(root.join(".ai/archive_baseline.json"), "{}\n").unwrap();
+        assert!(archive_baseline(&root, false)
+            .unwrap_err()
+            .contains(".ai/archive_baseline.json"));
+        assert!(archive_baseline(&root, true)
+            .unwrap_err()
+            .contains(".ai/archive_baseline.json"));
+        assert!(!root.join(".ai/archive-baseline.json").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

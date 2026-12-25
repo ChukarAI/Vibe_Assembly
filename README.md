@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1606 tests in the workspace (1604 passing locally; the 2
+**Current status:** 1607 tests in the workspace (1605 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1158,7 +1158,10 @@ environment (os/arch/family) and judges them against
 instead of claiming either way, and an unreadable baseline refuses
 by name. `--record` writes the baseline; without it the check is
 read-only. Agent and human CLI only, no MCP tool, keeping the
-surface lean.
+surface lean. A stated baseline at the workspace root, or under an
+underscore, case-variant, or backup json name inside `.ai/`,
+refuses by name on check and on record instead of reading as no
+baseline (ADR-431).
 
 **`next_action` vocabulary.** Every agent surface names its next move
 the same way: a `next_action` value to switch on plus a
@@ -1274,7 +1277,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1606 tests (1604 passing locally; 2 pre-existing sandbox
+Current workspace: **1607 tests (1605 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
