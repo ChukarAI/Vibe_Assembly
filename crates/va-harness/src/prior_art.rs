@@ -540,7 +540,13 @@ fn refuse_misplaced_archive_source_files(root: &Path) -> Result<(), String> {
         ("changelog.md", &["changelog.md"], false),
         ("known_bugs.md", &["known_bugs.md", "known-bugs.md"], true),
     ];
-    fn cannot_bind(name: &str, in_ai: bool, canonical: &str, spellings: &[&str], at_root: bool) -> bool {
+    fn cannot_bind(
+        name: &str,
+        in_ai: bool,
+        canonical: &str,
+        spellings: &[&str],
+        at_root: bool,
+    ) -> bool {
         if in_ai && name == canonical {
             return false;
         }
@@ -556,9 +562,7 @@ fn refuse_misplaced_archive_source_files(root: &Path) -> Result<(), String> {
         }
         let lower = name.to_ascii_lowercase();
         spellings.iter().any(|stem| {
-            lower == *stem
-                || lower.starts_with(&format!("{stem}."))
-                || lower == format!("{stem}~")
+            lower == *stem || lower.starts_with(&format!("{stem}.")) || lower == format!("{stem}~")
         })
     }
     let mut unknown: Vec<String> = Vec::new();
@@ -700,27 +704,14 @@ pub fn archive_baseline(root: &Path, record: bool) -> Result<ArchiveBaselineDoc,
                     .to_string(),
         });
     };
-    let stored: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-        format!(".ai/archive-baseline.json is unreadable ({e}); refusing instead of reading it as no baseline")
-    })?;
-    let stored_sources = stored
-        .get("sources")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| ".ai/archive-baseline.json states no sources map; refusing".to_string())?;
+    let stored_sources = parse_archive_baseline(&raw)?;
     let mut drifted_sources: Vec<String> = Vec::new();
     for (source, hash) in &sources {
-        let before = stored_sources
-            .get(source)
-            .and_then(|v| v.as_str())
-            .unwrap_or("absent");
-        if before != hash {
+        if stored_sources.sources.get(source) != Some(hash) {
             drifted_sources.push(source.clone());
         }
     }
-    let env_drift = stored
-        .get("environment_fingerprint")
-        .and_then(|v| v.as_str())
-        != Some(environment_fingerprint.as_str());
+    let env_drift = stored_sources.environment_fingerprint != environment_fingerprint;
     if env_drift {
         drifted_sources.push("environment".to_string());
     }
@@ -749,6 +740,113 @@ pub fn archive_baseline(root: &Path, record: bool) -> Result<ArchiveBaselineDoc,
             next_action: "run_canary".to_string(),
         })
     }
+}
+
+/// One coherent recorded baseline, proven whole before
+/// any drift is judged (ADR-433).
+struct StoredArchiveBaseline {
+    environment_fingerprint: String,
+    sources: std::collections::BTreeMap<String, String>,
+}
+
+/// Parse the recorded baseline fail-closed (ADR-433): the
+/// check judged only the sources map it could find, so a
+/// baseline whose archive fingerprint did not match its
+/// own stated sources, carrying a field or a source no
+/// reader binds, missing a source or stating a non-string
+/// hash read as absent, or repeating a key last-wins,
+/// still certified `no_drift` and owed no canary beside a
+/// record that could not state itself. The record now
+/// binds whole or refuses by name: exactly the three
+/// recorded fields, exactly the five archive sources,
+/// each hash `absent` or a sha256 hex digest, both
+/// fingerprints sha256 hex digests, and the archive
+/// fingerprint the digest of its own stated sources, the
+/// same material the record path writes. A coherent
+/// baseline from another environment is not incoherent:
+/// it states drift, judged by the caller.
+fn parse_archive_baseline(raw: &str) -> Result<StoredArchiveBaseline, String> {
+    fn refuse(why: String) -> String {
+        format!(
+            ".ai/archive-baseline.json {why}; refusing instead of judging \
+             drift against a baseline that cannot state itself, record a \
+             fresh baseline with archive-baseline --record"
+        )
+    }
+    fn is_hash(value: &str) -> bool {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    if va_core::router_client::has_duplicate_keys(raw) {
+        return Err(refuse(
+            "states a duplicate JSON key; send each field once".to_string(),
+        ));
+    }
+    let stored: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+        format!(
+            ".ai/archive-baseline.json is unreadable ({e}); refusing \
+             instead of reading it as no baseline"
+        )
+    })?;
+    let Some(object) = stored.as_object() else {
+        return Err(refuse("states no baseline object".to_string()));
+    };
+    for field in object.keys() {
+        if !matches!(
+            field.as_str(),
+            "archive_fingerprint" | "environment_fingerprint" | "sources"
+        ) {
+            return Err(refuse(format!("states field `{field}` no reader binds")));
+        }
+    }
+    let fingerprint = |field: &str| -> Result<String, String> {
+        match object.get(field).and_then(|v| v.as_str()) {
+            Some(value) if is_hash(value) => Ok(value.to_string()),
+            _ => Err(refuse(format!("states no sha256 hex `{field}`"))),
+        }
+    };
+    let archive_fingerprint = fingerprint("archive_fingerprint")?;
+    let environment_fingerprint = fingerprint("environment_fingerprint")?;
+    let Some(stated_sources) = object.get("sources").and_then(|v| v.as_object()) else {
+        return Err(refuse("states no sources map".to_string()));
+    };
+    for source in stated_sources.keys() {
+        if !ARCHIVE_SOURCES.iter().any(|(name, _)| name == source) {
+            return Err(refuse(format!(
+                "states source `{source}` the archive does not hold"
+            )));
+        }
+    }
+    let mut sources = std::collections::BTreeMap::new();
+    for (source, _) in ARCHIVE_SOURCES {
+        match stated_sources.get(*source).and_then(|v| v.as_str()) {
+            Some(hash) if hash == "absent" || is_hash(hash) => {
+                sources.insert(source.to_string(), hash.to_string());
+            }
+            _ => {
+                return Err(refuse(format!(
+                    "states no absent-or-sha256 hash for source `{source}`"
+                )));
+            }
+        }
+    }
+    let mut material = String::new();
+    for (source, hash) in &sources {
+        material.push_str(&format!("{source} {hash}\n"));
+    }
+    if crate::sync_bundle::sha256_hex(material.as_bytes()) != archive_fingerprint {
+        return Err(refuse(
+            "states an `archive_fingerprint` that does not match its own \
+             stated sources"
+                .to_string(),
+        ));
+    }
+    Ok(StoredArchiveBaseline {
+        environment_fingerprint,
+        sources,
+    })
 }
 
 pub fn render_archive_baseline_text(doc: &ArchiveBaselineDoc) -> String {
@@ -918,7 +1016,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-
     #[test]
     fn misplaced_archive_source_refuses_instead_of_empty_archive() {
         // ADR-432: a stated decisions, changelog, or known
@@ -978,6 +1075,103 @@ mod tests {
             .unwrap_err()
             .contains(".ai/Decisions.md"));
         assert!(!root.join(".ai/archive-baseline.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incoherent_archive_baseline_refuses_instead_of_no_drift() {
+        // ADR-433: a recorded baseline that cannot state
+        // itself coherently refuses by name instead of
+        // certifying no_drift: an archive fingerprint that
+        // does not match its own stated sources, a field no
+        // reader binds, a source no archive states, a
+        // missing or non-string source hash read as absent,
+        // a repeated key last-wins, and a fingerprint that
+        // is not a hash at all. The coherent recorded
+        // baseline still binds, and a coherent baseline
+        // from another environment still states drift.
+        let root = temp_root("baseline-incoherent");
+        std::fs::write(root.join(".ai/decisions.md"), "# Decisions\n").unwrap();
+        assert_eq!(archive_baseline(&root, true).unwrap().status, "recorded");
+        let path = root.join(".ai/archive-baseline.json");
+        let coherent = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(archive_baseline(&root, false).unwrap().status, "no_drift");
+
+        let stored: serde_json::Value = serde_json::from_str(&coherent).unwrap();
+        let mut cases: Vec<(String, String)> = Vec::new();
+        let mut tampered = stored.clone();
+        tampered["archive_fingerprint"] = serde_json::json!("0".repeat(64));
+        cases.push((
+            serde_json::to_string_pretty(&tampered).unwrap(),
+            "archive_fingerprint".to_string(),
+        ));
+        let mut tampered = stored.clone();
+        tampered["bogus_field"] = serde_json::json!(1);
+        cases.push((
+            serde_json::to_string_pretty(&tampered).unwrap(),
+            "bogus_field".to_string(),
+        ));
+        let mut tampered = stored.clone();
+        tampered["sources"]["bogus_source"] = serde_json::json!("f".repeat(64));
+        cases.push((
+            serde_json::to_string_pretty(&tampered).unwrap(),
+            "bogus_source".to_string(),
+        ));
+        let mut tampered = stored.clone();
+        tampered["sources"]
+            .as_object_mut()
+            .unwrap()
+            .remove("changelog");
+        cases.push((
+            serde_json::to_string_pretty(&tampered).unwrap(),
+            "changelog".to_string(),
+        ));
+        let mut tampered = stored.clone();
+        tampered["sources"]["changelog"] = serde_json::json!(7);
+        cases.push((
+            serde_json::to_string_pretty(&tampered).unwrap(),
+            "changelog".to_string(),
+        ));
+        let mut tampered = stored.clone();
+        tampered["sources"]["decisions"] = serde_json::json!("not-a-hash");
+        cases.push((
+            serde_json::to_string_pretty(&tampered).unwrap(),
+            "decisions".to_string(),
+        ));
+        let mut tampered = stored.clone();
+        tampered["environment_fingerprint"] = serde_json::json!("laptop");
+        cases.push((
+            serde_json::to_string_pretty(&tampered).unwrap(),
+            "environment_fingerprint".to_string(),
+        ));
+        cases.push((
+            coherent.replacen(
+                "\"archive_fingerprint\"",
+                &format!(
+                    "\"archive_fingerprint\": \"{}\", \"archive_fingerprint\"",
+                    "0".repeat(64)
+                ),
+                1,
+            ),
+            "duplicate".to_string(),
+        ));
+        for (body, named) in cases {
+            std::fs::write(&path, &body).unwrap();
+            let err = archive_baseline(&root, false).unwrap_err();
+            assert!(err.contains(&named), "{named}: {err}");
+            assert!(err.contains(".ai/archive-baseline.json"), "{named}: {err}");
+        }
+        // The coherent baseline survived every refusal, and
+        // a coherent other-environment baseline states
+        // drift rather than refusing.
+        std::fs::write(&path, &coherent).unwrap();
+        assert_eq!(archive_baseline(&root, false).unwrap().status, "no_drift");
+        let mut other = stored.clone();
+        other["environment_fingerprint"] = serde_json::json!("e".repeat(64));
+        std::fs::write(&path, serde_json::to_string_pretty(&other).unwrap()).unwrap();
+        let doc = archive_baseline(&root, false).unwrap();
+        assert_eq!(doc.status, "drift", "{doc:?}");
+        assert_eq!(doc.drifted_sources, vec!["environment".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
