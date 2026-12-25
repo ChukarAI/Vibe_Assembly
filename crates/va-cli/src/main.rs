@@ -525,6 +525,7 @@ enum Command {
         #[arg(long)]
         profile: Option<String>,
         /// Enable multi-branch speculative tournament mode
+        /// (refused beside --offline-mock, one deterministic step)
         #[arg(long)]
         tournament: bool,
         /// Run live against Vibe Router with live planner
@@ -550,7 +551,7 @@ enum Command {
         /// Explicit task text instead of .ai/active_task.md
         #[arg(long)]
         prompt: Option<String>,
-        /// Opt-in contrastive probing (0 = probe only on failure; >= 1 also probes on success, magnitude adds no rounds)
+        /// Opt-in contrastive probing (0 = probe only on failure; >= 1 also probes on success, magnitude adds no rounds; refused in the plan preview, beside --offline-mock, and beside --stream-jsonl, where the probe summary has no JSONL event shape)
         #[arg(long, default_value_t = 0)]
         recursive_k: usize,
         /// Reasoning effort: auto | low | medium | high | xhigh
@@ -1527,13 +1528,27 @@ fn real_main() -> ExitCode {
                     "--prompt must name a non-empty task; an empty task is refused, not executed",
                 );
             }
-            let dropped = if *offline_mock {
+            // ADR-464: the recursive probe executes the
+            // verification command, records a lesson, and
+            // persists the session before dispatch, so it
+            // cannot bind where nothing executes (the plan
+            // preview), where the run is a deterministic no-op
+            // (the offline mock), or where stdout is a JSONL
+            // stream its prose summary would corrupt; the
+            // tournament forks branches the mock never runs.
+            let dropped = if *stream_jsonl && *recursive_k > 0 {
+                Some(("--recursive-k", "beside --stream-jsonl (the probe summary has no JSONL event shape and would corrupt the stream); drop --recursive-k or drop --stream-jsonl"))
+            } else if *offline_mock {
                 if *auto_combo {
                     // ADR-462: --auto-combo resolves its pool
                     // from the Router, so beside the mock it
                     // cannot bind without breaking the mock's
                     // never-calls-the-Router contract.
                     Some(("--auto-combo", "beside --offline-mock (the mock never calls the Router, and --auto-combo resolves its pool from it); drop --auto-combo or drop --offline-mock"))
+                } else if *recursive_k > 0 {
+                    Some(("--recursive-k", "beside --offline-mock (the mock is a deterministic no-op and executes no verification probe); drop --recursive-k or drop --offline-mock"))
+                } else if *tournament {
+                    Some(("--tournament", "beside --offline-mock (the mock is one deterministic step and forks no branches); drop --tournament or drop --offline-mock"))
                 } else if model.is_some() {
                     Some(("--model", "beside --offline-mock (the mock calls no model); drop --model or drop --offline-mock"))
                 } else if judge_model.is_some() {
@@ -1544,7 +1559,9 @@ fn real_main() -> ExitCode {
                     None
                 }
             } else if !*live {
-                if model.is_some() {
+                if *recursive_k > 0 {
+                    Some(("--recursive-k", "in the plan preview (nothing executes, and the probe would execute the verification command); add --live to probe, or drop --recursive-k"))
+                } else if model.is_some() {
                     Some(("--model", "in the plan preview (nothing executes); add --live to execute with it, or drop --model"))
                 } else if judge_model.is_some() {
                     Some(("--judge-model", "in the plan preview (nothing executes); add --live to execute with it, or drop --judge-model"))

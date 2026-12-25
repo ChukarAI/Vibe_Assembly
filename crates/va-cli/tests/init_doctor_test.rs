@@ -725,6 +725,119 @@ fn run_prompt_flags_bind_or_refuse_never_silently_drop() {
 }
 
 #[test]
+fn recursive_and_tournament_refuse_where_they_cannot_bind() {
+    // ADR-464: --recursive-k ran its contrastive probes before
+    // dispatch in every run shape: the plan preview, which
+    // states nothing executes, executed the workspace
+    // verification command three times, recorded a lesson, and
+    // persisted the session; the offline mock, a deterministic
+    // no-op smoke run, did the same; and beside --stream-jsonl
+    // its prose summary line landed on stdout ahead of the
+    // JSONL events, corrupting the stream a machine caller
+    // parses line by line. --tournament beside --offline-mock
+    // was silently dropped: the mock is one deterministic step
+    // and forks no branches. Execution-only flags refuse
+    // where they cannot bind, like the ADR-344 set.
+    let base = std::env::temp_dir().join(format!("va-recursive-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+
+    for (args, needle) in [
+        (vec!["run", "--recursive-k", "1"], "--recursive-k"),
+        (
+            vec!["run", "--recursive-k", "1", "--stream-jsonl"],
+            "--recursive-k",
+        ),
+        (
+            vec![
+                "run",
+                "--offline-mock",
+                "--recursive-k",
+                "1",
+                "--prompt",
+                "hi",
+            ],
+            "--recursive-k",
+        ),
+        (
+            vec![
+                "run",
+                "--offline-mock",
+                "--stream-jsonl",
+                "--recursive-k",
+                "1",
+                "--prompt",
+                "hi",
+            ],
+            "--recursive-k",
+        ),
+        (
+            vec![
+                "run",
+                "--live",
+                "--stream-jsonl",
+                "--recursive-k",
+                "1",
+                "--prompt",
+                "hi",
+            ],
+            "--recursive-k",
+        ),
+        (
+            vec!["run", "--offline-mock", "--tournament", "--prompt", "hi"],
+            "--tournament",
+        ),
+        (
+            vec![
+                "run",
+                "--offline-mock",
+                "--stream-jsonl",
+                "--tournament",
+                "--prompt",
+                "hi",
+            ],
+            "--tournament",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains(needle) || stderr.contains(needle),
+            "{args:?} must name {needle}: {stdout} {stderr}"
+        );
+        assert!(
+            !stdout.contains("probes="),
+            "{args:?} must not run probes: {stdout}"
+        );
+        if args.contains(&"--stream-jsonl") {
+            assert!(
+                stdout.contains("\"status\":\"error\"")
+                    || stdout.contains("\"status\": \"error\""),
+                "{args:?} refusal stays JSON: {stdout}"
+            );
+        }
+    }
+    // No refused shape executed a probe: the session and
+    // experience records a probe persists were never created.
+    assert!(!base.join(".ai/session.jsonl").exists());
+    assert!(!base.join(".ai/EXPERIENCE.md").exists());
+
+    // Survivors: tournament still binds in the plan preview
+    // (it renders as plan state) and the plain mock still runs.
+    let (code, stdout, stderr) = run_cli_full(&base, &["run", "--tournament"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("Tournament Mode: ACTIVE"), "{stdout}");
+    let (code, stdout, stderr) =
+        run_cli_full(&base, &["run", "--offline-mock", "--prompt", "hi"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn explicit_root_binds_or_refuses_never_silently_drops() {
     // ADR-346: a stated --root naming a missing directory or a
     // file was silently reinterpreted by the commands that fall
