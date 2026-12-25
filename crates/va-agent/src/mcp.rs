@@ -981,7 +981,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_record_incident",
-            "description": "Incident knowledge base (ADR-427): record one failure with symptom, root_cause, verified_fix, and regression_guard under a unique signature in .ai/INCIDENTS.md, searchable through vibe_assembly_prior_art so the same bug is never debugged twice. A duplicate signature refuses naming the recorded entry; blank, padded, multi-line, or over-cap fields refuse naming the field. Writes only .ai/INCIDENTS.md. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Incident knowledge base (ADR-427): record one failure with symptom, root_cause, verified_fix, and regression_guard under a unique signature in .ai/INCIDENTS.md, searchable through vibe_assembly_prior_art so the same bug is never debugged twice. A duplicate signature refuses naming the recorded entry; blank, padded, multi-line, or over-cap fields refuse naming the field; a stated incident store at the root or under a case-variant or backup name refuses by name instead of reading as zero incidents (ADR-430). Writes only .ai/INCIDENTS.md. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

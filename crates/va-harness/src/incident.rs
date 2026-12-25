@@ -143,9 +143,114 @@ fn parse_incidents(raw: &str) -> Vec<IncidentEntry> {
     out
 }
 
+/// Refuse a stated incident store that cannot bind where
+/// it sits (ADR-430): incidents stated at the workspace
+/// root, or under a case-variant, long, or backup markdown
+/// name inside `.ai/`, in the shapes a cold agent guesses
+/// first beside the uppercase canonical name. Every reader
+/// judged only `.ai/INCIDENTS.md`, so those incidents
+/// listed as zero, prior-art answered an empty archive,
+/// and a record claimed success beside a stated store
+/// that still could not bind, even beside a coherent
+/// canonical store whose entries then read as the whole.
+/// The scan covers the two flat shapes only, bounded per
+/// directory like the experience scan (ADR-416); a nested
+/// document and an unrelated stray state no incidents. A
+/// missing directory states nothing, and a `.ai` wearing
+/// a plain-file or symlink shape keeps the canonical read
+/// refusal that owns it.
+pub(crate) fn refuse_misplaced_incident_files(root: &Path) -> Result<(), String> {
+    const INCIDENT_DIR_MAX_ENTRIES: usize = 8_192;
+    fn cannot_bind(name: &str, in_ai: bool) -> bool {
+        if in_ai && name == "INCIDENTS.md" {
+            return false;
+        }
+        // On a case-insensitive filesystem a case-variant
+        // name inside `.ai/` is the canonical file itself,
+        // so it binds instead of refusing a file the
+        // canonical read would open.
+        if in_ai && cfg!(windows) && name.eq_ignore_ascii_case("INCIDENTS.md") {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        lower == "incidents.md"
+            || lower == "incidents.markdown"
+            || lower.starts_with("incidents.md.")
+            || lower.starts_with("incidents.markdown.")
+            || lower == "incidents.md~"
+            || lower == "incidents.markdown~"
+    }
+    let mut unknown: Vec<String> = Vec::new();
+    for (dir, in_ai) in [(root.to_path_buf(), false), (root.join(".ai"), true)] {
+        if in_ai {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                _ => continue,
+            }
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if !in_ai && error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot judge stated incident files in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                ));
+            }
+        };
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > INCIDENT_DIR_MAX_ENTRIES {
+                return Err(format!(
+                    "{} holds more than {INCIDENT_DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as incident state",
+                    dir.display()
+                ));
+            }
+            let entry = entry.map_err(|error| {
+                format!(
+                    "cannot judge stated incident files in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                )
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if cannot_bind(&name, in_ai) {
+                unknown.push(if in_ai { format!(".ai/{name}") } else { name });
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort();
+    let shown = unknown
+        .iter()
+        .take(8)
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if unknown.len() > 8 {
+        format!(" and {} more", unknown.len() - 8)
+    } else {
+        String::new()
+    };
+    Err(format!(
+        "incident file(s) that cannot bind {shown}{more}; recorded incidents \
+         live in .ai/INCIDENTS.md; move the stated file there, or remove \
+         it, nothing was loaded or recorded"
+    ))
+}
+
 /// Load the incident store; absent is empty, unreadable
-/// refuses by name (ADR-427).
+/// refuses by name (ADR-427), and a stated store that
+/// cannot bind refuses by name (ADR-430).
 pub fn load_incidents(root: &Path) -> Result<Vec<IncidentEntry>, String> {
+    refuse_misplaced_incident_files(root)?;
     let raw =
         va_core::router::read_ai_text(root, "INCIDENTS.md", va_core::router::AI_STATE_MAX_BYTES)?;
     let Some(raw) = raw else {
@@ -281,6 +386,80 @@ mod tests {
         let prior = crate::prior_art::prior_art(&root, "stopwords seeded matching").unwrap();
         assert_eq!(prior.status, "precedent_found", "{prior:?}");
         assert_eq!(prior.matches[0].source, "incidents");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn misplaced_incident_store_refuses_instead_of_empty() {
+        // ADR-430: a stated incident store at the root, or
+        // under a case-variant, long, or backup markdown
+        // name inside `.ai/`, refuses by name on load, list,
+        // record, and prior-art, beside a coherent canonical
+        // store and beside none alike, instead of reading
+        // as zero incidents or an empty archive. The
+        // canonical store beside a stray still binds.
+        let root = temp_root("misplaced");
+        record_incident(&root, entry("canonical-one")).unwrap();
+        for stated in [
+            "INCIDENTS.md",
+            "incidents.md",
+            ".ai/incidents.md",
+            ".ai/Incidents.md",
+            ".ai/incidents.markdown",
+            ".ai/INCIDENTS.md.bak",
+            ".ai/incidents.md~",
+        ] {
+            if cfg!(windows) && stated.eq_ignore_ascii_case(".ai/incidents.md") {
+                continue;
+            }
+            let path = root.join(stated);
+            std::fs::write(&path, "# INCIDENTS\n").unwrap();
+            let err = load_incidents(&root).unwrap_err();
+            assert!(err.contains(stated), "{stated}: {err}");
+            assert!(err.contains(".ai/INCIDENTS.md"), "{stated}: {err}");
+            assert!(list_incidents(&root).unwrap_err().contains(stated));
+            assert!(record_incident(&root, entry("second-one"))
+                .unwrap_err()
+                .contains(stated));
+            assert!(
+                crate::prior_art::prior_art(&root, "stopwords seeded matching")
+                    .unwrap_err()
+                    .contains(stated)
+            );
+            std::fs::remove_file(&path).unwrap();
+            // The canonical store survived every refusal.
+            assert_eq!(list_incidents(&root).unwrap().total, 1);
+        }
+        // A folder wearing a misplaced name refuses too.
+        if !cfg!(windows) {
+            std::fs::create_dir(root.join(".ai/incidents.md")).unwrap();
+            assert!(load_incidents(&root)
+                .unwrap_err()
+                .contains(".ai/incidents.md"));
+            std::fs::remove_dir(root.join(".ai/incidents.md")).unwrap();
+        }
+        // An unrelated stray states no incidents.
+        std::fs::write(root.join("notes.md"), "hello\n").unwrap();
+        std::fs::write(root.join(".ai/incidents.txt"), "hello\n").unwrap();
+        assert_eq!(list_incidents(&root).unwrap().total, 1);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Beside no canonical store the stated copy is named
+        // instead of an empty list or an empty archive.
+        let root = temp_root("misplaced-none");
+        let stated = if cfg!(windows) {
+            "incidents.md"
+        } else {
+            ".ai/incidents.md"
+        };
+        std::fs::write(root.join(stated), "# INCIDENTS\n").unwrap();
+        assert!(list_incidents(&root).unwrap_err().contains(stated));
+        assert!(
+            crate::prior_art::prior_art(&root, "stopwords seeded matching")
+                .unwrap_err()
+                .contains(stated)
+        );
+        assert!(!root.join(".ai/INCIDENTS.md").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1604 tests in the workspace (1602 passing locally; the 2
+**Current status:** 1606 tests in the workspace (1604 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1144,7 +1144,10 @@ the store is bounded (1000 incidents, 2000 bytes per field) beside
 the experience lessons it complements: experience teaches recovery,
 incidents name the exact failure. The prior-art gate searches
 incidents with the rest of the archive, so the same bug is never
-debugged twice.
+debugged twice. A stated incident store at the workspace root, or
+under a case-variant, long, or backup markdown name inside `.ai/`,
+refuses by name on load, list, record, and prior-art instead of
+reading as zero incidents or an empty archive (ADR-430).
 
 **Archive-as-baseline (ADR-429).** The archive is the eval baseline:
 `archive-baseline` fingerprints the five archive sources plus the
@@ -1271,7 +1274,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1604 tests (1602 passing locally; 2 pre-existing sandbox
+Current workspace: **1606 tests (1604 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

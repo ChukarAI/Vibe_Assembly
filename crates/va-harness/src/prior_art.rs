@@ -149,6 +149,11 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
         );
     }
 
+    // A stated incident store that cannot bind refuses
+    // here too (ADR-430), instead of an empty archive or
+    // the canonical store read as the whole.
+    crate::incident::refuse_misplaced_incident_files(root)?;
+
     let mut docs: Vec<ArchiveDoc> = Vec::new();
     let mut sources_searched: Vec<String> = Vec::new();
     let mut sources_absent: Vec<String> = Vec::new();
@@ -370,6 +375,10 @@ const ARCHIVE_SOURCES: &[(&str, &str)] = &[
 ];
 
 fn archive_sources(root: &Path) -> Result<std::collections::BTreeMap<String, String>, String> {
+    // Fingerprinting incidents as absent beside a stated
+    // store that cannot bind would record a baseline the
+    // archive never stated (ADR-430).
+    crate::incident::refuse_misplaced_incident_files(root)?;
     let mut sources = std::collections::BTreeMap::new();
     for (source, name) in ARCHIVE_SOURCES {
         let raw = va_core::router::read_ai_text(root, name, va_core::router::AI_STATE_MAX_BYTES)?;
