@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1649 tests in the workspace (1647 passing locally; the 2
+**Current status:** 1650 tests in the workspace (1648 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -532,7 +532,7 @@ Chat / Architect remains a hard read-only boundary.
 | `prior-art` | Prior-art gate (ADR-425): search experience/decisions/changelog/known-bugs/incidents for what was already tried, before implementing an idea |
 | `incident-record` / `incident-list` | Incident knowledge base (ADR-427): record symptom/root cause/verified fix/regression guard once, searchable through prior-art |
 | `archive-baseline` | Archive-as-baseline (ADR-429): fingerprint archive + environment; a canary is owed only on drift (`--record` writes the baseline) |
-| `graph` | Dependency graph: import/call edges, cycles, dead-code candidates, symbol path, `export-diagram` architecture spec from the workspace manifests (ADR-201, drift-guarded); `--resolved` serves cached rust-analyzer edges only when every cached edge coheres with the current scan, else it recomputes or falls back to text edges (ADR-389) |
+| `graph` | Dependency graph: import/call edges, cycles, dead-code candidates, symbol path, `export-diagram` architecture spec from the workspace manifests (ADR-201, drift-guarded; a secret-looking or `.ai/` state `--check` file refuses with `fix_arguments`, symlink included, ADR-476); `--resolved` serves cached rust-analyzer edges only when every cached edge coheres with the current scan, else it recomputes or falls back to text edges (ADR-389) |
 | `sync export\|import\|inspect` | Local-first sync bundle (beta): conversations, run metadata, workspace manifest in one checksummed file |
 | `diagnose` | Run compiler checks and pinpoint errors to block hashes; a failure that pins nothing, or pins only some of its errors, states the bounded command output and the unpinned error count instead of a bare verdict (ADR-444) |
 | `run` | Run the harness execution loop |
@@ -1398,7 +1398,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1649 tests (1647 passing locally; 2 pre-existing sandbox
+Current workspace: **1650 tests (1648 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

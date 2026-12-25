@@ -152,3 +152,99 @@ fn diagram_out_refuses_to_destroy_a_stated_destination() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn diagram_check_refuses_secret_and_ai_state_paths() {
+    // ADR-476: `graph export-diagram --check` read whatever
+    // file the caller named straight through. A secret-named
+    // file, a symlink alias to one, and a file inside `.ai/`
+    // answered diagram drift with next_action inspect, and
+    // the drift remedy named `--out` at that same secret or
+    // state path, which ADR-470 refuses as a destination.
+    // The --out writer guard never reached this reader, the
+    // same read twin sync (ADR-473) and computer-use plans
+    // (ADR-475) closed on their surfaces.
+    let base = std::env::temp_dir().join(format!("va-diagram-check-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".ai")).unwrap();
+    std::fs::write(
+        base.join("Cargo.toml"),
+        "[workspace]\nmembers = [\".\"]\n\n[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \"demo\"\n",
+    )
+    .unwrap();
+    std::fs::write(base.join(".env"), "placeholder-secret-line\n").unwrap();
+    std::fs::write(base.join(".ai/diagram.json"), "placeholder-state-line\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".env", base.join("alias.json")).unwrap();
+
+    let run_check = |path: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(["graph", "--json", "export-diagram", "--check", path])
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run diagram check");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    };
+    let refuse = |path: &str| {
+        let (code, stdout, stderr) = run_check(path);
+        assert_eq!(code, 2, "{path}: {stdout} {stderr}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{path} stdout not JSON ({e}): {stdout} {stderr}"));
+        assert_eq!(doc["status"], "error", "{path}: {doc}");
+        assert_eq!(doc["next_action"], "fix_arguments", "{path}: {doc}");
+        assert!(
+            !stdout.contains("drift")
+                && !stdout.contains("regenerate")
+                && !stdout.contains("placeholder-secret-line")
+                && !stdout.contains("placeholder-state-line"),
+            "{path}: {stdout}"
+        );
+        assert!(stderr.is_empty(), "{path}: {stderr}");
+    };
+
+    // Secret name, .ai/ state path, and a missing
+    // secret-looking path refuse before any read, so the
+    // refusal is no existence oracle.
+    for stated in [".env", ".ai/diagram.json", "missing/.env"] {
+        refuse(stated);
+    }
+    #[cfg(unix)]
+    refuse("alias.json");
+    assert_eq!(
+        std::fs::read_to_string(base.join(".env")).unwrap(),
+        "placeholder-secret-line\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base.join(".ai/diagram.json")).unwrap(),
+        "placeholder-state-line\n"
+    );
+
+    // Survivors: an ordinary spec checks up to date, and an
+    // ordinary stale file still answers drift at exit 1.
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(["graph", "--json", "export-diagram", "--out", "diagram.json"])
+        .current_dir(&base)
+        .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+        .output()
+        .expect("run diagram export");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (code, stdout, stderr) = run_check("diagram.json");
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["up_to_date"], true, "{doc}");
+    std::fs::write(base.join("stale.json"), "{}\n").unwrap();
+    let (code, stdout, stderr) = run_check("stale.json");
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("drift"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

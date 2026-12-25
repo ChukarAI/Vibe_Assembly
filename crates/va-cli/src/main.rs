@@ -174,11 +174,12 @@ enum GraphAction {
     /// destination inside .ai/, at a secret path, or over an
     /// existing file that is not a previous diagram spec), or
     /// --check fails when the file has drifted from the manifests
+    /// (a secret-looking or .ai/ state check file refuses)
     ExportDiagram {
         /// Write the generated spec to this path (a previous diagram spec regenerates in place; any other existing file, a secret path, and a path inside .ai/ refuse)
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Compare the generated spec against this file; exit 1
+        /// Compare the generated spec against this file (never a secret-looking or .ai/ state file, symlink included); exit 1
         /// with the regenerate command on drift
         #[arg(long)]
         check: Option<PathBuf>,
@@ -5016,6 +5017,22 @@ fn run_export_diagram(
             }
         }
     }
+    // ADR-476: the stated --check file binds before
+    // anything is generated or read. It used to be read
+    // straight through: a secret-named file, a symlink alias
+    // to one, and a file inside `.ai/` answered drift with
+    // next_action inspect, and the drift remedy named
+    // `--out` at that same secret or state path, which
+    // ADR-470 refuses as a destination. The shared
+    // stated-input judgement refuses those shapes as
+    // fix_arguments, a missing secret-looking path included,
+    // so the refusal is no existence oracle; an ordinary
+    // spec still checks and drifts as before.
+    if let Some(check_path) = check {
+        if let Some(error) = stated_input_file_error(root, check_path, "diagram spec file") {
+            return refuse(json, 2, &error);
+        }
+    }
     let generated = match va_harness::diagram_export::export_diagram_json(root) {
         Ok(text) => text,
         Err(e) => {
@@ -5385,24 +5402,25 @@ fn run_computer_use(
     }
 }
 
-/// ADR-475: judge the stated computer-use plan file before
-/// any read, at the one plan-read boundary dry-run and live
-/// share. Both surfaces handed the caller-named plan straight
-/// to the reader: a plan under a secret name, a symlink alias
-/// to one, or a plan inside `.ai/` simulated (and on live,
-/// executed) as an ordinary plan, or answered a plan parse
-/// error with next_action inspect, while blocks/patch
-/// (ADR-472), sync (ADR-473), and agent inputs (ADR-474)
-/// already refused those shapes as fix_arguments. The
-/// judgement mirrors the agent stated-input boundary: the
-/// canonical target judged root-relative inside the
-/// workspace, so an innocent-named symlink alias to a secret
-/// or state file refuses as the file it resolves to, and by
-/// its final name outside it; a missing secret-looking path
-/// refuses the same way, so the refusal is no existence
-/// oracle. `None` means an ordinary plan, which reads as
-/// before.
-fn computer_use_plan_file_error(root: &Path, plan: &Path) -> Option<String> {
+/// ADR-475/ADR-476: judge a stated input file before any
+/// read, at the one boundary the computer-use plan reader
+/// (dry-run and live) and the diagram --check reader share.
+/// Both handed the caller-named file straight to the reader:
+/// a plan under a secret name, a symlink alias to one, or a
+/// plan inside `.ai/` simulated (and on live, executed) as
+/// an ordinary plan, and a secret or state diagram check
+/// file answered drift with a regenerate remedy naming
+/// `--out` at that same path, while blocks/patch (ADR-472),
+/// sync (ADR-473), and agent inputs (ADR-474) already
+/// refused those shapes as fix_arguments. The judgement
+/// mirrors the agent stated-input boundary: the canonical
+/// target judged root-relative inside the workspace, so an
+/// innocent-named symlink alias to a secret or state file
+/// refuses as the file it resolves to, and by its final
+/// name outside it; a missing secret-looking path refuses
+/// the same way, so the refusal is no existence oracle.
+/// `None` means an ordinary input, which reads as before.
+fn stated_input_file_error(root: &Path, file: &Path, what: &str) -> Option<String> {
     fn inside_ai_tree(path: &Path) -> bool {
         path.components().any(|component| {
             let lowered = component.as_os_str().to_string_lossy().to_lowercase();
@@ -5410,11 +5428,11 @@ fn computer_use_plan_file_error(root: &Path, plan: &Path) -> Option<String> {
             base.trim_end_matches(['.', ' ']) == ".ai"
         })
     }
-    let canonical_destination = plan.canonicalize().ok().or_else(|| {
-        let parent = plan
+    let canonical_destination = file.canonicalize().ok().or_else(|| {
+        let parent = file
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())?;
-        let name = plan.file_name()?;
+        let name = file.file_name()?;
         parent.canonicalize().ok().map(|parent| parent.join(name))
     });
     let (secret, state) = match &canonical_destination {
@@ -5431,8 +5449,8 @@ fn computer_use_plan_file_error(root: &Path, plan: &Path) -> Option<String> {
                     destination
                         .file_name()
                         .is_some_and(|name| va_harness::is_secret_path(Path::new(name)))
-                        || (plan.is_relative() && va_harness::is_secret_path(plan)),
-                    inside_ai_tree(destination) || (plan.is_relative() && inside_ai_tree(plan)),
+                        || (file.is_relative() && va_harness::is_secret_path(file)),
+                    inside_ai_tree(destination) || (file.is_relative() && inside_ai_tree(file)),
                 ),
             },
             Err(_) => (
@@ -5445,27 +5463,27 @@ fn computer_use_plan_file_error(root: &Path, plan: &Path) -> Option<String> {
         // Nothing canonical to judge (a missing path under a
         // missing parent): the stated spelling binds.
         None => {
-            if plan.is_relative() {
-                (va_harness::is_secret_path(plan), inside_ai_tree(plan))
+            if file.is_relative() {
+                (va_harness::is_secret_path(file), inside_ai_tree(file))
             } else {
                 (
-                    plan.file_name()
+                    file.file_name()
                         .is_some_and(|name| va_harness::is_secret_path(Path::new(name))),
-                    inside_ai_tree(plan),
+                    inside_ai_tree(file),
                 )
             }
         }
     };
     if state {
         return Some(format!(
-            "plan file {} is inside .ai/, the workspace agent-state tree; refusing to read state files as a plan file, choose an ordinary plan file outside .ai/",
-            plan.display()
+            "{what} {} is inside .ai/, the workspace agent-state tree; refusing to read state files as a {what}, choose an ordinary {what} outside .ai/",
+            file.display()
         ));
     }
     if secret {
         return Some(format!(
-            "plan file {} matches the ADR-042 secret denylist and is never read as a plan file; choose an ordinary plan file outside secret-looking locations",
-            plan.display()
+            "{what} {} matches the ADR-042 secret denylist and is never read as a {what}; choose an ordinary {what} outside secret-looking locations",
+            file.display()
         ));
     }
     None
@@ -5478,7 +5496,7 @@ fn computer_use_plan_file_error(root: &Path, plan: &Path) -> Option<String> {
 /// its exit code: 2 (fix_arguments) for a stated path the
 /// caller can correct, 1 (inspect) for a read failure.
 fn read_computer_use_plan(root: &Path, plan_path: &Path) -> Result<String, (u8, String)> {
-    if let Some(error) = computer_use_plan_file_error(root, plan_path) {
+    if let Some(error) = stated_input_file_error(root, plan_path, "plan file") {
         return Err((2, error));
     }
     // ADR-185: a plan is a small JSON document; refuse an
