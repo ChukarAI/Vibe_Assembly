@@ -1118,8 +1118,11 @@ fn real_main() -> ExitCode {
                 // The delegated agent surface keeps its own
                 // error shape and exit code, as in the agent
                 // binary, so the two surfaces cannot drift.
+                // ADR-454: it names fix_arguments for this
+                // stated argument, as the human refusal below
+                // and the agent binary now do.
                 if let Some(Command::Agent { action }) = &cli.command {
-                    return va_agent::commands::agent_error(
+                    return va_agent::commands::agent_refuse_arguments(
                         &message,
                         va_agent::commands::agent_command_json(action),
                     );

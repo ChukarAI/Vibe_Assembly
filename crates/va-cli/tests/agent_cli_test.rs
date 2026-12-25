@@ -1033,6 +1033,17 @@ fn stated_argument_refusals_name_fix_arguments_not_inspect() {
         (vec!["agent", "run", "--json"], &root),
         (vec!["agent", "plan-create", "--json"], &root),
         (vec!["agent", "up", "--profile", "bogus", "--json"], &root),
+        // ADR-454: the pre-dispatch stated --root refusal on
+        // the delegated agent surface names fix_arguments too,
+        // as the human CLI twin already did.
+        (
+            vec!["--root", "nope-va-454", "agent", "roles", "--json"],
+            &root,
+        ),
+        (
+            vec!["agent", "roles", "--root", "nope-va-454", "--json"],
+            &root,
+        ),
         (vec!["--json", "init", "con"], &base),
         (
             vec!["--json", "init", "newx", "--template", "nosuchtemplate"],

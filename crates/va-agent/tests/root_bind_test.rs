@@ -131,3 +131,42 @@ fn relative_file_arguments_bind_to_stated_root_in_agent_binary() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn stated_root_refusal_names_fix_arguments_not_inspect() {
+    // ADR-454: ADR-452 gave stated-argument refusals on the
+    // plain agent boundary the fix_arguments next_action, but
+    // the pre-dispatch stated --root refusal in both binaries
+    // still went through the plain agent_error boundary and
+    // said inspect, while the human CLI twin for the same
+    // typo'd root said fix_arguments at exit 2. A cold agent
+    // switching on next_action was told to inspect runtime
+    // state for an argument only it can correct.
+    let base = std::env::temp_dir().join(format!("va-agent-root-label-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("afile"), "x").unwrap();
+    for args in [
+        vec!["--root", "nope", "roles", "--json"],
+        vec!["--root", "afile", "roles", "--json"],
+        vec!["--root", "nope", "up", "--json"],
+        vec!["--root", "nope", "doctor", "--json"],
+        vec!["roles", "--root", "nope", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_agent(&base, &args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        let doc: serde_json::Value =
+            serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {stdout}"));
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["next_action_detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("--root")),
+            "{args:?}: {stdout}"
+        );
+    }
+    // Survivor: an existing stated root still binds.
+    let (code, stdout, stderr) = run_agent(&base, &["--root", ".", "roles", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let _ = std::fs::remove_dir_all(&base);
+}

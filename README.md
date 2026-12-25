@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1627 tests in the workspace (1625 passing locally; the 2
+**Current status:** 1628 tests in the workspace (1626 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1251,7 +1251,7 @@ produces them:
 | `runs` list | `run_task`, `list_runs`, `inspect_run` |
 | plan create/run/step/status/cancel | `run_plan`, `wait`, `submit_step`, `inspect`, `none` |
 | MCP error `data` | `fix_request`, `fix_arguments`, `inspect`, `list_tools`, `call_known_method`, `init_workspace` |
-| CLI/agent `--json` error document | `fix_arguments` (a stated argument or flag shape the caller can correct, ADR-452), `inspect` (runtime state), `start_router_or_offline_mock`, `submit_step` |
+| CLI/agent `--json` error document | `fix_arguments` (a stated argument or flag shape the caller can correct, including a stated `--root` that is not an existing directory, ADR-452/ADR-454), `inspect` (runtime state), `start_router_or_offline_mock`, `submit_step` |
 | `init --json` | `doctor`, `fix_arguments` (invalid name, unknown template, or missing `--templates-dir`), `inspect` |
 | `orient` | `expand`, `cut_slice`, `budget_exhausted` |
 | `prior-art` | `read_precedent`, `proceed`, `seed_archive`, `search_truncated_sources` |
@@ -1357,7 +1357,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1627 tests (1625 passing locally; 2 pre-existing sandbox
+Current workspace: **1628 tests (1626 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

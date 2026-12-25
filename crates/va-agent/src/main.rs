@@ -12,8 +12,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use va_agent::commands::{
-    agent_command_json, agent_command_requires_workspace, agent_error, no_workspace_refusal,
-    run_agent, run_init, run_up, AgentCommand, Style,
+    agent_command_json, agent_command_requires_workspace, agent_refuse_arguments,
+    no_workspace_refusal, run_agent, run_init, run_up, AgentCommand, Style,
 };
 use va_agent::mcp::run_mcp_server;
 use va_core::state::Workspace;
@@ -159,7 +159,13 @@ fn real_main() -> ExitCode {
                     Some(Command::Up { json, .. }) => *json,
                     _ => false,
                 };
-                return agent_error(&message, json);
+                // ADR-454: a stated --root the caller can
+                // correct names fix_arguments, as the human
+                // CLI twin does; the plain agent_error
+                // boundary said inspect for this pre-dispatch
+                // refusal after ADR-452 fixed the dispatch
+                // ones.
+                return agent_refuse_arguments(&message, json);
             }
         }
     }
