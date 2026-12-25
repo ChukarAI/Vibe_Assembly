@@ -865,9 +865,11 @@ fn json_usage_error_is_a_json_document_not_prose() {
         serde_json::from_str::<serde_json::Value>(&out).is_err() || out.is_empty(),
         "{out}"
     );
-    // Help beside --json is not an error: prose help, exit 0.
+    // Help beside --json is not an error: a help document
+    // carrying the rendered text, exit 0 (ADR-451).
     let (ok, out, _err) = run_cli(&base, &["--json", "--help"]);
     assert!(ok && out.contains("Usage:"), "{out}");
+    assert_eq!(json_of(&out)["kind"], "help", "{out}");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -897,11 +899,7 @@ fn json_error_documents_carry_next_action_instead_of_bare_prose() {
             "inspect",
         ),
         (vec!["agent", "recommend", "bos", "--json"], 1, "inspect"),
-        (
-            vec!["agent", "plan-status", "nope", "--json"],
-            1,
-            "inspect",
-        ),
+        (vec!["agent", "plan-status", "nope", "--json"], 1, "inspect"),
         (
             vec!["--json", "sync", "inspect", "/nonexistent-va-450.zip"],
             1,
@@ -937,5 +935,65 @@ fn json_error_documents_carry_next_action_instead_of_bare_prose() {
     let doc = json_of(&String::from_utf8_lossy(&output.stdout));
     assert_eq!(doc["error"]["code"], "plan_not_found", "{doc}");
     assert_eq!(doc["next_action_detail"], doc["error"]["fix"], "{doc}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn stated_json_help_and_version_answer_documents_instead_of_prose() {
+    // ADR-451: wave 363 gave a stated --json usage error a JSON
+    // document and stated help and version as its honest limit,
+    // so `--json --help`, `--json --version`, `--json help
+    // status`, and `agent roles --json --help` still answered
+    // prose at exit 0 and the machine caller that asked for a
+    // document got a parse error on the first-touch probe it
+    // runs to learn the surface. A stated --json now answers
+    // help and version as documents too; without --json the
+    // human rendering is unchanged.
+    let base = std::env::temp_dir().join(format!("va-json-display-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for args in [
+        vec!["--json", "--help"],
+        vec!["--json", "help", "status"],
+        vec!["status", "--json", "--help"],
+        vec!["agent", "roles", "--json", "--help"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&base)
+            .output()
+            .expect("run vibe-assembly");
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc = json_of(&stdout);
+        assert_eq!(doc["status"], "ok", "{args:?}: {stdout}");
+        assert_eq!(doc["kind"], "help", "{args:?}: {stdout}");
+        assert!(
+            doc["help"].as_str().is_some_and(|h| h.contains("Usage:")),
+            "{args:?}: {stdout}"
+        );
+        assert_eq!(doc["next_action"], "inspect", "{args:?}: {stdout}");
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(["--json", "--version"])
+        .current_dir(&base)
+        .output()
+        .expect("run vibe-assembly");
+    assert_eq!(output.status.code(), Some(0));
+    let doc = json_of(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(doc["status"], "ok", "{doc}");
+    assert_eq!(doc["kind"], "version", "{doc}");
+    assert_eq!(doc["name"], "vibe-assembly", "{doc}");
+    assert!(
+        doc["version"]
+            .as_str()
+            .is_some_and(|v| v.split('.').count() == 3),
+        "{doc}"
+    );
+    // No --json stated: prose help and version, as before.
+    let (ok, out, _err) = run_cli(&base, &["--help"]);
+    assert!(ok && out.starts_with("Vibe Assembly CLI"), "{out}");
+    let (ok, out, _err) = run_cli(&base, &["--version"]);
+    assert!(ok && out.starts_with("vibe-assembly "), "{out}");
     let _ = std::fs::remove_dir_all(&base);
 }

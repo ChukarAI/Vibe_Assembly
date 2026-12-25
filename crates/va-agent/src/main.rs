@@ -115,7 +115,8 @@ fn parse_cli() -> Cli {
                 // promised a document; a usage error answers
                 // in the JSON refusal shape (exit 2 kept),
                 // never prose the machine caller must parse
-                // by eye. Help and version stay prose below.
+                // by eye. Help and version answer as documents
+                // below (ADR-451).
                 let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
                 if va_core::process::argv_requests_json(&argv) {
                     let doc = va_core::process::usage_error_json(&rendered.to_string());
@@ -124,6 +125,17 @@ fn parse_cli() -> Cli {
                 }
                 va_core::process::print_stderr(format_args!("{text}"), false);
                 std::process::exit(2);
+            }
+            // ADR-451: a caller that stated --json was promised
+            // a document on the help and version displays too,
+            // not prose at exit 0 it must parse by eye. Without
+            // --json the human rendering below is unchanged.
+            let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            if va_core::process::argv_requests_json(&argv) {
+                let is_version = error.kind() == clap::error::ErrorKind::DisplayVersion;
+                let doc = va_core::process::display_json(&rendered.to_string(), is_version);
+                va_core::process::print_stdout(format_args!("{doc}"), true);
+                std::process::exit(0);
             }
             va_core::process::print_stdout(format_args!("{text}"), false);
             std::process::exit(0);

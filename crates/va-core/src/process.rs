@@ -529,6 +529,41 @@ pub fn usage_error_json(rendered: &str) -> String {
     .to_string()
 }
 
+/// The JSON document a clap help or version display answers
+/// with when the caller stated `--json` (ADR-451): wave 363
+/// gave a stated --json usage error a document and left help
+/// and version as prose, so the first-touch probe a machine
+/// caller runs to learn the surface answered a parse error at
+/// exit 0. Help carries clap's rendered text whole in `help`;
+/// version splits the rendered `name version` line into its
+/// two stated fields. Nothing executed either way.
+pub fn display_json(rendered: &str, is_version: bool) -> String {
+    if is_version {
+        let line = rendered.trim();
+        let (name, version) = match line.rsplit_once(' ') {
+            Some((name, version)) => (name, version),
+            None => (line, ""),
+        };
+        return serde_json::json!({
+            "status": "ok",
+            "kind": "version",
+            "name": name,
+            "version": version,
+            "next_action": "inspect",
+            "next_action_detail": "the stated version is in the version field; rerun without --json for the human rendering",
+        })
+        .to_string();
+    }
+    serde_json::json!({
+        "status": "ok",
+        "kind": "help",
+        "help": rendered.trim_end(),
+        "next_action": "inspect",
+        "next_action_detail": "the help text is stated whole in the help field; rerun without --json for the human rendering",
+    })
+    .to_string()
+}
+
 /// Fold a recorded stderr failure into a binary's exit
 /// code: success becomes 1, failure codes pass through.
 pub fn exit_code_after_stderr_failure(code: ExitCode) -> ExitCode {
