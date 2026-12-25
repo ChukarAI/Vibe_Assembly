@@ -797,7 +797,11 @@ fn aggregate_reports(fixture_reports: Vec<EvalFixtureReport>, partial: bool) -> 
         total_prompt_bytes,
         total_completion_bytes: sum(|r| r.completion_bytes),
         total_wall_ms: sum(|r| r.wall_ms),
-        prompt_bytes_per_pass: (passes > 0).then(|| total_prompt_bytes as f64 / passes as f64),
+        prompt_bytes_per_pass: if passes > 0 {
+            Some(total_prompt_bytes as f64 / passes as f64)
+        } else {
+            None
+        },
         stop_reasons,
         failure_categories,
         early_exit_attempts,

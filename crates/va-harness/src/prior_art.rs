@@ -342,107 +342,6 @@ pub fn render_prior_art_text(doc: &PriorArtDoc) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    fn temp_root(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("va-prior-art-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".ai")).unwrap();
-        root
-    }
-
-    #[test]
-    fn prior_art_finds_precedent_and_states_absent_sources() {
-        // ADR-425: a decided idea is found in decisions, an
-        // unrelated idea answers no_precedent honestly, and
-        // absent sources are stated, never silently skipped.
-        let root = temp_root("finds");
-        std::fs::write(
-            root.join(".ai/decisions.md"),
-            "# Decisions\n\n## [ADR-1] Receipted orientation chunks\n- **Decision:** orientation reveals ranked chunks inside a byte budget with a receipt.\n\n## [ADR-2] Offline mock\n- **Decision:** a local mock answers without a Router.\n",
-        )
-        .unwrap();
-        let doc = prior_art(&root, "receipted orientation budget chunks").unwrap();
-        assert_eq!(doc.status, "precedent_found", "{doc:?}");
-        assert_eq!(doc.next_action, "read_precedent");
-        assert_eq!(doc.matches[0].source, "decisions");
-        assert!(doc.matches[0].title.contains("ADR-1"), "{doc:?}");
-        assert!(doc.sources_absent.contains(&"experience".to_string()));
-        assert!(doc.sources_absent.contains(&"incidents".to_string()));
-
-        let doc = prior_art(&root, "quantum telescope scheduling").unwrap();
-        assert_eq!(doc.status, "no_precedent", "{doc:?}");
-        assert_eq!(doc.next_action, "proceed");
-        assert!(doc.matches.is_empty());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn prior_art_empty_archive_and_bad_queries_are_honest() {
-        // ADR-425: an empty archive states empty_archive
-        // instead of no_precedent, and empty/stopword-only
-        // queries refuse by name.
-        let root = temp_root("empty");
-        let doc = prior_art(&root, "receipted orientation").unwrap();
-        assert_eq!(doc.status, "empty_archive", "{doc:?}");
-        assert_eq!(doc.next_action, "seed_archive");
-        assert_eq!(doc.documents_searched, 0);
-
-        assert!(prior_art(&root, "  ").unwrap_err().contains("query"));
-        assert!(prior_art(&root, "how does it work")
-            .unwrap_err()
-            .contains("stopwords"));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn archive_baseline_drift_owes_canary_only_on_drift() {
-        // ADR-429: no baseline states record_baseline, a
-        // recorded baseline with no change owes no canary,
-        // and a moved archive source states drift naming it.
-        let root = temp_root("baseline");
-        std::fs::write(root.join(".ai/decisions.md"), "# Decisions\n").unwrap();
-        let doc = archive_baseline(&root, false).unwrap();
-        assert_eq!(doc.status, "no_baseline", "{doc:?}");
-        assert_eq!(doc.next_action, "record_baseline");
-
-        let doc = archive_baseline(&root, true).unwrap();
-        assert_eq!(doc.status, "recorded", "{doc:?}");
-        let doc = archive_baseline(&root, false).unwrap();
-        assert_eq!(doc.status, "no_drift", "{doc:?}");
-        assert_eq!(doc.next_action, "none");
-        assert!(doc.drifted_sources.is_empty());
-
-        std::fs::write(
-            root.join(".ai/decisions.md"),
-            "# Decisions\n\n## [ADR-1] New\n",
-        )
-        .unwrap();
-        let doc = archive_baseline(&root, false).unwrap();
-        assert_eq!(doc.status, "drift", "{doc:?}");
-        assert_eq!(doc.next_action, "run_canary");
-        assert_eq!(doc.drifted_sources, vec!["decisions".to_string()]);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn prior_art_unreadable_archive_refuses_by_name() {
-        // ADR-425: a symlinked decisions file refuses naming
-        // it instead of answering as an empty archive.
-        let root = temp_root("symlink");
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("/etc/hostname", root.join(".ai/decisions.md")).unwrap();
-            let err = prior_art(&root, "orientation budget").unwrap_err();
-            assert!(err.contains("decisions.md"), "{err}");
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
 /// Archive-as-baseline (ADR-429, wave 344): the archive is
 /// the eval baseline, so its fingerprint plus the environment
 /// fingerprint decide whether a canary re-run is owed. No
@@ -623,4 +522,105 @@ pub fn render_archive_baseline_text(doc: &ArchiveBaselineDoc) -> String {
         doc.next_action, doc.next_action_detail
     ));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("va-prior-art-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        root
+    }
+
+    #[test]
+    fn prior_art_finds_precedent_and_states_absent_sources() {
+        // ADR-425: a decided idea is found in decisions, an
+        // unrelated idea answers no_precedent honestly, and
+        // absent sources are stated, never silently skipped.
+        let root = temp_root("finds");
+        std::fs::write(
+            root.join(".ai/decisions.md"),
+            "# Decisions\n\n## [ADR-1] Receipted orientation chunks\n- **Decision:** orientation reveals ranked chunks inside a byte budget with a receipt.\n\n## [ADR-2] Offline mock\n- **Decision:** a local mock answers without a Router.\n",
+        )
+        .unwrap();
+        let doc = prior_art(&root, "receipted orientation budget chunks").unwrap();
+        assert_eq!(doc.status, "precedent_found", "{doc:?}");
+        assert_eq!(doc.next_action, "read_precedent");
+        assert_eq!(doc.matches[0].source, "decisions");
+        assert!(doc.matches[0].title.contains("ADR-1"), "{doc:?}");
+        assert!(doc.sources_absent.contains(&"experience".to_string()));
+        assert!(doc.sources_absent.contains(&"incidents".to_string()));
+
+        let doc = prior_art(&root, "quantum telescope scheduling").unwrap();
+        assert_eq!(doc.status, "no_precedent", "{doc:?}");
+        assert_eq!(doc.next_action, "proceed");
+        assert!(doc.matches.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prior_art_empty_archive_and_bad_queries_are_honest() {
+        // ADR-425: an empty archive states empty_archive
+        // instead of no_precedent, and empty/stopword-only
+        // queries refuse by name.
+        let root = temp_root("empty");
+        let doc = prior_art(&root, "receipted orientation").unwrap();
+        assert_eq!(doc.status, "empty_archive", "{doc:?}");
+        assert_eq!(doc.next_action, "seed_archive");
+        assert_eq!(doc.documents_searched, 0);
+
+        assert!(prior_art(&root, "  ").unwrap_err().contains("query"));
+        assert!(prior_art(&root, "how does it work")
+            .unwrap_err()
+            .contains("stopwords"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_baseline_drift_owes_canary_only_on_drift() {
+        // ADR-429: no baseline states record_baseline, a
+        // recorded baseline with no change owes no canary,
+        // and a moved archive source states drift naming it.
+        let root = temp_root("baseline");
+        std::fs::write(root.join(".ai/decisions.md"), "# Decisions\n").unwrap();
+        let doc = archive_baseline(&root, false).unwrap();
+        assert_eq!(doc.status, "no_baseline", "{doc:?}");
+        assert_eq!(doc.next_action, "record_baseline");
+
+        let doc = archive_baseline(&root, true).unwrap();
+        assert_eq!(doc.status, "recorded", "{doc:?}");
+        let doc = archive_baseline(&root, false).unwrap();
+        assert_eq!(doc.status, "no_drift", "{doc:?}");
+        assert_eq!(doc.next_action, "none");
+        assert!(doc.drifted_sources.is_empty());
+
+        std::fs::write(
+            root.join(".ai/decisions.md"),
+            "# Decisions\n\n## [ADR-1] New\n",
+        )
+        .unwrap();
+        let doc = archive_baseline(&root, false).unwrap();
+        assert_eq!(doc.status, "drift", "{doc:?}");
+        assert_eq!(doc.next_action, "run_canary");
+        assert_eq!(doc.drifted_sources, vec!["decisions".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prior_art_unreadable_archive_refuses_by_name() {
+        // ADR-425: a symlinked decisions file refuses naming
+        // it instead of answering as an empty archive.
+        let root = temp_root("symlink");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/hostname", root.join(".ai/decisions.md")).unwrap();
+            let err = prior_art(&root, "orientation budget").unwrap_err();
+            assert!(err.contains("decisions.md"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
