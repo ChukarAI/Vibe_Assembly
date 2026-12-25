@@ -2152,8 +2152,7 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
     // first row, in statement order, whose id (then order)
     // repeats, exactly as the pairwise scan did.
     let mut last_id_at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut last_order_at: std::collections::HashMap<i64, usize> =
-        std::collections::HashMap::new();
+    let mut last_order_at: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
     for (i, r) in q.iter().enumerate() {
         last_id_at.insert(r.id.as_str(), i);
         last_order_at.insert(r.order, i);
@@ -2327,8 +2326,7 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
     // Duplicate step numbers make the resume point ambiguous.
     // ADR-458: counted once instead of rescanned per step;
     // the first stated number that repeats is still named.
-    let mut step_counts: std::collections::HashMap<i64, usize> =
-        std::collections::HashMap::new();
+    let mut step_counts: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
     for step in &ticket.steps {
         *step_counts.entry(step.n).or_insert(0) += 1;
     }

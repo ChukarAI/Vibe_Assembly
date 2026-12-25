@@ -1100,6 +1100,18 @@ fn parse_cli() -> Cli {
                     }
                     std::process::exit(2);
                 }
+                // ADR-459: a leaf --json on a command with
+                // no JSON shape names the shape that binds,
+                // as the top-level placement already did
+                // (ADR-338), instead of clap's bare
+                // unexpected argument.
+                if let Some(message) =
+                    va_core::process::leaf_json_refusal(&argv, false, &rendered.to_string())
+                {
+                    let doc = va_core::process::usage_error_json(&message);
+                    va_core::process::print_stdout(format_args!("{doc}"), true);
+                    std::process::exit(2);
+                }
                 if va_core::process::argv_requests_json(&argv) {
                     let doc = va_core::process::usage_error_json(&rendered.to_string());
                     va_core::process::print_stdout(format_args!("{doc}"), true);

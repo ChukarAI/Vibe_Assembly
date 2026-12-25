@@ -267,6 +267,35 @@ fn clap_and_stderr_failures_keep_exact_codes() {
         stderr_of(&output)
     );
 
+    // ADR-459: the leaf placement on the one agent-binary
+    // command with no --json shape names the fix, as the
+    // top-level placement already did; a bound leaf --json
+    // still binds.
+    let output = command(&cwd, &["mcp", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["kind"], "usage_error", "{stdout}");
+    assert_eq!(doc["next_action"], "fix_arguments", "{stdout}");
+    assert!(
+        doc["error"].as_str().is_some_and(|e| {
+            e.contains("mcp speaks JSON-RPC")
+                && e.contains("nothing was executed")
+                && !e.contains("unexpected argument")
+        }),
+        "{stdout}"
+    );
+    let output = command(&cwd, &["roles", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+
     // A usage error keeps clap's exit 2 even when stderr
     // cannot take the diagnostic; never the old panic 101.
     let output = command(&cwd, &["--no-such-flag"])

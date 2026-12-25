@@ -2388,14 +2388,21 @@ fn large_stated_state_parses_in_linear_time_instead_of_hanging() {
         headings.push_str(&format!("## Ticket T-{n}\n"));
     }
     let parsed = parse_active_task(&headings);
-    assert!(parsed.ambiguities.is_empty(), "got: {:?}", parsed.ambiguities);
+    assert!(
+        parsed.ambiguities.is_empty(),
+        "got: {:?}",
+        parsed.ambiguities
+    );
 
     // One line of 20,000 open elements closed by a name
     // that matches none of them: the closing-tag stack
     // search and the code-span prefix scan were quadratic.
     // The unclosed elements mask to the end, fail-closed,
     // so no contract structure is read from the line.
-    let tags = format!("{}## Queue\n", "<div> ".repeat(20_000) + &"</span> ".repeat(20_000));
+    let tags = format!(
+        "{}## Queue\n",
+        "<div> ".repeat(20_000) + &"</span> ".repeat(20_000)
+    );
     let parsed = parse_active_task(&tags);
     assert!(parsed.queue.is_empty());
 

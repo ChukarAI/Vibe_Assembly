@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1632 tests in the workspace (1630 passing locally; the 2
+**Current status:** 1633 tests in the workspace (1631 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -194,7 +194,11 @@ ADR-457). A stated argument
 after `--help` or `--version` refuses by name instead of dropping behind
 the display at exit 0 (`--help roles` is not the roles help; state
 `roles --help` or `help roles`), on the desktop launch parser too
-(ADR-455). Desktop also supports `-V` / `-h`, rejects unknown options, and lists
+(ADR-455). A leaf `--json` on a command with no JSON shape refuses by
+name stating the shape that binds (`run --json` names `run
+--stream-jsonl`, `mcp --json` names the JSON-RPC stdio shape, `tui
+--json` and `chat handoff <id> --json` name drop --json, ADR-459).
+Desktop also supports `-V` / `-h`, rejects unknown options, and lists
 all launch and design-preview flags in its help output.
 
 ## Quick start
@@ -1370,7 +1374,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1632 tests (1630 passing locally; 2 pre-existing sandbox
+Current workspace: **1633 tests (1631 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

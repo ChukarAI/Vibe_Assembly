@@ -1413,3 +1413,71 @@ fn cross_surface_subcommand_guess_names_its_home_instead_of_a_similar_tip() {
     assert!(ok && base.join("roles").join(".ai").exists(), "{out} {err}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn leaf_json_on_a_command_with_no_json_shape_names_the_shape_that_binds() {
+    // ADR-459: ADR-338 gave a top-level --json before a
+    // command with no JSON shape a refusal naming the fix
+    // (`--json run` names --stream-jsonl), but the leaf
+    // placement a cold agent states by habit on every other
+    // command (`run --json`, `mcp --json`, `tui --json`,
+    // `chat --json`, `chat handoff <id> --json`) answered
+    // clap's bare unexpected argument, and handoff tipped
+    // passing '--json' as a value, so the caller had to
+    // guess whether the flag, the placement, or the command
+    // was wrong. The leaf placement now refuses by name at
+    // exit 2 stating the machine shape that binds, in the
+    // same words as the top-level placement.
+    let (base, root) = fresh_workspace("leaf-json");
+    for (args, phrase) in [
+        (vec!["run", "--json"], "run --stream-jsonl"),
+        (
+            vec!["run", "--offline-mock", "--json"],
+            "run --stream-jsonl",
+        ),
+        (vec!["tui", "--json"], "tui is interactive"),
+        (vec!["top", "--json"], "tui is interactive"),
+        (vec!["mcp", "--json"], "mcp speaks JSON-RPC"),
+        (vec!["chat", "--json"], "chat list --json"),
+        (
+            vec!["chat", "handoff", "someid", "--json"],
+            "chat handoff prints task text",
+        ),
+        (
+            vec!["chat", "handoff", "--json", "someid"],
+            "chat handoff prints task text",
+        ),
+    ] {
+        let (code, stdout, _stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout}");
+        let doc = json_of(&stdout);
+        assert_eq!(doc["kind"], "usage_error", "{args:?}: {stdout}");
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["error"].as_str().is_some_and(|e| {
+                e.contains(phrase)
+                    && e.contains("nothing was executed")
+                    && !e.contains("unexpected argument")
+                    && !e.contains("to pass '--json' as a value")
+            }),
+            "{args:?}: {stdout}"
+        );
+    }
+    // Survivors: a bound leaf --json still binds, the group
+    // placement keeps clap's tip naming the leaf shape, an
+    // unknown flag beside --json keeps clap's diagnostic
+    // for that flag, and --json stated as data after -- is
+    // the handoff id it states, never a flag refusal.
+    let (code, stdout, _stderr) = run_cli_full(&root, &["chat", "list", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    let (code, stdout, _stderr) = run_cli_full(&base, &["chat", "--json", "list"]);
+    assert_eq!(code, 2, "{stdout}");
+    assert!(stdout.contains("list --json"), "{stdout}");
+    let (code, stdout, _stderr) = run_cli_full(&base, &["run", "--bogus", "--json"]);
+    assert_eq!(code, 2, "{stdout}");
+    assert!(stdout.contains("--bogus"), "{stdout}");
+    assert!(!stdout.contains("--stream-jsonl"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["chat", "handoff", "--", "--json"]);
+    assert_ne!(code, 2, "{stdout} {stderr}");
+    let _ = std::fs::remove_dir_all(&base);
+}

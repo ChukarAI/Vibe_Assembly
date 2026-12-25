@@ -786,6 +786,57 @@ pub fn cross_surface_refusal(argv: &[OsString], agent_binary: bool) -> Option<St
     }
 }
 
+/// The refusal for a leaf `--json` on a command with no
+/// JSON shape (ADR-459): ADR-338 named the fix when
+/// `--json` stood before the subcommand (`--json run`
+/// names `--stream-jsonl`), but the leaf placement a cold
+/// agent states by habit on every other command
+/// (`run --json`, `mcp --json`, `tui --json`,
+/// `chat --json`, `chat handoff <id> --json`) answered
+/// clap's bare unexpected argument, and handoff tipped
+/// passing '--json' as a value, so the caller had to guess
+/// whether the flag, the placement, or the command was
+/// wrong. Called only from each binary's usage-error
+/// branch, and only when clap's own diagnostic names
+/// `--json` as the unexpected argument, so an unknown
+/// flag beside it keeps clap's diagnostic for that flag
+/// and a bound leaf `--json` never reaches here. The
+/// words are ADR-338's, so both placements answer alike.
+pub fn leaf_json_refusal(argv: &[OsString], agent_binary: bool, rendered: &str) -> Option<String> {
+    if !rendered.contains("unexpected argument '--json'") {
+        return None;
+    }
+    let tokens = positional_tokens(argv);
+    let message = if agent_binary {
+        match tokens.as_slice() {
+            ["mcp", ..] => {
+                "error: mcp speaks JSON-RPC on stdio and takes no --json flag; drop --json; nothing was executed"
+            }
+            _ => return None,
+        }
+    } else {
+        match tokens.as_slice() {
+            ["run", ..] => {
+                "error: run has no --json shape; use `run --stream-jsonl` for machine-readable events; nothing was executed"
+            }
+            ["tui", ..] | ["top", ..] => {
+                "error: tui is interactive and has no --json shape; drop --json; nothing was executed"
+            }
+            ["mcp", ..] => {
+                "error: mcp speaks JSON-RPC on stdio and takes no --json flag; drop --json; nothing was executed"
+            }
+            ["chat"] => {
+                "error: interactive chat has no --json shape; use `chat list --json` or `chat show <id> --json`; nothing was executed"
+            }
+            ["chat", "handoff", ..] => {
+                "error: chat handoff prints task text to pipe into prompt and has no --json shape; drop --json; nothing was executed"
+            }
+            _ => return None,
+        }
+    };
+    Some(message.to_string())
+}
+
 /// Fold a recorded stderr failure into a binary's exit
 /// code: success becomes 1, failure codes pass through.
 pub fn exit_code_after_stderr_failure(code: ExitCode) -> ExitCode {
