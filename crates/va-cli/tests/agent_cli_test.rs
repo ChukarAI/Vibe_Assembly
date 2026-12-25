@@ -898,7 +898,7 @@ fn json_error_documents_carry_next_action_instead_of_bare_prose() {
             1,
             "inspect",
         ),
-        (vec!["agent", "recommend", "bos", "--json"], 1, "inspect"),
+        (vec!["agent", "recommend", "bos", "--json"], 1, "fix_arguments"),
         (vec!["agent", "plan-status", "nope", "--json"], 1, "inspect"),
         (
             vec!["--json", "sync", "inspect", "/nonexistent-va-450.zip"],
@@ -995,5 +995,83 @@ fn stated_json_help_and_version_answer_documents_instead_of_prose() {
     assert!(ok && out.starts_with("Vibe Assembly CLI"), "{out}");
     let (ok, out, _err) = run_cli(&base, &["--version"]);
     assert!(ok && out.starts_with("vibe-assembly "), "{out}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn stated_argument_refusals_name_fix_arguments_not_inspect() {
+    // ADR-452: wave 365 gave every plain agent JSON error a
+    // next_action but the shared agent_error boundary could only
+    // say inspect, so a stated argument the caller can correct
+    // (an unknown role whose structured twin derives
+    // fix_arguments from its unknown_ code, a missing task, an
+    // invalid init name or template) read as a runtime failure
+    // to inspect, and the cold agent had to parse the prose to
+    // learn it should fix its arguments. Stated-argument
+    // refusals on the agent and init surfaces now name
+    // fix_arguments; runtime state failures stay inspect.
+    let (base, root) = fresh_workspace("fix-arguments");
+    let fix_cases: Vec<(Vec<&str>, &std::path::Path)> = vec![
+        (vec!["agent", "recommend", "bos", "--json"], &root),
+        (
+            vec!["agent", "roles-set", "--role", "bos", "--model", "x", "--json"],
+            &root,
+        ),
+        (vec!["agent", "roles-set", "--json"], &root),
+        (vec!["agent", "run", "--json"], &root),
+        (vec!["agent", "plan-create", "--json"], &root),
+        (vec!["agent", "up", "--profile", "bogus", "--json"], &root),
+        (vec!["--json", "init", "con"], &base),
+        (
+            vec!["--json", "init", "newx", "--template", "nosuchtemplate"],
+            &base,
+        ),
+        (
+            vec![
+                "--json",
+                "init",
+                "newy",
+                "--templates-dir",
+                "/nonexistent-va-452",
+            ],
+            &base,
+        ),
+    ];
+    for (args, cwd) in &fix_cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(args)
+            .current_dir(cwd)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run vibe-assembly");
+        assert!(!output.status.success(), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc = json_of(&stdout);
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["next_action_detail"]
+                .as_str()
+                .is_some_and(|d| !d.is_empty()),
+            "{args:?}: {stdout}"
+        );
+    }
+    assert!(!base.join("con").exists(), "refused init created a directory");
+    assert!(!base.join("newx").exists(), "refused init created a directory");
+    // Runtime state failures stay inspect, never mislabelled as
+    // an argument refusal: a missing plan and a missing file.
+    for args in [
+        vec!["agent", "plan-status", "nope", "--json"],
+        vec!["--json", "blocks", "/nonexistent-va-452.rs"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&root)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run vibe-assembly");
+        assert!(!output.status.success(), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert_eq!(json_of(&stdout)["next_action"], "inspect", "{args:?}: {stdout}");
+    }
     let _ = std::fs::remove_dir_all(&base);
 }

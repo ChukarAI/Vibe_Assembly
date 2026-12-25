@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1625 tests in the workspace (1623 passing locally; the 2
+**Current status:** 1626 tests in the workspace (1624 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1245,8 +1245,8 @@ produces them:
 | `runs` list | `run_task`, `list_runs`, `inspect_run` |
 | plan create/run/step/status/cancel | `run_plan`, `wait`, `submit_step`, `inspect`, `none` |
 | MCP error `data` | `fix_request`, `fix_arguments`, `inspect`, `list_tools`, `call_known_method`, `init_workspace` |
-| CLI/agent `--json` error document | `fix_arguments` (stated argument refused, exit 2), `inspect`, `start_router_or_offline_mock`, `submit_step` |
-| `init --json` | `doctor`, `inspect` |
+| CLI/agent `--json` error document | `fix_arguments` (a stated argument or flag shape the caller can correct, ADR-452), `inspect` (runtime state), `start_router_or_offline_mock`, `submit_step` |
+| `init --json` | `doctor`, `fix_arguments` (invalid name, unknown template, or missing `--templates-dir`), `inspect` |
 | `orient` | `expand`, `cut_slice`, `budget_exhausted` |
 | `prior-art` | `read_precedent`, `proceed`, `seed_archive`, `search_truncated_sources` |
 
@@ -1256,7 +1256,7 @@ beside a top-level `next_action` and `next_action_detail` (the fix
 itself), with did-you-mean suggestions for close model/role/run
 names; a plain CLI or agent `--json` refusal carries the same
 top-level pair, so no JSON error document is bare prose a caller
-must parse to decide its next move (ADR-450).
+must parse to decide its next move (ADR-450), and a stated argument the caller can correct names `fix_arguments` rather than `inspect` on the plain agent and init surfaces too (ADR-452).
 
 **Limits an agent must know.**
 
@@ -1351,7 +1351,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1625 tests (1623 passing locally; 2 pre-existing sandbox
+Current workspace: **1626 tests (1624 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

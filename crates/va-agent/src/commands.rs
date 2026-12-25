@@ -175,13 +175,31 @@ pub fn unknown_role_message(input: &str) -> String {
 /// `--json` switches on `inspect` and reads the stated remedy in
 /// the detail instead of parsing the bare error prose.
 pub fn agent_error(message: &str, json: bool) -> ExitCode {
+    agent_error_with_action(message, json, "inspect")
+}
+
+/// A stated-argument refusal (ADR-452): the caller named a value
+/// or flag shape it can correct (an unknown role, a missing
+/// task, mutually exclusive flags), so the JSON document names
+/// `fix_arguments`, the same action the structured twin derives
+/// from its unknown_/invalid_/empty_ code and the human CLI
+/// derives from its exit-2 refusals. The plain boundary used to
+/// say `inspect` for these too, so the cold agent had to parse
+/// the prose to learn it should fix its arguments instead of
+/// inspecting runtime state. Exit code stays 1, as on the
+/// structured surface; only the label was wrong.
+pub fn agent_refuse_arguments(message: &str, json: bool) -> ExitCode {
+    agent_error_with_action(message, json, "fix_arguments")
+}
+
+fn agent_error_with_action(message: &str, json: bool, next_action: &str) -> ExitCode {
     if json {
         println!(
             "{}",
             serde_json::json!({
                 "status": "error",
                 "error": message,
-                "next_action": "inspect",
+                "next_action": next_action,
                 "next_action_detail": message,
             })
         );
@@ -469,16 +487,16 @@ fn read_plan_input(
         }
         (None, Some(s)) => (s.to_string(), "--steps".to_string()),
         (Some(_), Some(_)) => {
-            return Err(agent_error("pass exactly one of --file or --steps", json));
+            return Err(agent_refuse_arguments("pass exactly one of --file or --steps", json));
         }
         (None, None) => {
-            return Err(agent_error("pass --file <path> or --steps '<json>'", json));
+            return Err(agent_refuse_arguments("pass --file <path> or --steps '<json>'", json));
         }
     };
     let value: serde_json::Value = match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(e) => {
-            return Err(agent_error(
+            return Err(agent_refuse_arguments(
                 &format!("{source} is not valid JSON: {e}"),
                 json,
             ))
@@ -487,7 +505,7 @@ fn read_plan_input(
     // ADR-253: a repeated steps list or step field last-wins
     // parsed, discarding the first plan written.
     if va_core::router_client::has_duplicate_keys(&text) {
-        return Err(agent_error(
+        return Err(agent_refuse_arguments(
             &format!("{source} repeats a field (duplicate JSON key); send each field once"),
             json,
         ));
@@ -1073,7 +1091,7 @@ pub fn run_init(
                     serde_json::json!({
                         "status": "error",
                         "error": message,
-                        "next_action": "inspect",
+                        "next_action": "fix_arguments",
                         "next_action_detail": "point --templates-dir at the directory holding your templates, or omit it to use ./templates or the shipped starters (planner, todo, website); nothing was written",
                     })
                 );
@@ -1124,16 +1142,38 @@ pub fn run_init(
             ExitCode::SUCCESS
         }
         Err(e) => {
+            // ADR-452: a stated name or template the caller can
+            // correct names fix_arguments, not inspect; an
+            // existing directory or a write failure is runtime
+            // state and stays inspect. The name and template
+            // shapes re-derive from the same predicates
+            // init_workspace refused on, and a template the
+            // stated dir does not hold is the one refusal whose
+            // shape only the error states.
+            let stated_argument = (!bootstrap::is_current_dir_init(name)
+                && !bootstrap::is_safe_project_name(name))
+                || template.is_some_and(|t| !bootstrap::is_safe_project_name(t))
+                || (e.starts_with("Template '") && e.contains("' not found"));
             if json {
-                println!(
-                    "{}",
+                // Both literals stated whole: the README
+                // vocabulary guard reads the produced values
+                // from these documents.
+                let doc = if stated_argument {
+                    serde_json::json!({
+                        "status": "error",
+                        "error": e.to_string(),
+                        "next_action": "fix_arguments",
+                        "next_action_detail": "fix the cause above, then re-run init",
+                    })
+                } else {
                     serde_json::json!({
                         "status": "error",
                         "error": e.to_string(),
                         "next_action": "inspect",
                         "next_action_detail": "fix the cause above, then re-run init",
                     })
-                );
+                };
+                println!("{doc}");
             } else {
                 eprintln!("❌ {e}");
             }
@@ -2093,7 +2133,7 @@ fn run_eval_command(
     // empty flag itself, before loading anything.
     if let Some(only) = only {
         if only.split(',').all(|name| name.trim().is_empty()) {
-            return agent_error(
+            return agent_refuse_arguments(
                 "--only is empty; name at least one fixture, or drop --only to run all fixtures",
                 json,
             );
@@ -2128,7 +2168,7 @@ fn run_eval_command(
             .collect();
         for name in &wanted {
             if !fixtures.iter().any(|f| f.name == *name) {
-                return agent_error(
+                return agent_refuse_arguments(
                     &format!(
                         "unknown fixture `{name}` under {} (have: {})",
                         fixtures_dir.display(),
@@ -2340,7 +2380,7 @@ pub fn run_agent(
             // saved at exit 0.
             if let Some(role_name) = role.as_deref() {
                 if Role::parse(role_name).is_none() {
-                    return agent_error(&unknown_role_message(role_name), *json);
+                    return agent_refuse_arguments(&unknown_role_message(role_name), *json);
                 }
                 let addresses_role = model.is_some()
                     || *external
@@ -2350,7 +2390,7 @@ pub fn run_agent(
                     || call_timeout_ms.is_some()
                     || tools.is_some();
                 if !addresses_role {
-                    return agent_error(
+                    return agent_refuse_arguments(
                         "--role would be ignored beside limit-only flags; pass --model / --external or a role-scoped flag (--fallbacks, --role-cap-micros, --max-tokens, --call-timeout-ms, --tools), or drop --role",
                         *json,
                     );
@@ -2358,10 +2398,10 @@ pub fn run_agent(
             }
             if let Some(effort_text) = effort.as_deref() {
                 if let Err(e) = effort_text.parse::<ReasoningEffort>() {
-                    return agent_error(&e, *json);
+                    return agent_refuse_arguments(&e, *json);
                 }
                 if model.is_none() && !*external {
-                    return agent_error(
+                    return agent_refuse_arguments(
                         "--effort applies only together with --model / --external and would be ignored here; pass --role with --model, or drop --effort",
                         *json,
                     );
@@ -2373,7 +2413,7 @@ pub fn run_agent(
             };
             let mut changed = false;
             if *external && model.is_some() {
-                return agent_error("--external and --model are mutually exclusive", *json);
+                return agent_refuse_arguments("--external and --model are mutually exclusive", *json);
             }
             // Only a model (or the external marker) assigns the role:
             // a bare --role with --fallbacks / --tools / --role-cap-micros
@@ -2381,18 +2421,18 @@ pub fn run_agent(
             // demand a --model first.
             if model.is_some() || *external {
                 let Some(role_name) = role.as_deref() else {
-                    return agent_error(
+                    return agent_refuse_arguments(
                         "--role is required together with --model / --external",
                         *json,
                     );
                 };
                 let Some(parsed) = Role::parse(role_name) else {
-                    return agent_error(&unknown_role_message(role_name), *json);
+                    return agent_refuse_arguments(&unknown_role_message(role_name), *json);
                 };
                 let wanted = match effort.as_deref() {
                     Some(s) => match s.parse::<ReasoningEffort>() {
                         Ok(e) => e,
-                        Err(e) => return agent_error(&e, *json),
+                        Err(e) => return agent_refuse_arguments(&e, *json),
                     },
                     // Unspecified effort preserves the role's current one.
                     None => roles
@@ -2405,7 +2445,7 @@ pub fn run_agent(
                     roles.set_role(parsed, va_core::agent_roles::EXTERNAL_MODEL, wanted);
                 } else {
                     let Some(model_id) = model.as_deref() else {
-                        return agent_error("--model is required together with --role", *json);
+                        return agent_refuse_arguments("--model is required together with --role", *json);
                     };
                     roles.set_role(parsed, model_id.trim(), wanted);
                 }
@@ -2413,14 +2453,14 @@ pub fn run_agent(
             }
             if let Some(fallbacks) = fallbacks {
                 let Some(role_name) = role.as_deref() else {
-                    return agent_error("--role is required together with --fallbacks", *json);
+                    return agent_refuse_arguments("--role is required together with --fallbacks", *json);
                 };
                 let Some(parsed) = Role::parse(role_name) else {
-                    return agent_error(&unknown_role_message(role_name), *json);
+                    return agent_refuse_arguments(&unknown_role_message(role_name), *json);
                 };
                 let list = match parse_fallbacks_flag(fallbacks) {
                     Ok(l) => l,
-                    Err(e) => return agent_error(&e, *json),
+                    Err(e) => return agent_refuse_arguments(&e, *json),
                 };
                 let Some(entry) = roles.roles.get_mut(parsed.as_str()) else {
                     return agent_error(
@@ -2471,13 +2511,13 @@ pub fn run_agent(
             }
             if let Some(cap) = role_cap_micros {
                 let Some(role_name) = role.as_deref() else {
-                    return agent_error(
+                    return agent_refuse_arguments(
                         "--role is required together with --role-cap-micros",
                         *json,
                     );
                 };
                 let Some(parsed) = Role::parse(role_name) else {
-                    return agent_error(&unknown_role_message(role_name), *json);
+                    return agent_refuse_arguments(&unknown_role_message(role_name), *json);
                 };
                 let Some(entry) = roles.roles.get_mut(parsed.as_str()) else {
                     return agent_error(
@@ -2490,10 +2530,10 @@ pub fn run_agent(
             }
             if let Some(n) = max_tokens {
                 let Some(role_name) = role.as_deref() else {
-                    return agent_error("--role is required together with --max-tokens", *json);
+                    return agent_refuse_arguments("--role is required together with --max-tokens", *json);
                 };
                 let Some(parsed) = Role::parse(role_name) else {
-                    return agent_error(&unknown_role_message(role_name), *json);
+                    return agent_refuse_arguments(&unknown_role_message(role_name), *json);
                 };
                 let Some(entry) = roles.roles.get_mut(parsed.as_str()) else {
                     return agent_error(
@@ -2509,13 +2549,13 @@ pub fn run_agent(
             }
             if let Some(n) = call_timeout_ms {
                 let Some(role_name) = role.as_deref() else {
-                    return agent_error(
+                    return agent_refuse_arguments(
                         "--role is required together with --call-timeout-ms",
                         *json,
                     );
                 };
                 let Some(parsed) = Role::parse(role_name) else {
-                    return agent_error(&unknown_role_message(role_name), *json);
+                    return agent_refuse_arguments(&unknown_role_message(role_name), *json);
                 };
                 let Some(entry) = roles.roles.get_mut(parsed.as_str()) else {
                     return agent_error(
@@ -2531,14 +2571,14 @@ pub fn run_agent(
             }
             if let Some(tools) = tools {
                 let Some(role_name) = role.as_deref() else {
-                    return agent_error("--role is required together with --tools", *json);
+                    return agent_refuse_arguments("--role is required together with --tools", *json);
                 };
                 let Some(parsed) = Role::parse(role_name) else {
-                    return agent_error(&unknown_role_message(role_name), *json);
+                    return agent_refuse_arguments(&unknown_role_message(role_name), *json);
                 };
                 let scope = match parse_tools_flag(tools) {
                     Ok(s) => s,
-                    Err(e) => return agent_error(&e, *json),
+                    Err(e) => return agent_refuse_arguments(&e, *json),
                 };
                 let Some(entry) = roles.roles.get_mut(parsed.as_str()) else {
                     return agent_error(
@@ -2550,13 +2590,13 @@ pub fn run_agent(
                 changed = true;
             }
             if !changed {
-                return agent_error("nothing to set: pass --role/--model or a limit flag", *json);
+                return agent_refuse_arguments("nothing to set: pass --role/--model or a limit flag", *json);
             }
             // Round-trip through the strict parser: the file that lands on
             // disk is guaranteed valid by construction.
             let checked = match parse_agent_roles(&serialize_agent_roles(&roles)) {
                 Ok(r) => r,
-                Err(e) => return agent_error(&e, *json),
+                Err(e) => return agent_refuse_arguments(&e, *json),
             };
             if let Err(e) = save_agent_roles(root, &checked) {
                 return agent_error(&e, *json);
@@ -2822,7 +2862,7 @@ pub fn run_agent(
             // combination used to drop --stream-jsonl and print
             // the preview document at exit 0.
             if *dry_run && *stream_jsonl {
-                return agent_error(
+                return agent_refuse_arguments(
                     "--stream-jsonl would be ignored beside --dry-run (a preview streams no run events); drop --stream-jsonl or drop --dry-run",
                     *json,
                 );
@@ -2842,22 +2882,22 @@ pub fn run_agent(
                     }
                 }
                 (Some(_), Some(_)) => {
-                    return agent_error("pass exactly one of --task or --file", *json);
+                    return agent_refuse_arguments("pass exactly one of --task or --file", *json);
                 }
-                (None, None) => return agent_error("pass --task <text> or --file <path>", *json),
+                (None, None) => return agent_refuse_arguments("pass --task <text> or --file <path>", *json),
             };
             let mode = match mode.parse::<ExecutionMode>() {
                 Ok(m) => m,
-                Err(e) => return agent_error(&e, *json),
+                Err(e) => return agent_refuse_arguments(&e, *json),
             };
             let overrides = match parse_role_models(role_model) {
                 Ok(o) => o,
-                Err(e) => return agent_error(&e, *json),
+                Err(e) => return agent_refuse_arguments(&e, *json),
             };
             let router_auth =
                 match router_auth_from_flags(router_token, router_api_key, *offline_mock) {
                     Ok(auth) => auth,
-                    Err(e) => return agent_error(&e, *json),
+                    Err(e) => return agent_refuse_arguments(&e, *json),
                 };
             let req = AgentRunRequest {
                 task: task_text,
@@ -2917,12 +2957,12 @@ pub fn run_agent(
             };
             let overrides = match parse_role_models(role_model) {
                 Ok(o) => o,
-                Err(e) => return agent_error(&e, *json),
+                Err(e) => return agent_refuse_arguments(&e, *json),
             };
             let router_auth =
                 match router_auth_from_flags(router_token, router_api_key, *offline_mock) {
                     Ok(auth) => auth,
-                    Err(e) => return agent_error(&e, *json),
+                    Err(e) => return agent_refuse_arguments(&e, *json),
                 };
             let base = AgentRunRequest {
                 task: String::new(),
@@ -3014,12 +3054,12 @@ pub fn run_agent(
         } => {
             let overrides = match parse_role_models(role_model) {
                 Ok(o) => o,
-                Err(e) => return agent_error(&e, *json),
+                Err(e) => return agent_refuse_arguments(&e, *json),
             };
             let router_auth =
                 match router_auth_from_flags(router_token, router_api_key, *offline_mock) {
                     Ok(auth) => auth,
-                    Err(e) => return agent_error(&e, *json),
+                    Err(e) => return agent_refuse_arguments(&e, *json),
                 };
             let base = AgentRunRequest {
                 task: String::new(),
@@ -3055,7 +3095,7 @@ pub fn run_agent(
             // flag. The harness guard covers the MCP twin,
             // where an omitted list and an empty one differ.
             if summary.as_deref().is_some_and(|s| s.trim().is_empty()) {
-                return agent_error(
+                return agent_refuse_arguments(
                     "--summary is empty; state what the caller did, or drop --summary",
                     *json,
                 );
@@ -3064,7 +3104,7 @@ pub fn run_agent(
                 .as_deref()
                 .is_some_and(|csv| csv.split(',').all(|f| f.trim().is_empty()))
             {
-                return agent_error(
+                return agent_refuse_arguments(
                     "--files-touched is empty; list the files touched, or drop --files-touched",
                     *json,
                 );
@@ -3116,13 +3156,13 @@ pub fn run_agent(
                     | Some(RunsCommand::Savings { json, .. }) => *json,
                     _ => false,
                 };
-                return agent_error(
+                return agent_refuse_arguments(
                     "--failure-category filters the runs list only and would be ignored beside `runs summary|show|diff|savings`; drop --failure-category or drop the subcommand",
                     *json || sub_json,
                 );
             }
             if *json && matches!(action, Some(RunsCommand::Show { .. })) {
-                return agent_error(
+                return agent_refuse_arguments(
                     "`runs show` prints the human story and has no --json shape; use `runs summary <run-id> --json` for the machine-readable digest, or drop --json",
                     true,
                 );
@@ -3134,7 +3174,7 @@ pub fn run_agent(
                 Some(text) => match va_harness::failure::FailureCategory::parse(text) {
                     Some(category) => Some(category),
                     None => {
-                        return agent_error(
+                        return agent_refuse_arguments(
                             &format!(
                                 "unknown failure category `{text}` (want one of: {})",
                                 va_harness::failure::FailureCategory::vocabulary()
@@ -3218,7 +3258,7 @@ pub fn run_agent(
                     "30" => Some(30),
                     "all" => None,
                     other => {
-                        return agent_error(
+                        return agent_refuse_arguments(
                             &format!("unknown savings period `{other}` (want 7, 30, or all)"),
                             *savings_json || *json,
                         )
@@ -3836,7 +3876,7 @@ pub fn run_agent(
             // 1..=500 range the MCP twin enforces; --top 0
             // used to return an empty ranking at exit 0.
             if !(1..=500).contains(top) {
-                return agent_error(
+                return agent_refuse_arguments(
                     &format!(
                         "--top must be in 1..=500, got {top}; the bound is refused, not clamped"
                     ),
@@ -3844,7 +3884,7 @@ pub fn run_agent(
                 );
             }
             let Some(parsed) = Role::parse(role) else {
-                return agent_error(&unknown_role_message(role), *json);
+                return agent_refuse_arguments(&unknown_role_message(role), *json);
             };
             // An external role needs no recommendation: the caller does
             // the role, so there is no model to pick. (No Router call is
@@ -4201,7 +4241,7 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     // silently passed to a spawned Router / ignored.
     if let Some(value) = profile {
         if let Err(e) = value.parse::<va_core::runtime::HardwareProfile>() {
-            let _ = agent_error(&e, json);
+            let _ = agent_refuse_arguments(&e, json);
             return ExitCode::from(2);
         }
     }
