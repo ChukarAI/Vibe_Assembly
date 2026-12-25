@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1635 tests in the workspace (1633 passing locally; the 2
+**Current status:** 1636 tests in the workspace (1634 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -242,6 +242,9 @@ vibe-assembly run --live --auto-combo --tournament
 # Deterministic offline smoke run (never calls the router) —
 # the first success that needs no Router at all
 vibe-assembly run --offline-mock
+# The mock and a plain `run` preview without --auto-combo make no
+# Router call at all; --auto-combo beside --offline-mock refuses by
+# name, because resolving its pool is a Router call (ADR-462).
 
 # Default Liquid Glass desktop (Windows only today; on Linux use
 # the CLI/agent above — there is no Linux desktop build yet)
@@ -1377,7 +1380,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1635 tests (1633 passing locally; 2 pre-existing sandbox
+Current workspace: **1636 tests (1634 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

@@ -2691,3 +2691,103 @@ fn harness_inspect_refuses_unknown_overlay_surface_file() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn cli_run_offline_mock_and_plain_preview_never_call_the_router() {
+    // ADR-462: `run --offline-mock` promises it never calls
+    // the Router, and a plain plan preview without
+    // --auto-combo has no Router pool to resolve, yet
+    // run_execute fetched the assignment unconditionally:
+    // a counting listener saw GET /v1/assignment for the
+    // mock, the plain preview, and the mock beside
+    // --auto-combo, which also completed at exit 0. The
+    // agent and prompt mock twins already stayed silent.
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let base = std::env::temp_dir().join(format!("va-adr462-offline-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["init", ".", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let server = {
+        let hits = Arc::clone(&hits);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let body = br#"{"data":[{"id":"mock-model"}]}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(body);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+    let run_counted = |args: &[&str]| -> (i32, String, String, usize) {
+        hits.store(0, Ordering::SeqCst);
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(args)
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", format!("http://127.0.0.1:{port}"))
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .output()
+            .expect("run vibe-assembly");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+            hits.load(Ordering::SeqCst),
+        )
+    };
+
+    // The mock and the plain preview stay off the network.
+    for args in [&["run", "--offline-mock"][..], &["run"][..]] {
+        let (code, stdout, stderr, seen) = run_counted(args);
+        assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+        assert_eq!(seen, 0, "{args:?} called the Router: {stdout} {stderr}");
+    }
+    // --auto-combo resolves its pool from the Router, so
+    // beside the mock it refuses by name instead of
+    // calling the Router or dropping silently.
+    let (code, stdout, stderr, seen) = run_counted(&["run", "--offline-mock", "--auto-combo"]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert_eq!(seen, 0, "refused mock called the Router: {stdout} {stderr}");
+    assert!(
+        stderr.contains("--auto-combo") && stderr.contains("--offline-mock"),
+        "{stdout} {stderr}"
+    );
+    // The preview survivor still resolves from the Router.
+    let (code, stdout, stderr, seen) = run_counted(&["run", "--auto-combo"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(seen, 1, "preview --auto-combo must fetch once: {stdout} {stderr}");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&base);
+}

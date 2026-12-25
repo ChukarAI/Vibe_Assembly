@@ -512,7 +512,7 @@ enum Command {
     },
     /// Run the harness execution loop with zero-config model roles
     Run {
-        /// Resolve roles from Vibe Router instead of the local combo
+        /// Resolve roles from Vibe Router instead of the local combo (refused beside --offline-mock, which never calls the Router)
         #[arg(long)]
         auto_combo: bool,
         /// Maximum steps before the loop stops
@@ -1528,7 +1528,13 @@ fn real_main() -> ExitCode {
                 );
             }
             let dropped = if *offline_mock {
-                if model.is_some() {
+                if *auto_combo {
+                    // ADR-462: --auto-combo resolves its pool
+                    // from the Router, so beside the mock it
+                    // cannot bind without breaking the mock's
+                    // never-calls-the-Router contract.
+                    Some(("--auto-combo", "beside --offline-mock (the mock never calls the Router, and --auto-combo resolves its pool from it); drop --auto-combo or drop --offline-mock"))
+                } else if model.is_some() {
                     Some(("--model", "beside --offline-mock (the mock calls no model); drop --model or drop --offline-mock"))
                 } else if judge_model.is_some() {
                     Some(("--judge-model", "beside --offline-mock (the mock calls no model); drop --judge-model or drop --offline-mock"))
@@ -3018,9 +3024,20 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
         effort,
     } = opts;
     use va_core::knowledge::{auto_combo as plan, score_model};
-    use va_core::router_client::fetch_default;
+    use va_core::router_client::{fetch_default, RouterAssignment};
 
-    let gateway = fetch_default();
+    // ADR-462: only --auto-combo reads the Router pool
+    // here, and never beside the offline mock (refused at
+    // dispatch, judged again here so no caller shape can
+    // fetch). The mock and a plain preview or live run
+    // without --auto-combo stay off the network: the
+    // unconditional fetch sent the discovered Router auth
+    // to the endpoint for a result nobody read.
+    let gateway = if auto_combo && !offline_mock {
+        fetch_default()
+    } else {
+        RouterAssignment::offline("not fetched: no --auto-combo pool to resolve")
+    };
 
     let mut models: Vec<String> = Vec::new();
     let mut source = String::new();
@@ -3090,7 +3107,7 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
 
     // Router offline + auto-combo: merge the accepted Vibe Local
     // node's zero-cost models into the pool (ADR-113 — never silent).
-    if auto_combo && !gateway.is_live() {
+    if auto_combo && !offline_mock && !gateway.is_live() {
         if let Some(node) = accepted_local_node(root, 300) {
             let mut added = 0usize;
             for model in node.models {
