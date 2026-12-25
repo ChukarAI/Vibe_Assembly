@@ -327,9 +327,7 @@ impl DiagnosticPinpointer {
         let pinned = Self::pin_diagnostics(repo_root, &raw);
         let pinned_errors = pinned
             .iter()
-            .filter(|d| {
-                d.level == "error" || d.level == "error: internal compiler error"
-            })
+            .filter(|d| d.level == "error" || d.level == "error: internal compiler error")
             .count();
         DiagnoseOutcome {
             pinned,
@@ -779,28 +777,24 @@ mod tests {
         // to state only the total, so every surface rendered
         // the pinned feedback as the whole failure and the
         // second error's message vanished.
-        let root =
-            std::env::temp_dir().join(format!("va-diag-unpinned-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("va-diag-unpinned-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/lib.rs"), "pub fn real() -> u32 {\n    2\n}\n").unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn real() -> u32 {\n    2\n}\n",
+        )
+        .unwrap();
         let output = "error[E0425]: cannot find value `total`\n --> src/lib.rs:2:5\n\
                       error[E0432]: unresolved import `foo`\n --> src/nope.rs:10:5\n\
                       warning: unused variable\n --> src/lib.rs:1:1\n";
-        let outcome = DiagnosticPinpointer::diagnose_outcome(
-            &root,
-            output,
-            DiagnoseExit::Ran(Some(101)),
-        );
+        let outcome =
+            DiagnosticPinpointer::diagnose_outcome(&root, output, DiagnoseExit::Ran(Some(101)));
         assert!(outcome.failed, "{outcome:?}");
         assert_eq!(outcome.error_diagnostics, 2, "{outcome:?}");
         assert_eq!(outcome.unpinned_error_diagnostics, 1, "{outcome:?}");
         assert_eq!(
-            outcome
-                .pinned
-                .iter()
-                .filter(|d| d.level == "error")
-                .count(),
+            outcome.pinned.iter().filter(|d| d.level == "error").count(),
             1,
             "{outcome:?}"
         );

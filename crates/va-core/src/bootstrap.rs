@@ -291,8 +291,26 @@ pub fn init_seed_files() -> Vec<(&'static str, &'static str)> {
 }
 
 /// Reset volatile .ai/ state to pristine template defaults while holding
-/// the single-writer task lock to preserve ADR-007.
+/// the single-writer task lock to preserve ADR-007. The
+/// unguarded entry point is the forced form; the CLI binds
+/// the guarded one so stated content is never destroyed
+/// unstated (ADR-445).
 pub fn reset_template_state(project_dir: &Path) -> Result<(), String> {
+    reset_template_state_guarded(project_dir, true).map(|_| ())
+}
+
+/// Guarded reset (ADR-445): a stated state file whose
+/// contents differ from the pristine template, the ticket
+/// queue and the prior-art archive among them, refuses the
+/// whole reset without `force`, naming each differing file,
+/// because the bare reset destroyed that content and
+/// reported a bare ok naming none of it. Pristine and
+/// missing files reset without force. Returns every file
+/// reset, as `.ai/<name>`, so success states its scope.
+pub fn reset_template_state_guarded(
+    project_dir: &Path,
+    force: bool,
+) -> Result<Vec<String>, String> {
     let ai_dir = project_dir.join(".ai");
     if !ai_dir.is_dir() {
         return Err(format!(
@@ -318,13 +336,46 @@ pub fn reset_template_state(project_dir: &Path) -> Result<(), String> {
             }
         }
     }
+    if !force {
+        // ADR-445: judge every stated file before writing
+        // any. A length mismatch already proves difference,
+        // so a huge stated file is never slurped to prove
+        // it; an equal-length file is read whole (the
+        // template bounds that read) and compared byte for
+        // byte. An unreadable stated file differs by
+        // definition: its content cannot bind as pristine.
+        let mut differing: Vec<String> = Vec::new();
+        for (filename, content) in pristine_template_files() {
+            let p = ai_dir.join(filename);
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let differs = meta.len() != content.len() as u64
+                || fs::read(&p)
+                    .map(|bytes| bytes != content.as_bytes())
+                    .unwrap_or(true);
+            if differs {
+                differing.push(format!(".ai/{filename}"));
+            }
+        }
+        if !differing.is_empty() {
+            return Err(format!(
+                "Refusing to reset stated state that differs from the pristine template: {}; \
+                 reset would overwrite that content, the ticket queue and archive among it. \
+                 Pass --force to overwrite it anyway; nothing was written.",
+                differing.join(", ")
+            ));
+        }
+    }
+    let mut reset: Vec<String> = Vec::new();
     for (filename, content) in pristine_template_files() {
         let p = ai_dir.join(filename);
         crate::runtime::AtomicStateSync::write_atomic(&p, content.as_bytes())
             .map_err(|e| format!("Failed to reset {}: {e}", p.display()))?;
+        reset.push(format!(".ai/{filename}"));
     }
     lock.release();
-    Ok(())
+    Ok(reset)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1615,6 +1666,70 @@ mod tests {
         let result = reset_template_state(&temp_dir);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("active_task.md"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn reset_refuses_differing_stated_state_without_force() {
+        // ADR-445: reset overwrote every stated state file,
+        // the ticket queue and the prior-art archive among
+        // them, and reported a bare ok naming none of them.
+        let temp_dir = std::env::temp_dir().join(format!(
+            "va-bootstrap-test-reset-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let project_dir = temp_dir.join("demo");
+        init_workspace(&project_dir, "demo", None, None).expect("init must succeed");
+        let ai = project_dir.join(".ai");
+
+        // Pristine state resets without force and states
+        // every file it reset.
+        let reset =
+            reset_template_state_guarded(&project_dir, false).expect("pristine reset must succeed");
+        assert_eq!(reset.len(), pristine_template_files().len(), "{reset:?}");
+        assert!(
+            reset.contains(&".ai/active_task.md".to_string()),
+            "{reset:?}"
+        );
+        assert!(reset.contains(&".ai/changelog.md".to_string()), "{reset:?}");
+
+        // Stated content that differs refuses whole without
+        // force, naming each differing file, and no file is
+        // rewritten behind the refusal.
+        fs::write(ai.join("active_task.md"), "my queue\n").unwrap();
+        fs::write(ai.join("changelog.md"), "my archive\n").unwrap();
+        fs::remove_file(ai.join("progress.md")).unwrap();
+        let err = reset_template_state_guarded(&project_dir, false)
+            .expect_err("differing stated state must refuse without force");
+        assert!(err.contains(".ai/active_task.md"), "{err}");
+        assert!(err.contains(".ai/changelog.md"), "{err}");
+        assert!(!err.contains(".ai/progress.md"), "{err}");
+        assert!(err.contains("--force"), "{err}");
+        assert!(err.contains("nothing was written"), "{err}");
+        assert_eq!(
+            fs::read_to_string(ai.join("active_task.md")).unwrap(),
+            "my queue\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ai.join("changelog.md")).unwrap(),
+            "my archive\n"
+        );
+        assert!(
+            !ai.join("progress.md").exists(),
+            "half-reset landed behind the refusal"
+        );
+
+        // Force resets and states the files, the missing one
+        // restored among them.
+        let reset =
+            reset_template_state_guarded(&project_dir, true).expect("forced reset must succeed");
+        assert_eq!(reset.len(), pristine_template_files().len(), "{reset:?}");
+        assert!(fs::read_to_string(ai.join("active_task.md"))
+            .unwrap()
+            .contains("First Feature"));
+        assert!(ai.join("progress.md").is_file());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

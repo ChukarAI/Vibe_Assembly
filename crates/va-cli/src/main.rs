@@ -315,8 +315,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Reset volatile .ai/ state to pristine template defaults
+    /// Reset volatile .ai/ state to pristine template defaults; stated
+    /// state that differs from the template (the ticket queue and
+    /// archive among it) refuses by name unless --force overwrites it
     Reset {
+        /// Overwrite stated state files that differ from the pristine template
+        #[arg(long)]
+        force: bool,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -923,7 +928,7 @@ fn command_wants_json(cli: &Cli) -> bool {
         | Some(Command::Models { json })
         | Some(Command::Doctor { json, .. })
         | Some(Command::Init { json, .. })
-        | Some(Command::Reset { json })
+        | Some(Command::Reset { json, .. })
         | Some(Command::Up { json, .. })
         | Some(Command::Repomap { json, .. })
         | Some(Command::Orient { json, .. })
@@ -1646,17 +1651,28 @@ fn real_main() -> ExitCode {
     let p = Palette::detect();
 
     match &cli.command {
-        Some(Command::Reset { json }) => {
+        Some(Command::Reset { force, json }) => {
             let json = cli.json || *json;
-            return match bootstrap::reset_template_state(&root) {
-                Ok(()) => {
+            // ADR-445: stated state that differs refuses by
+            // name without --force; success states every
+            // file reset instead of a bare ok.
+            return match bootstrap::reset_template_state_guarded(&root, *force) {
+                Ok(reset) => {
                     if json {
                         println!(
                             "{}",
-                            serde_json::json!({"status": "ok", "root": root.display().to_string()})
+                            serde_json::json!({
+                                "status": "ok",
+                                "root": root.display().to_string(),
+                                "reset_files": reset,
+                            })
                         );
                     } else {
-                        println!("✅ Reset .ai/ state in {}", root.display());
+                        println!(
+                            "✅ Reset .ai/ state in {}: {}",
+                            root.display(),
+                            reset.join(", ")
+                        );
                     }
                     ExitCode::SUCCESS
                 }
@@ -4646,12 +4662,11 @@ fn run_diagnose(root: &Path, command: Option<&str>, json: bool) -> ExitCode {
             // forced the reader to guess what failed, the
             // exact guess the MCP surface already refuses.
             if pinned.is_empty() || outcome.unpinned_error_diagnostics > 0 {
-                payload["output"] = serde_json::json!(
-                    va_harness::diagnostics::truncate_observation(
+                payload["output"] =
+                    serde_json::json!(va_harness::diagnostics::truncate_observation(
                         &combined,
                         va_harness::diagnostics::OBSERVATION_MAX_BYTES,
-                    )
-                );
+                    ));
             }
         }
         match serde_json::to_string_pretty(&payload) {

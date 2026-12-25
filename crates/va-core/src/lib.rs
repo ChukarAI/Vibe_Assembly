@@ -31,7 +31,9 @@ pub use agent_roles::{
     DEFAULT_RUN_TIMEOUT_MS,
 };
 pub use allocator::{allocate, classify_model, load_knowledge, AllocationResult, ModelKnowledge};
-pub use bootstrap::{init_workspace, reset_template_state, TemplateInfo};
+pub use bootstrap::{
+    init_workspace, reset_template_state, reset_template_state_guarded, TemplateInfo,
+};
 pub use knowledge::{auto_combo, score_model, Assignment, Fitness, Role as ModelRole};
 pub use local_node::{
     accepted_local_node, clear_local_offer, discover_lan_workers, is_local_model, load_local_offer,
