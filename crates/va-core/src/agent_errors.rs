@@ -82,8 +82,35 @@ impl AgentError {
         self
     }
 
-    /// `{"error": {"code", "message", "fix", "suggestions", "alternatives"}}`
-    /// — the shape the CLI `--json` errors and the MCP agent tools return.
+    /// The `next_action` a caller switches on (ADR-450), derived
+    /// from the stable code, never from parsing the message: a
+    /// stated name or value the caller can correct is
+    /// `fix_arguments`, an unreachable Router is
+    /// `start_router_or_offline_mock`, a plan awaiting its caller
+    /// is `submit_step`, and every other failure is `inspect`,
+    /// never mislabelled as an argument refusal.
+    pub fn next_action(&self) -> &'static str {
+        match self.code {
+            "router_unreachable" => "start_router_or_offline_mock",
+            "plan_awaiting_caller" => "submit_step",
+            code if code.starts_with("invalid_")
+                || code.starts_with("unknown_")
+                || code.starts_with("empty_")
+                || code.starts_with("duplicate_") =>
+            {
+                "fix_arguments"
+            }
+            _ => "inspect",
+        }
+    }
+
+    /// `{"error": {"code", "message", "fix", "suggestions",
+    /// "alternatives"}, "next_action", "next_action_detail"}` —
+    /// the shape the CLI `--json` errors and the MCP agent tools
+    /// return. ADR-450: the top-level next_action pair rides
+    /// beside the structured error so a machine caller switches
+    /// on it instead of parsing the fix prose; the detail is the
+    /// fix itself, stated once.
     pub fn to_json(&self) -> Value {
         json!({
             "error": {
@@ -92,7 +119,9 @@ impl AgentError {
                 "fix": self.fix,
                 "suggestions": self.suggestions,
                 "alternatives": self.alternatives,
-            }
+            },
+            "next_action": self.next_action(),
+            "next_action_detail": self.fix,
         })
     }
 }

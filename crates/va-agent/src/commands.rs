@@ -170,11 +170,20 @@ pub fn unknown_role_message(input: &str) -> String {
 }
 
 /// A plain failure: JSON document when `--json`, human line otherwise.
+/// ADR-450: the JSON document carries the top-level next_action
+/// pair every agent surface promises, so a caller that stated
+/// `--json` switches on `inspect` and reads the stated remedy in
+/// the detail instead of parsing the bare error prose.
 pub fn agent_error(message: &str, json: bool) -> ExitCode {
     if json {
         println!(
             "{}",
-            serde_json::json!({"status": "error", "error": message})
+            serde_json::json!({
+                "status": "error",
+                "error": message,
+                "next_action": "inspect",
+                "next_action_detail": message,
+            })
         );
     } else {
         eprintln!("❌ {message}");

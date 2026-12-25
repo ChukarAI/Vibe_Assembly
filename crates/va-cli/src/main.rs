@@ -844,9 +844,21 @@ fn validate_profile_arg(profile: Option<&str>, json: bool) -> Result<(), ExitCod
 /// instead of the refusal.
 fn refuse(json: bool, code: u8, message: &str) -> ExitCode {
     if json {
+        // ADR-450: the document carries the top-level
+        // next_action pair the vocabulary promises. An exit-2
+        // refusal is a stated argument the caller can correct
+        // (fix_arguments); an exit-1 failure is inspect, never
+        // mislabelled as an argument refusal. The detail is
+        // the stated remedy itself.
+        let next_action = if code == 2 { "fix_arguments" } else { "inspect" };
         println!(
             "{}",
-            serde_json::json!({"status": "error", "error": message})
+            serde_json::json!({
+                "status": "error",
+                "error": message,
+                "next_action": next_action,
+                "next_action_detail": message,
+            })
         );
     } else {
         eprintln!("❌ {message}");
@@ -1996,7 +2008,7 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
             if json {
                 println!(
                     "{}",
-                    serde_json::json!({"status": "error", "error": e.to_string()})
+                    serde_json::json!({"status": "error", "error": e.to_string(), "next_action": "inspect", "next_action_detail": e.to_string()})
                 );
             } else {
                 eprintln!("❌ {}", e);
@@ -2012,7 +2024,7 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
         if json {
             println!(
                 "{}",
-                serde_json::json!({"status": "error", "error": detail})
+                serde_json::json!({"status": "error", "error": detail, "next_action": "inspect", "next_action_detail": detail})
             );
         } else {
             eprintln!("\u{274c} {detail}");
@@ -2038,7 +2050,7 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
                 Err(reason) => {
                     let error = format!("invalid .ai/{combo_name}: {reason}");
                     if json {
-                        println!("{}", serde_json::json!({"status": "error", "error": error}));
+                        println!("{}", serde_json::json!({"status": "error", "error": error, "next_action": "inspect", "next_action_detail": error}));
                     } else {
                         eprintln!("❌ {error}");
                     }
@@ -2048,7 +2060,7 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
             Err(reason) => {
                 let error = format!("invalid .ai/{combo_name}: {reason}");
                 if json {
-                    println!("{}", serde_json::json!({"status": "error", "error": error}));
+                    println!("{}", serde_json::json!({"status": "error", "error": error, "next_action": "inspect", "next_action_detail": error}));
                 } else {
                     eprintln!("❌ {error}");
                 }
@@ -2077,6 +2089,8 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
                 serde_json::json!({
                     "status": "error",
                     "error": "No model combo found. Create .ai/model_combo.txt with one router model per line.",
+                    "next_action": "inspect",
+                    "next_action_detail": "create .ai/model_combo.txt with one router model per line, then rerun models",
                 })
             );
         } else {
@@ -3215,6 +3229,7 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
                             "status": "error",
                             "executed": true,
                             "message": e.to_string(),
+                            "next_action": "inspect",
                             "next_action_detail": router_transport_fix(&e.to_string()),
                         })
                     );
@@ -3578,6 +3593,8 @@ fn run_prompt(
                         "status": "error",
                         "error": e.to_string(),
                         "fix": router_transport_fix(&e.to_string()),
+                        "next_action": "inspect",
+                        "next_action_detail": router_transport_fix(&e.to_string()),
                     })
                 );
             } else {
@@ -3600,7 +3617,11 @@ fn sync_error_exit(error: &SyncError, json: bool) -> ExitCode {
     if json {
         println!(
             "{}",
-            serde_json::json!({"error": {"kind": error.kind, "message": error.message}})
+            serde_json::json!({
+                "error": {"kind": error.kind, "message": error.message},
+                "next_action": "inspect",
+                "next_action_detail": error.message,
+            })
         );
     } else {
         eprintln!("❌ sync {}: {}", error.kind, error.message);

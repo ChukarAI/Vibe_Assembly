@@ -870,3 +870,72 @@ fn json_usage_error_is_a_json_document_not_prose() {
     assert!(ok && out.contains("Usage:"), "{out}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn json_error_documents_carry_next_action_instead_of_bare_prose() {
+    // ADR-450: the README next_action vocabulary promises no caller
+    // parses prose or guesses, and wave 364 gave every MCP error a
+    // data.next_action, but the CLI and agent JSON error documents
+    // still answered bare {status, error} (the shared refuse and
+    // agent_error boundaries), a structured {error: {code, fix}}
+    // with no next_action, and a sync {error: {kind, message}}, so
+    // the cold agent that stated --json had nothing to switch on
+    // exactly when its call was wrong. Every JSON error document
+    // now carries a top-level next_action plus detail: argument
+    // refusals fix_arguments, runtime failures inspect, and the
+    // structured detail is the fix the error already states.
+    let (base, root) = fresh_workspace("json-next-action");
+    let cases: Vec<(Vec<&str>, i32, &str)> = vec![
+        (
+            vec!["--json", "--root", "/nonexistent-va-450", "status"],
+            2,
+            "fix_arguments",
+        ),
+        (
+            vec!["--json", "blocks", "/nonexistent-va-450.rs"],
+            1,
+            "inspect",
+        ),
+        (vec!["agent", "recommend", "bos", "--json"], 1, "inspect"),
+        (
+            vec!["agent", "plan-status", "nope", "--json"],
+            1,
+            "inspect",
+        ),
+        (
+            vec!["--json", "sync", "inspect", "/nonexistent-va-450.zip"],
+            1,
+            "inspect",
+        ),
+    ];
+    for (args, code, action) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&root)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run vibe-assembly");
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc = json_of(&stdout);
+        assert_eq!(doc["next_action"], action, "{args:?}: {stdout}");
+        assert!(
+            doc["next_action_detail"]
+                .as_str()
+                .is_some_and(|d| !d.is_empty()),
+            "{args:?}: {stdout}"
+        );
+    }
+    // The structured shape keeps its code and fix, and the detail
+    // is that fix, not a second prose copy to reconcile.
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(["agent", "plan-status", "nope", "--json"])
+        .current_dir(&root)
+        .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+        .output()
+        .expect("run vibe-assembly");
+    let doc = json_of(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(doc["error"]["code"], "plan_not_found", "{doc}");
+    assert_eq!(doc["next_action_detail"], doc["error"]["fix"], "{doc}");
+    let _ = std::fs::remove_dir_all(&base);
+}
