@@ -2348,3 +2348,60 @@ fn unbound_stated_queue_row_refuses_instead_of_a_smaller_queue() {
     let fenced = format!("{coherent}\n```\n| 2 | T-502 | Other | pending |\n```\n");
     assert_eq!(validate_contract(&parse_active_task(&fenced)), None);
 }
+
+#[test]
+fn large_stated_state_parses_in_linear_time_instead_of_hanging() {
+    // ADR-458: a stranger-seeded active_task.md well under
+    // the 16 MiB state cap hung every first-touch surface
+    // (status, doctor, desktop load) for tens of seconds in
+    // a debug build: the ticket-heading census, the Queue
+    // duplicate and dependency checks, and the HTML element
+    // scan each rescanned what they had already read, so
+    // cost grew with the square of the stated rows,
+    // headings, and tags. The same shapes must parse and
+    // validate with the same verdicts, in linear time.
+    let started = std::time::Instant::now();
+
+    // 10,000 done Queue rows under a none pointer validate
+    // coherent; the duplicate id/order scan was quadratic.
+    let mut queue = String::from(
+        "# Active Task\n\n## Active Ticket\n- **id:** none\n\n## Queue\n| order | id | title | status | effort | depends_on |\n|------:|----|-------|--------|--------|------------|\n",
+    );
+    for n in 1..=10_000 {
+        queue.push_str(&format!("| {n} | T-{n} | Thing | done | S | none |\n"));
+    }
+    let parsed = parse_active_task(&queue);
+    assert_eq!(parsed.queue.len(), 10_000);
+    assert_eq!(validate_contract(&parsed), None);
+
+    // The first duplicate stated still refuses by name, in
+    // statement order, exactly as the pairwise scan named it.
+    let mut dup = queue.clone();
+    dup.push_str("| 10001 | T-7 | Again | done | S | none |\n");
+    let violation = validate_contract(&parse_active_task(&dup)).expect("duplicate id refuses");
+    assert!(violation.contains("duplicate id T-7"), "got: {violation}");
+
+    // 20,000 distinct ticket headings state no ambiguity;
+    // the census membership scan was quadratic.
+    let mut headings = String::from("# Active Task\n\n## Active Ticket\n- **id:** none\n\n");
+    for n in 1..=20_000 {
+        headings.push_str(&format!("## Ticket T-{n}\n"));
+    }
+    let parsed = parse_active_task(&headings);
+    assert!(parsed.ambiguities.is_empty(), "got: {:?}", parsed.ambiguities);
+
+    // One line of 20,000 open elements closed by a name
+    // that matches none of them: the closing-tag stack
+    // search and the code-span prefix scan were quadratic.
+    // The unclosed elements mask to the end, fail-closed,
+    // so no contract structure is read from the line.
+    let tags = format!("{}## Queue\n", "<div> ".repeat(20_000) + &"</span> ".repeat(20_000));
+    let parsed = parse_active_task(&tags);
+    assert!(parsed.queue.is_empty());
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "large stated state took {:?}; a quadratic scan is back",
+        started.elapsed()
+    );
+}

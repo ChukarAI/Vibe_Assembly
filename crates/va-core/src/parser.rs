@@ -937,6 +937,59 @@ fn has_bool_attr(attrs: &str, wanted: &str) -> bool {
 /// fail-closed. The two states never reinterpret each
 /// other: a comment opener inside a fence is fence content,
 /// and a fence inside a comment opens nothing.
+/// Open HTML elements and whether each masks structure
+/// (ADR-279, ADR-280, ADR-283), with the position of each
+/// open element by name and the masking count kept beside
+/// the stack (ADR-458): a closing tag searched the whole
+/// stack for its match and every line rescanned it for a
+/// masking element, so a stated file of tens of thousands
+/// of unclosed elements hung the state parse quadratically
+/// well under the state size cap. Each element is pushed
+/// and popped once, so both questions stay O(1).
+#[derive(Default)]
+struct ElementStack {
+    open: Vec<(String, bool)>,
+    positions: std::collections::HashMap<String, Vec<usize>>,
+    masking: usize,
+}
+
+impl ElementStack {
+    fn any_masking(&self) -> bool {
+        self.masking > 0
+    }
+
+    fn push(&mut self, name: String, masks: bool) {
+        self.positions
+            .entry(name.clone())
+            .or_default()
+            .push(self.open.len());
+        if masks {
+            self.masking += 1;
+        }
+        self.open.push((name, masks));
+    }
+
+    /// A closing tag pops through its matching open
+    /// element; a name with no open element pops nothing.
+    fn pop_through(&mut self, name: &str) {
+        let Some(at) = self
+            .positions
+            .get(name)
+            .and_then(|positions| positions.last().copied())
+        else {
+            return;
+        };
+        for (popped, masks) in self.open.drain(at..) {
+            if masks {
+                self.masking -= 1;
+            }
+            if let Some(positions) = self.positions.get_mut(&popped) {
+                positions.pop();
+            }
+        }
+    }
+}
+
 fn mask_fenced(text: &str) -> String {
     fn fence_run(line: &str) -> Option<(u8, usize, &str)> {
         let indent = line.len() - line.trim_start_matches(' ').len();
@@ -1143,15 +1196,24 @@ fn mask_fenced(text: &str) -> String {
     /// every tag on the blanked line counts. A closing
     /// tag pops through its matching open element; void
     /// elements never open.
-    fn scan_elements(line: &str, stack: &mut Vec<(String, bool)>, leading_only: bool) {
+    fn scan_elements(line: &str, stack: &mut ElementStack, leading_only: bool) {
         const VOID: &[&str] = &[
             "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
             "source", "track", "wbr",
         ];
         let lower = line.to_ascii_lowercase();
         let bytes = lower.as_bytes();
+        let indent = line.len() - line.trim_start_matches(' ').len();
         let mut i = 0;
         let mut leading = true;
+        // Backticks before the current tag, counted once
+        // as the scan advances (ADR-458): recounting the
+        // line prefix per tag made a line of many tags
+        // quadratic. An odd count puts the tag inside an
+        // inline code span, where a quoted `<details>`
+        // example opens no element.
+        let mut backticks = 0usize;
+        let mut counted_to = 0usize;
         while i < bytes.len() {
             if bytes[i] != b'<' {
                 if !bytes[i].is_ascii_whitespace() {
@@ -1191,33 +1253,30 @@ fn mask_fenced(text: &str) -> String {
                 .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
             let named = name_len > 0 && bytes[name_at].is_ascii_alphabetic();
             if named && boundary && j < bytes.len() {
-                let indent = line.len() - line.trim_start_matches(' ').len();
-                if (!leading_only || (leading && indent <= 3)) && !in_code_span(line, i) {
+                backticks += bytes[counted_to..i]
+                    .iter()
+                    .filter(|byte| **byte == b'`')
+                    .count();
+                counted_to = i;
+                if (!leading_only || (leading && indent <= 3)) && backticks % 2 == 0 {
                     if closing {
                         // `<plaintext>` has no closing tag
                         // (ADR-284): a stated one is literal
                         // text and pops nothing.
                         if name != "plaintext" {
-                            if let Some(at) = stack.iter().rposition(|(open, _)| open == name) {
-                                stack.truncate(at);
-                            }
+                            stack.pop_through(name);
                         }
                     } else if !VOID.contains(&name) {
                         let attrs = &lower[name_at + name_len..j];
                         let masks = tag_hides_body(name, attrs)
                             || (matches!(name, "details" | "dialog")
                                 && !has_bool_attr(attrs, "open"));
-                        stack.push((name.to_string(), masks));
+                        stack.push(name.to_string(), masks);
                     }
                 }
             }
             i = tag_end.max(i + 1);
         }
-    }
-    /// Is `i` inside an inline code span on this line? A
-    /// quoted `<details>` example opens no element.
-    fn in_code_span(line: &str, i: usize) -> bool {
-        line[..i].matches('`').count() % 2 == 1
     }
     fn blank(out: &mut String, span: &str) {
         for byte in span.bytes() {
@@ -1234,7 +1293,7 @@ fn mask_fenced(text: &str) -> String {
     let mut paragraph_open = false;
     // Open elements and whether each masks structure
     // (ADR-279, ADR-280, ADR-283).
-    let mut elements: Vec<(String, bool)> = Vec::new();
+    let mut elements = ElementStack::default();
     for line in text.split_inclusive('\n') {
         let body = line.strip_suffix('\n').unwrap_or(line);
         if let Some((marker, len)) = open {
@@ -1248,7 +1307,7 @@ fn mask_fenced(text: &str) -> String {
             paragraph_open = false;
             continue;
         }
-        if elements.iter().any(|(_, masks)| *masks) {
+        if elements.any_masking() {
             // Inside a closed details element only the
             // summary shows, and inside a closed dialog or
             // a hidden element nothing does; every line
@@ -1285,7 +1344,7 @@ fn mask_fenced(text: &str) -> String {
         }
         if !in_comment {
             scan_elements(body, &mut elements, true);
-            if elements.iter().any(|(_, masks)| *masks) {
+            if elements.any_masking() {
                 blank(&mut out, line);
                 prev_is_list = false;
                 paragraph_open = false;
@@ -1831,7 +1890,10 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
     // Any ticket section stated twice, pointed at or not: the
     // pointer may move to it next, and which copy is the
     // ticket must not depend on file order.
-    let mut ticket_headings: Vec<&str> = Vec::new();
+    // Membership only (ADR-458): a Vec scan per heading
+    // made a file of tens of thousands of ticket sections
+    // quadratic in the census.
+    let mut ticket_headings: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let census_lines: Vec<&str> = text.lines().collect();
     let mut prev_is_paragraph = false;
     for (index, line) in census_lines.iter().enumerate() {
@@ -1855,10 +1917,8 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
         if id.is_empty() {
             continue;
         }
-        if ticket_headings.contains(&id) {
+        if !ticket_headings.insert(id) {
             note_duplicate(&mut ambiguities, &format!("`## Ticket {id}` section"), 2);
-        } else {
-            ticket_headings.push(id);
         }
     }
     let pointer_section = between(&text, "## Active Ticket", Some("\n## ")).unwrap_or("");
@@ -2086,17 +2146,34 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
     }
 
     // Duplicate ids make the pointer ambiguous before any other check.
+    // ADR-458: the pairwise scan was quadratic in stated
+    // rows; last-occurrence maps answer "stated again
+    // later" in O(1) while the verdict still names the
+    // first row, in statement order, whose id (then order)
+    // repeats, exactly as the pairwise scan did.
+    let mut last_id_at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut last_order_at: std::collections::HashMap<i64, usize> =
+        std::collections::HashMap::new();
     for (i, r) in q.iter().enumerate() {
-        if q.iter().skip(i + 1).any(|o| o.id == r.id) {
+        last_id_at.insert(r.id.as_str(), i);
+        last_order_at.insert(r.order, i);
+    }
+    for (i, r) in q.iter().enumerate() {
+        if last_id_at.get(r.id.as_str()).is_some_and(|last| *last > i) {
             return Some(format!("Queue contains duplicate id {}.", r.id));
         }
-        if q.iter().skip(i + 1).any(|o| o.order == r.order) {
+        if last_order_at.get(&r.order).is_some_and(|last| *last > i) {
             return Some(format!(
                 "Queue order {} is stated more than once - orders must be unique.",
                 r.order
             ));
         }
     }
+    // Row lookup by id for the dependency checks below
+    // (ADR-458): ids are unique past the duplicate check,
+    // so the map states the same row a linear find did.
+    let row_by_id: std::collections::HashMap<&str, &QueueRow> =
+        q.iter().map(|r| (r.id.as_str(), r)).collect();
 
     // Status vocabulary is the contract's; a typo or capitalised
     // `Done` is named here instead of reading as unfinished work
@@ -2139,7 +2216,7 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
                     row.id
                 ));
             }
-            if !q.iter().any(|r| r.id == dep) {
+            if !row_by_id.contains_key(dep.as_str()) {
                 return Some(format!(
                     "{} depends_on {dep}, which is not in the Queue.",
                     row.id
@@ -2151,12 +2228,12 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
     // done row terminates, since that dependency is met.
     fn visit(
         id: &str,
-        q: &[QueueRow],
+        row_by_id: &std::collections::HashMap<&str, &QueueRow>,
         deps_of: &dyn Fn(&QueueRow) -> Vec<String>,
         path: &mut Vec<String>,
-        settled: &mut Vec<String>,
+        settled: &mut std::collections::HashSet<String>,
     ) -> Option<Vec<String>> {
-        if settled.iter().any(|s| s == id) {
+        if settled.contains(id) {
             return None;
         }
         if let Some(at) = path.iter().position(|s| s == id) {
@@ -2164,23 +2241,23 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
             cycle.push(id.to_string());
             return Some(cycle);
         }
-        let row = q.iter().find(|r| r.id == id)?;
+        let row = row_by_id.get(id)?;
         path.push(id.to_string());
         for dep in deps_of(row) {
-            if q.iter().any(|r| r.id == dep && !r.is_done()) {
-                if let Some(cycle) = visit(&dep, q, deps_of, path, settled) {
+            if row_by_id.get(dep.as_str()).is_some_and(|r| !r.is_done()) {
+                if let Some(cycle) = visit(&dep, row_by_id, deps_of, path, settled) {
                     return Some(cycle);
                 }
             }
         }
         path.pop();
-        settled.push(id.to_string());
+        settled.insert(id.to_string());
         None
     }
-    let mut settled: Vec<String> = Vec::new();
+    let mut settled: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in q.iter().filter(|r| !r.is_done()) {
         let mut path: Vec<String> = Vec::new();
-        if let Some(cycle) = visit(&row.id, q, &deps_of, &mut path, &mut settled) {
+        if let Some(cycle) = visit(&row.id, &row_by_id, &deps_of, &mut path, &mut settled) {
             return Some(format!(
                 "Queue dependency cycle: {} - no row in the cycle can start.",
                 cycle.join(" -> ")
@@ -2248,8 +2325,15 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
         Some(_) => {}
     }
     // Duplicate step numbers make the resume point ambiguous.
-    for (i, step) in ticket.steps.iter().enumerate() {
-        if ticket.steps.iter().skip(i + 1).any(|o| o.n == step.n) {
+    // ADR-458: counted once instead of rescanned per step;
+    // the first stated number that repeats is still named.
+    let mut step_counts: std::collections::HashMap<i64, usize> =
+        std::collections::HashMap::new();
+    for step in &ticket.steps {
+        *step_counts.entry(step.n).or_insert(0) += 1;
+    }
+    for step in &ticket.steps {
+        if step_counts.get(&step.n).is_some_and(|count| *count > 1) {
             return Some(format!(
                 "Ticket {id} declares step {} more than once - step numbers must be unique.",
                 step.n
@@ -2264,7 +2348,7 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
         .map(str::trim)
         .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("none"))
     {
-        match q.iter().find(|r| r.id == dep) {
+        match row_by_id.get(dep).copied() {
             None => return Some(format!("{id} depends_on {dep}, which is not in the Queue.")),
             Some(dep_row) if dep_row.status != "done" => {
                 return Some(format!(
