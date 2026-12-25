@@ -123,6 +123,19 @@ fn parse_cli() -> Cli {
                 // by eye. Help and version answer as documents
                 // below (ADR-451).
                 let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+                // ADR-457: an exact command name stated on
+                // the wrong surface names its home instead
+                // of clap's bare unrecognized subcommand or
+                // misleading similar tip.
+                if let Some(message) = va_core::process::cross_surface_refusal(&argv, true) {
+                    if va_core::process::argv_requests_json(&argv) {
+                        let doc = va_core::process::usage_error_json(&message);
+                        va_core::process::print_stdout(format_args!("{doc}"), true);
+                    } else {
+                        va_core::process::print_stderr(format_args!("{message}"), true);
+                    }
+                    std::process::exit(2);
+                }
                 if va_core::process::argv_requests_json(&argv) {
                     let doc = va_core::process::usage_error_json(&rendered.to_string());
                     va_core::process::print_stdout(format_args!("{doc}"), true);

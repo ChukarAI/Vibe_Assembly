@@ -1305,3 +1305,111 @@ fn stated_json_before_agent_display_binds_instead_of_refusing_by_order() {
     assert!(ok, "{out} {err}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn cross_surface_subcommand_guess_names_its_home_instead_of_a_similar_tip() {
+    // ADR-457: the two binaries and the delegated agent group
+    // share most names, so a cold agent reasonably states a
+    // command on the wrong surface first, but clap answered a
+    // bare unrecognized subcommand or a misleading similar
+    // tip: `vibe-assembly roles --json` tipped `models`,
+    // `version --json` tipped `session`, `agent up --json`
+    // and `agent init <name> --json` named no twin at all,
+    // and the agent binary answered `chat list --json` and
+    // `blocks <file> --json` (tipping `logs`) the same way.
+    // The caller had to guess which surface owned the name it
+    // already knew. An exact cross-surface name now refuses
+    // by name at exit 2 stating the exact invocation that
+    // binds; a genuine typo keeps clap's similar tip.
+    let base = std::env::temp_dir().join(format!("va-cross-surface-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for (args, phrase) in [
+        (vec!["roles", "--json"], "vibe-assembly agent roles"),
+        (
+            vec!["recommend", "boss", "--json"],
+            "vibe-assembly agent recommend",
+        ),
+        (vec!["runs", "--json"], "vibe-assembly agent runs"),
+        (vec!["eval", "--json"], "vibe-assembly agent eval"),
+        (
+            vec!["plan-status", "x", "--json"],
+            "vibe-assembly agent plan-status",
+        ),
+        (vec!["roles-set", "--json"], "vibe-assembly agent roles-set"),
+        (vec!["version", "--json"], "--version"),
+        (vec!["summary", "--json"], "--summary"),
+        (vec!["agent", "up", "--json"], "vibe-assembly up"),
+        (
+            vec!["agent", "init", "demo457", "--json"],
+            "vibe-assembly init",
+        ),
+        (vec!["agent", "mcp", "--json"], "vibe-assembly mcp"),
+        (
+            vec!["agent", "chat", "list", "--json"],
+            "vibe-assembly chat",
+        ),
+        (vec!["agent", "version", "--json"], "--version"),
+        (vec!["--json", "help", "roles"], "vibe-assembly agent roles"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run vibe-assembly");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc = json_of(&stdout);
+        assert_eq!(doc["kind"], "usage_error", "{args:?}: {stdout}");
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["error"]
+                .as_str()
+                .is_some_and(|e| { e.contains(phrase) && e.contains("nothing was executed") }),
+            "{args:?}: {stdout}"
+        );
+        assert!(!stdout.contains("similar subcommand"), "{args:?}: {stdout}");
+    }
+    assert!(
+        !base.join("demo457").exists(),
+        "refused init created a directory"
+    );
+    // The help path names the home too, in prose without --json.
+    for (args, phrase) in [
+        (vec!["help", "roles"], "vibe-assembly agent roles"),
+        (vec!["agent", "help", "up"], "vibe-assembly up"),
+    ] {
+        let (ok, _out, err) = run_cli(&base, &args);
+        assert!(!ok && err.contains(phrase), "{args:?}: {err}");
+    }
+    // Survivors: a genuine typo keeps clap's tip, a bound
+    // command still binds, a name stated as a value is data,
+    // and a project named like an agent command still inits.
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(["statu", "--json"])
+        .current_dir(&base)
+        .output()
+        .expect("run vibe-assembly");
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(stdout.contains("similar subcommand"), "{stdout}");
+    let (ok, out, err) = run_cli(&base, &["agent", "roles", "--json"]);
+    assert!(ok, "{out} {err}");
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(["--root", "roles", "status", "--json"])
+        .current_dir(&base)
+        .output()
+        .expect("run vibe-assembly");
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        json_of(&stdout)["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("--root 'roles'")),
+        "{stdout}"
+    );
+    let (ok, out, err) = run_cli(&base, &["init", "roles", "--json"]);
+    assert!(ok && base.join("roles").join(".ai").exists(), "{out} {err}");
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -634,6 +634,158 @@ pub fn display_trailing_refusal(argv: &[OsString]) -> Option<String> {
     None
 }
 
+/// Commands only the agent surface owns (ADR-457): stated at
+/// the human CLI top level they belong under its `agent`
+/// group (or on the agent binary).
+const AGENT_ONLY_COMMANDS: &[&str] = &[
+    "roles",
+    "roles-set",
+    "roles-validate",
+    "plan-create",
+    "plan-preview",
+    "plan-run",
+    "plan-step",
+    "plan-status",
+    "plan-cancel",
+    "runs",
+    "logs",
+    "resume",
+    "cancel",
+    "eval",
+    "recommend",
+];
+
+/// Commands only the human CLI owns (ADR-457): stated on the
+/// agent binary, or inside the delegated `agent` group, they
+/// belong at the human CLI top level.
+const CLI_ONLY_COMMANDS: &[&str] = &[
+    "reset",
+    "repomap",
+    "graph",
+    "diagnose",
+    "prompt",
+    "chat",
+    "sync",
+    "tui",
+    "top",
+    "profile",
+    "session",
+    "patch",
+    "blocks",
+    "harness",
+    "computer-use",
+];
+
+/// Commands both binaries own at their top level but the
+/// delegated `agent` group does not carry (ADR-457): stated
+/// inside the group they belong one level up.
+const TOP_LEVEL_ONLY_COMMANDS: &[&str] = &["up", "init", "mcp"];
+
+/// The positional tokens of argv, skipping the stated flags
+/// that can stand before a subcommand on either binary
+/// (`--json`, `--summary`, `--root <value>`). Scanning stops
+/// at a bare `--`, an unknown flag, or a non-UTF8 token:
+/// past those, clap's own diagnostic is the honest one, and
+/// a name stated as a flag value is data, never a command.
+fn positional_tokens(argv: &[OsString]) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut args = argv.iter().skip(1);
+    while let Some(arg) = args.next() {
+        let Some(text) = arg.to_str() else {
+            break;
+        };
+        match text {
+            "--json" | "--summary" => {}
+            "--root" => {
+                let _ = args.next();
+            }
+            _ if text.starts_with("--root=") => {}
+            _ if text.starts_with('-') => break,
+            _ => tokens.push(text),
+        }
+    }
+    tokens
+}
+
+/// The refusal for an exact command name stated on the wrong
+/// surface (ADR-457): the two binaries and the delegated
+/// `agent` group share most names, so a cold agent states a
+/// known command on the wrong one first, but clap answered a
+/// bare unrecognized subcommand or a misleading similar tip
+/// (`roles` tipped `models`, `version` tipped `session`,
+/// `blocks` tipped `logs`, `agent up` named no twin), and
+/// the caller had to guess which surface owned the name it
+/// already knew. An exact cross-surface name, a `version` or
+/// `summary` stated as a subcommand, and the same names
+/// under `help` refuse by name stating the exact invocation
+/// that binds. A genuine typo returns `None` and keeps
+/// clap's similar tip; a bound command never reaches here.
+pub fn cross_surface_refusal(argv: &[OsString], agent_binary: bool) -> Option<String> {
+    let tokens = positional_tokens(argv);
+    let flag_refusal = |name: &str| -> Option<String> {
+        match name {
+            "version" => Some(
+                "error: unrecognized subcommand 'version' here: version is a flag, run `vibe-assembly --version` or `vibe-assembly-agent --version` (beside --json for a document); nothing was executed"
+                    .to_string(),
+            ),
+            "summary" => Some(
+                "error: unrecognized subcommand 'summary' here: summary is a flag, run `vibe-assembly --summary`; nothing was executed"
+                    .to_string(),
+            ),
+            _ => None,
+        }
+    };
+    if agent_binary {
+        return match tokens.as_slice() {
+            [name, ..] if CLI_ONLY_COMMANDS.contains(name) => Some(format!(
+                "error: unrecognized subcommand '{name}' here: {name} is a human CLI command, run `vibe-assembly {name} ...`; nothing was executed"
+            )),
+            ["agent", next, ..] => Some(format!(
+                "error: unrecognized subcommand 'agent' here: this binary is the agent surface, run `vibe-assembly agent {next} ...` or drop the prefix here, `vibe-assembly-agent {next} ...`; nothing was executed"
+            )),
+            ["agent"] => Some(
+                "error: unrecognized subcommand 'agent' here: this binary is the agent surface, run `vibe-assembly agent ...` or state the subcommand here, e.g. `vibe-assembly-agent roles --json`; nothing was executed"
+                    .to_string(),
+            ),
+            ["help", name, ..] if CLI_ONLY_COMMANDS.contains(name) => Some(format!(
+                "error: unrecognized subcommand '{name}' here: {name} is a human CLI command, run `vibe-assembly {name} --help`; nothing was executed"
+            )),
+            ["help", name, ..] => flag_refusal(name),
+            [name, ..] => flag_refusal(name),
+            [] => None,
+        };
+    }
+    match tokens.as_slice() {
+        [name, ..] if AGENT_ONLY_COMMANDS.contains(name) => Some(format!(
+            "error: unrecognized subcommand '{name}' here: {name} is an agent-surface command, run `vibe-assembly agent {name} ...` (or `vibe-assembly-agent {name} ...`); nothing was executed"
+        )),
+        ["agent", name, ..]
+            if TOP_LEVEL_ONLY_COMMANDS.contains(name) || CLI_ONLY_COMMANDS.contains(name) =>
+        {
+            Some(format!(
+                "error: unrecognized subcommand '{name}' in the agent group: {name} sits at the top level, run `vibe-assembly {name} ...`; nothing was executed"
+            ))
+        }
+        ["agent", "help", name, ..]
+            if TOP_LEVEL_ONLY_COMMANDS.contains(name) || CLI_ONLY_COMMANDS.contains(name) =>
+        {
+            Some(format!(
+                "error: unrecognized subcommand '{name}' in the agent group: {name} sits at the top level, run `vibe-assembly {name} --help`; nothing was executed"
+            ))
+        }
+        ["agent", "agent", next, ..] => Some(format!(
+            "error: unrecognized subcommand 'agent' in the agent group: state the subcommand once, run `vibe-assembly agent {next} ...`; nothing was executed"
+        )),
+        ["agent", name, ..] => flag_refusal(name),
+        ["help", name, ..] if AGENT_ONLY_COMMANDS.contains(name) => Some(format!(
+            "error: unrecognized subcommand '{name}' here: {name} is an agent-surface command, run `vibe-assembly agent {name} --help` (or `vibe-assembly-agent {name} --help`); nothing was executed"
+        )),
+        ["help", name, ..] => flag_refusal(name),
+        [name, ..] => flag_refusal(name),
+        [] => None,
+    }
+}
+
 /// Fold a recorded stderr failure into a binary's exit
 /// code: success becomes 1, failure codes pass through.
 pub fn exit_code_after_stderr_failure(code: ExitCode) -> ExitCode {

@@ -190,8 +190,14 @@ fn clap_and_stderr_failures_keep_exact_codes() {
             vec!["--json", "roles", "--json"],
             "put --json after the subcommand",
         ),
-        (vec!["--json", "up", "--json"], "put --json after the subcommand"),
-        (vec!["--json", "init", "demo456"], "put --json after the subcommand"),
+        (
+            vec!["--json", "up", "--json"],
+            "put --json after the subcommand",
+        ),
+        (
+            vec!["--json", "init", "demo456"],
+            "put --json after the subcommand",
+        ),
         (vec!["--json", "mcp"], "drop --json"),
     ] {
         let output = command(&cwd, &args)
@@ -209,7 +215,57 @@ fn clap_and_stderr_failures_keep_exact_codes() {
             "{args:?}: {stdout}"
         );
     }
-    assert!(!cwd.join("demo456").exists(), "refused init created a directory");
+    assert!(
+        !cwd.join("demo456").exists(),
+        "refused init created a directory"
+    );
+
+    // ADR-457: an exact human-CLI command stated on the
+    // agent binary names its home instead of a bare
+    // unrecognized subcommand or a misleading similar tip
+    // (blocks tipped logs, version named nothing).
+    for (args, phrase) in [
+        (vec!["chat", "list", "--json"], "vibe-assembly chat"),
+        (vec!["sync", "inspect", "x", "--json"], "vibe-assembly sync"),
+        (vec!["profile", "--json"], "vibe-assembly profile"),
+        (vec!["blocks", "x.rs", "--json"], "vibe-assembly blocks"),
+        (vec!["reset", "--json"], "vibe-assembly reset"),
+        (
+            vec!["agent", "roles", "--json"],
+            "vibe-assembly agent roles",
+        ),
+        (vec!["version", "--json"], "--version"),
+        (vec!["summary", "--json"], "vibe-assembly --summary"),
+    ] {
+        let output = command(&cwd, &args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["kind"], "usage_error", "{args:?}: {stdout}");
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["error"]
+                .as_str()
+                .is_some_and(|e| { e.contains(phrase) && e.contains("nothing was executed") }),
+            "{args:?}: {stdout}"
+        );
+        assert!(!stdout.contains("similar subcommand"), "{args:?}: {stdout}");
+    }
+    let output = command(&cwd, &["help", "chat"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr_of(&output).contains("vibe-assembly chat"),
+        "{}",
+        stderr_of(&output)
+    );
 
     // A usage error keeps clap's exit 2 even when stderr
     // cannot take the diagnostic; never the old panic 101.

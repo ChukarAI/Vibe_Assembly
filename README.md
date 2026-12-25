@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1630 tests in the workspace (1628 passing locally; the 2
+**Current status:** 1631 tests in the workspace (1629 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -186,7 +186,11 @@ order on both binaries and the delegated `agent` group
 (`vibe-assembly-agent --json --help` and `--help --json` answer the
 same document, ADR-456); a `--json` stated before a real agent
 subcommand refuses by name stating where it binds instead of running
-in prose. A stated argument
+in prose. A command name stated on the wrong surface names its home
+instead of a similar tip (`vibe-assembly roles --json` names
+`vibe-assembly agent roles`, `agent up --json` names
+`vibe-assembly up`, and `version` names the `--version` flag,
+ADR-457). A stated argument
 after `--help` or `--version` refuses by name instead of dropping behind
 the display at exit 0 (`--help roles` is not the roles help; state
 `roles --help` or `help roles`), on the desktop launch parser too
@@ -1366,7 +1370,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1630 tests (1628 passing locally; 2 pre-existing sandbox
+Current workspace: **1631 tests (1629 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
