@@ -303,7 +303,11 @@ fn accepts_namespaced_ticket_ids() {
     // Only the well-formed id is accepted as a queue row.
     assert_eq!(p.queue.len(), 1, "junk ids must be rejected: {:?}", p.queue);
     assert_eq!(p.queue[0].id, "VA-RUST-001");
-    assert_eq!(validate_contract(&p), None);
+    // ADR-446: the junk rows state no row, but they are
+    // named as a violation instead of dropping in silence
+    // under a coherent verdict.
+    let v = validate_contract(&p).expect("junk stated rows must fail closed");
+    assert!(v.contains("not-a-ticket"), "got: {v}");
 }
 
 #[test]
@@ -2285,4 +2289,62 @@ fn queue_dependency_graph_incoherence_fails_closed() {
             "coherent queue refused: {rows}"
         );
     }
+}
+
+#[test]
+fn unbound_stated_queue_row_refuses_instead_of_a_smaller_queue() {
+    // ADR-446: a stated Queue row that cannot bind (wrong
+    // cell count, a non-numeric order, an id outside the
+    // ticket shape, or a row under a malformed header) was
+    // dropped in silence, so status certified a smaller or
+    // empty queue and doctor certified the contract
+    // consistent over work a human had stated. The row must
+    // be named as a contract violation instead; a fenced
+    // example row states nothing and a coherent queue still
+    // validates.
+    let head = "# Active Task\n\n## Active Ticket\n- **id:** none\n\n## Queue\n| order | id | title | status | effort | depends_on |\n|------:|----|-------|--------|--------|------------|\n";
+    for (label, row, needle) in [
+        ("short row", "| 2 | T-502 | Other | pending |\n", "T-502"),
+        (
+            "surplus row",
+            "| 2 | T-502 | Other | pending | S | none | extra |\n",
+            "T-502",
+        ),
+        (
+            "non-numeric order",
+            "| two | T-502 | Other | pending | S | none |\n",
+            "T-502",
+        ),
+        (
+            "id outside ticket shape",
+            "| 2 | t-502 | Other | pending | S | none |\n",
+            "t-502",
+        ),
+    ] {
+        let raw = format!("{head}| 1 | T-501 | Done thing | done | S | none |\n{row}");
+        let p = parse_active_task(&raw);
+        assert_eq!(p.queue.len(), 1, "{label}: unbound row must state no row");
+        let v = validate_contract(&p)
+            .unwrap_or_else(|| panic!("{label}: dropped stated row validated coherent"));
+        assert!(
+            v.contains(needle) && v.contains("Queue"),
+            "{label}: violation must name the stated row, got: {v}"
+        );
+    }
+
+    // A malformed header (a duplicated column) leaves every
+    // row under it unbound; the first such row is named
+    // instead of the table reading as an empty queue.
+    let malformed = "# Active Task\n\n## Active Ticket\n- **id:** none\n\n## Queue\n| order | id | title | status | effort | effort |\n|------:|----|-------|--------|--------|--------|\n| 1 | T-501 | Thing | pending | S | none |\n";
+    let p = parse_active_task(malformed);
+    assert!(p.queue.is_empty());
+    let v = validate_contract(&p).expect("rows under a malformed header must fail closed");
+    assert!(v.contains("T-501"), "got: {v}");
+
+    // Survivors: the coherent queue alone, and a fenced
+    // example of a malformed row, state no violation.
+    let coherent = format!("{head}| 1 | T-501 | Done thing | done | S | none |\n");
+    assert_eq!(validate_contract(&parse_active_task(&coherent)), None);
+    let fenced = format!("{coherent}\n```\n| 2 | T-502 | Other | pending |\n```\n");
+    assert_eq!(validate_contract(&parse_active_task(&fenced)), None);
 }

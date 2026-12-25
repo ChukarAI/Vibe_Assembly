@@ -60,7 +60,8 @@ pub struct ActiveTask {
     pub queue: Vec<QueueRow>,
     pub active: Option<Ticket>,
     /// Singleton sections/fields stated more than once
-    /// (ADR-262): the parsed values above keep the first
+    /// (ADR-262) and stated Queue rows that cannot bind
+    /// (ADR-446): the parsed values above keep the first
     /// statement so callers can still render, but
     /// `validate_contract` refuses on the first ambiguity —
     /// a second pointer/status/allowlist a human reads must
@@ -1391,7 +1392,7 @@ fn is_ticket_id(id: &str) -> bool {
         .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
 }
 
-fn parse_queue_rows(section: &str) -> Vec<QueueRow> {
+fn parse_queue_rows(section: &str) -> (Vec<QueueRow>, Vec<String>) {
     // Split one table line into trimmed cells. An escaped
     // pipe is title text, not a cell boundary (ADR-274):
     // splitting on it shifted every later cell, so a title
@@ -1435,6 +1436,17 @@ fn parse_queue_rows(section: &str) -> Vec<QueueRow> {
     }
     const COLUMNS: [&str; 6] = ["order", "id", "title", "status", "effort", "depends_on"];
     let mut rows = Vec::new();
+    // ADR-446: a stated row that cannot bind is recorded
+    // here for validate_contract to refuse by name. Dropping
+    // it in silence certified a smaller or empty queue over
+    // work a human had stated.
+    let mut unbound: Vec<String> = Vec::new();
+    let mut note_unbound = |line: &str, reason: String| {
+        let excerpt: String = line.chars().take(120).collect();
+        unbound.push(format!(
+            "stated Queue row `{excerpt}` cannot bind: {reason}; fix the row to the six contract columns (order | id | title | status | effort | depends_on) or remove it"
+        ));
+    };
     // The column map the current table's header states
     // (ADR-276): canonical column -> cell index. `None` is
     // the headerless legacy shape, read positionally as
@@ -1493,24 +1505,48 @@ fn parse_queue_rows(section: &str) -> Vec<QueueRow> {
         }
         let map = match columns {
             Some(Some(map)) => map,
-            Some(None) => continue,
+            Some(None) => {
+                note_unbound(
+                    line,
+                    "the table header above it does not state the six contract columns exactly once"
+                        .to_string(),
+                );
+                continue;
+            }
             None => [0, 1, 2, 3, 4, 5],
         };
         // A surplus or missing unescaped cell is malformed
         // and states no row, fail-closed, never a dropped
-        // cell (ADR-274).
+        // cell (ADR-274) and never a dropped row (ADR-446).
         if cells.len() != 6 {
+            note_unbound(
+                line,
+                format!("it states {} cells, expected 6", cells.len()),
+            );
             continue;
         }
         let cell = |column: usize| cells[map[column]].as_str();
         let order: i64 = match cell(0).parse() {
             Ok(n) => n,
-            Err(_) => continue,
+            Err(_) => {
+                note_unbound(
+                    line,
+                    format!("its order cell `{}` is not an integer", cell(0)),
+                );
+                continue;
+            }
         };
         // Ticket ids are PREFIX-NNN (e.g. T-401, VA-RUST-001). Accept any
         // uppercase alphanumeric prefix ending in a numeric segment so new
         // waves can introduce their own namespaces without a parser change.
         if !is_ticket_id(cell(1)) {
+            note_unbound(
+                line,
+                format!(
+                    "its id cell `{}` is not a ticket id (uppercase prefix ending in a numeric segment, e.g. T-501)",
+                    cell(1)
+                ),
+            );
             continue;
         }
         rows.push(QueueRow {
@@ -1522,7 +1558,7 @@ fn parse_queue_rows(section: &str) -> Vec<QueueRow> {
             depends_on: cell(5).to_string(),
         });
     }
-    rows
+    (rows, unbound)
 }
 
 fn parse_steps(section: &str) -> Vec<Step> {
@@ -1654,7 +1690,7 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
     let original = normalize(raw);
     let text = mask_fenced(&original);
     let queue_section = between(&text, "## Queue", Some("\n## ")).unwrap_or("");
-    let queue = parse_queue_rows(queue_section);
+    let (queue, unbound_queue_rows) = parse_queue_rows(queue_section);
 
     // The Active Ticket pointer is the sole execution pointer. The literal
     // value "none" is meaningful (no work assigned) and must survive here -
@@ -1782,7 +1818,7 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
     // counted with the parser's own recognition rules; a
     // repeat is recorded for validate_contract to refuse,
     // never silently preferred or merged.
-    let mut ambiguities = Vec::new();
+    let mut ambiguities = unbound_queue_rows;
     for marker in [
         "## Wave",
         "## Status Snapshot",
