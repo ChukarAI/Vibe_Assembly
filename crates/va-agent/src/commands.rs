@@ -1384,6 +1384,36 @@ pub fn agent_command_json(action: &AgentCommand) -> bool {
 /// Refusal for a workspace-bound agent command outside a workspace
 /// (ADR-163): creates nothing, names the exact fix.
 pub fn no_workspace_refusal(start: &Path, action: &AgentCommand) -> ExitCode {
+    // ADR-477: a broken `.ai` marker (file, symlink,
+    // dangling symlink) is named with inspect as the next
+    // action; reading it as absent prescribed an `init .`
+    // that then refused over the same marker.
+    if let Some((marker, shape)) = va_core::state::broken_ai_marker(start) {
+        let error = format!(
+            "broken .ai marker at {}: it is {shape}, so no workspace binds at or above {}; not a Vibe Assembly workspace",
+            marker.display(),
+            start.display()
+        );
+        let detail = format!(
+            "inspect {}; move it aside or remove it, then run `vibe-assembly-agent init .` in its directory to initialise a workspace, or cd into an existing workspace; `init` refuses while the marker sits there and nothing was created",
+            marker.display()
+        );
+        if agent_command_json(action) {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                    "next_action": "inspect",
+                    "next_action_detail": detail,
+                })
+            );
+        } else {
+            eprintln!("❌ {error}");
+            eprintln!("   Fix: {detail}");
+        }
+        return ExitCode::from(1);
+    }
     let detail = format!(
         "run `vibe-assembly-agent init .` in {} to initialise it in place, or `init <name>` for a new directory, then retry; nothing was created",
         start.display()

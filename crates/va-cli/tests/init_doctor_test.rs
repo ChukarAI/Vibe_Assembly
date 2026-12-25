@@ -3207,3 +3207,84 @@ fn blocks_and_patch_refuse_secret_and_ai_state_files() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn broken_ai_marker_refuses_by_name_instead_of_absent() {
+    // ADR-477: a `.ai` that exists but is not a directory (a
+    // regular file, a symlink to a file, a dangling symlink)
+    // stops discovery by design (ADR-332), but every refusal
+    // read it as absent: doctor/status answered "no .ai/
+    // directory found" with next_action init_workspace, and
+    // the prescribed `init .` then refused "already has a
+    // .ai/ directory; run doctor" — a loop naming neither
+    // the marker nor its shape. The refusal must name the
+    // broken marker and prescribe moving it aside, and init
+    // must name the shape it actually found.
+    let base = std::env::temp_dir().join(format!("va-broken-marker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    for shape in ["file", "symlink_file", "dangling"] {
+        let dir = base.join(shape);
+        std::fs::create_dir_all(&dir).unwrap();
+        match shape {
+            "file" => std::fs::write(dir.join(".ai"), "not a directory").unwrap(),
+            "symlink_file" => {
+                std::fs::write(dir.join("real"), "x").unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("real", dir.join(".ai")).unwrap();
+            }
+            _ => {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("no-such-target", dir.join(".ai")).unwrap();
+            }
+        }
+        if dir.join(".ai").symlink_metadata().is_err() {
+            continue; // symlink shapes are unix-only fixtures
+        }
+        for args in [
+            vec!["doctor", "--json"],
+            vec!["status", "--json"],
+            vec!["sync", "export", "bundle.json", "--json"],
+            vec!["agent", "plan-status", "plan-abc", "--json"],
+        ] {
+            let (code, stdout, stderr) = run_cli_full(&dir, &args);
+            assert_eq!(code, 1, "{shape} {args:?}: {stdout} {stderr}");
+            assert!(
+                stdout.contains("broken .ai marker"),
+                "{shape} {args:?} must name the broken marker: {stdout}"
+            );
+            assert!(
+                !stdout.contains("init_workspace"),
+                "{shape} {args:?} must not prescribe init over the marker: {stdout}"
+            );
+            assert!(
+                stdout.contains("inspect"),
+                "{shape} {args:?} names inspect: {stdout}"
+            );
+        }
+        // The prescribed remedy binds: init names the shape
+        // instead of claiming a directory is already there.
+        let (code, stdout, stderr) = run_cli_full(&dir, &["init", ".", "--json"]);
+        assert_eq!(code, 1, "{shape} init: {stdout} {stderr}");
+        assert!(
+            !stdout.contains("already has a .ai/ directory"),
+            "{shape} init must not claim a directory: {stdout}"
+        );
+        assert!(
+            stdout.contains("not a directory"),
+            "{shape} init names the shape: {stdout}"
+        );
+        // Nothing was created or overwritten beside the marker.
+        assert!(!dir.join("bundle.json").exists(), "{shape}");
+    }
+
+    // A genuinely absent marker keeps the init prescription.
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let (code, stdout, _) = run_cli_full(&empty, &["doctor", "--json"]);
+    assert_eq!(code, 1);
+    assert!(stdout.contains("init_workspace"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

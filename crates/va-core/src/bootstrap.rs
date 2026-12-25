@@ -947,12 +947,35 @@ pub fn init_workspace(
         // ADR-218: any existing .ai shape refuses, dangling
         // symlink included — `exists()` read it as absent and
         // seeding followed it outside the workspace.
-        if project_dir.join(".ai").symlink_metadata().is_ok() {
+        if let Ok(meta) = project_dir.join(".ai").symlink_metadata() {
             // ADR-376: the prescription names the stated
             // target, never "here": under a stated --root
             // elsewhere the caller does not stand in it.
+            // ADR-477: a marker that is not a directory is
+            // named by its shape; claiming a `.ai/`
+            // directory is already there sent the caller
+            // to a doctor that read the marker as absent
+            // and prescribed this same init.
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                return Err(format!(
+                    "'{}' already has a .ai/ directory; refusing to overwrite it. next_action: run `doctor` in '{}' if it is already a workspace, or move the existing .ai/ aside and retry `init .`.",
+                    project_dir.display(),
+                    project_dir.display()
+                ));
+            }
+            let shape = if meta.file_type().is_symlink() {
+                if project_dir.join(".ai").exists() {
+                    "a symlink, not a directory"
+                } else {
+                    "a dangling symlink, not a directory"
+                }
+            } else if meta.is_file() {
+                "a regular file, not a directory"
+            } else {
+                "not a directory"
+            };
             return Err(format!(
-                "'{}' already has a .ai/ directory; refusing to overwrite it. next_action: run `doctor` in '{}' if it is already a workspace, or move the existing .ai/ aside and retry `init .`.",
+                "'{}' has a broken .ai marker: it is {shape}; refusing to overwrite it. next_action: inspect '{}/.ai', move it aside or remove it, then retry `init .`.",
                 project_dir.display(),
                 project_dir.display()
             ));
@@ -1494,7 +1517,10 @@ mod tests {
         let ghost = temp_dir.join("ghost-ai");
         std::os::unix::fs::symlink(&ghost, project5.join(".ai")).unwrap();
         let err = init_workspace(&project5, ".", None, None).unwrap_err();
-        assert!(err.contains("already has a .ai/"), "{err}");
+        // ADR-477: the dangling marker is named by shape,
+        // not claimed as an existing `.ai/` directory.
+        assert!(err.contains("broken .ai marker"), "{err}");
+        assert!(err.contains("dangling symlink"), "{err}");
         assert!(!ghost.exists(), "init seeded through a dangling .ai link");
 
         let _ = fs::remove_dir_all(&temp_dir);

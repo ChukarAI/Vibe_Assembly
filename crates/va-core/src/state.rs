@@ -40,6 +40,45 @@ pub fn explicit_root_error(root: &Path) -> Option<String> {
     }
 }
 
+/// ADR-477: the nearest `.ai` marker at or above `start`
+/// when it exists but cannot bind as a workspace directory
+/// (a regular file, a symlink, a dangling symlink — the
+/// shapes ADR-332 stops discovery at), as the marker path
+/// and a plain shape name. `None` when the nearest marker
+/// is a real directory (discovery binds it) or no marker
+/// exists at or above `start` (genuinely absent, so the
+/// init prescription binds). Refusal surfaces name this
+/// marker instead of reading it as absent and prescribing
+/// an `init .` that then refuses over it.
+pub fn broken_ai_marker(start: &Path) -> Option<(PathBuf, &'static str)> {
+    if !start.is_dir() {
+        return None;
+    }
+    let physical = start.canonicalize().ok()?;
+    for dir in physical.ancestors() {
+        let marker = dir.join(".ai");
+        match std::fs::symlink_metadata(&marker) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => return None,
+            Ok(meta) => {
+                let shape = if meta.file_type().is_symlink() {
+                    if marker.exists() {
+                        "a symlink, not a directory"
+                    } else {
+                        "a dangling symlink, not a directory"
+                    }
+                } else if meta.is_file() {
+                    "a regular file, not a directory"
+                } else {
+                    "not a directory"
+                };
+                return Some((marker, shape));
+            }
+            Err(_) => {}
+        }
+    }
+    None
+}
+
 /// ADR-349: a relative path argument beside a stated
 /// `--root` resolves under that root, never the cwd. ADR-346
 /// bound blocks/patch/sync, but the other path arguments

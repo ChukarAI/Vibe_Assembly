@@ -1481,7 +1481,13 @@ fn real_main() -> ExitCode {
         Some(Command::Sync { action }) => {
             // Inspect needs no workspace; export/import do.
             let root = Workspace::discover(&start);
-            return run_sync(root.as_deref(), cli.root.as_deref(), action, cli.json);
+            return run_sync(
+                root.as_deref(),
+                &start,
+                cli.root.as_deref(),
+                action,
+                cli.json,
+            );
         }
         Some(Command::Session { action }) => {
             let root = match Workspace::discover(&start) {
@@ -2054,6 +2060,37 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
 /// (ADR-152): a first-time user who runs `status`/`doctor` in an
 /// empty directory must not have to guess that `init` exists.
 fn no_workspace_error(start: &Path, json: bool) -> ExitCode {
+    // ADR-477: a `.ai` marker that exists but cannot bind
+    // (file, symlink, dangling symlink) is named as the
+    // broken marker it is, with inspect as the next action;
+    // reading it as absent prescribed an `init .` that then
+    // refused over the same marker, a loop with no exit.
+    if let Some((marker, shape)) = va_core::state::broken_ai_marker(start) {
+        let error = format!(
+            "broken .ai marker at {}: it is {shape}, so no workspace binds at or above {}; not a Vibe Assembly workspace",
+            marker.display(),
+            start.display()
+        );
+        let detail = format!(
+            "inspect {}; move it aside or remove it, then run `vibe-assembly init .` in its directory to initialise a workspace, or cd into an existing workspace; `init` refuses while the marker sits there and nothing was created",
+            marker.display()
+        );
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                    "next_action": "inspect",
+                    "next_action_detail": detail,
+                })
+            );
+        } else {
+            eprintln!("❌ {error}");
+            eprintln!("   Fix: {detail}");
+        }
+        return ExitCode::from(1);
+    }
     // ADR-179: `--json` callers get a JSON document with the same
     // next_action vocabulary as the agent surface, not prose.
     if json {
@@ -4009,10 +4046,35 @@ fn sync_export_destination_error(root: &Path, path: &Path) -> Option<SyncError> 
     None
 }
 
+/// ADR-477: sync export/import outside a workspace name a
+/// broken `.ai` marker as the inspect refusal it is,
+/// instead of reading it as absent and prescribing an
+/// `init .` that refuses over the same marker.
+fn sync_no_workspace_kind(start: &Path) -> String {
+    if va_core::state::broken_ai_marker(start).is_some() {
+        "broken_marker".to_string()
+    } else {
+        "no_workspace".to_string()
+    }
+}
+
+fn sync_no_workspace_message(start: &Path, verb: &str) -> String {
+    match va_core::state::broken_ai_marker(start) {
+        Some((marker, shape)) => format!(
+            "broken .ai marker at {}: it is {shape}, so sync {verb} has no workspace; inspect it, move it aside or remove it, then run `vibe-assembly init .` in its directory or cd into an existing workspace; nothing was created",
+            marker.display()
+        ),
+        None => format!(
+            "no .ai/ directory found at or above the current directory; sync {verb} needs a workspace; run `vibe-assembly init .` to initialise this directory, or cd into an existing workspace; nothing was created"
+        ),
+    }
+}
+
 /// `sync export|import|inspect` (ADR-114, beta). Export and
 /// import need a workspace root; inspect works anywhere.
 fn run_sync(
     root: Option<&Path>,
+    start: &Path,
     stated_root: Option<&Path>,
     action: &SyncAction,
     global_json: bool,
@@ -4027,9 +4089,8 @@ fn run_sync(
             let Some(root) = root else {
                 return sync_error_exit(
                     &SyncError {
-                        kind: "no_workspace".to_string(),
-                        message: "no .ai/ directory found at or above the current directory; sync export needs a workspace; run `vibe-assembly init .` to initialise this directory, or cd into an existing workspace; nothing was created"
-                            .to_string(),
+                        kind: sync_no_workspace_kind(start),
+                        message: sync_no_workspace_message(start, "export"),
                     },
                     global_json || *json,
                 );
@@ -4139,9 +4200,8 @@ fn run_sync(
             let Some(root) = root else {
                 return sync_error_exit(
                     &SyncError {
-                        kind: "no_workspace".to_string(),
-                        message: "no .ai/ directory found at or above the current directory; sync import needs a workspace; run `vibe-assembly init .` to initialise this directory, or cd into an existing workspace; nothing was created"
-                            .to_string(),
+                        kind: sync_no_workspace_kind(start),
+                        message: sync_no_workspace_message(start, "import"),
                     },
                     global_json || *json,
                 );

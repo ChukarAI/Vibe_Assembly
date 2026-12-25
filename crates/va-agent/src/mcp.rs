@@ -2273,6 +2273,31 @@ fn mcp_tool_requires_workspace(name: &str, args: &Value) -> bool {
 /// created, and the same server picks the workspace up on the next
 /// call once it exists, so the retry needs no restart guess.
 fn no_workspace_error(start: &Path, tool: &str) -> Value {
+    // ADR-477: a broken `.ai` marker (file, symlink,
+    // dangling symlink) is named with inspect as the next
+    // action; reading it as absent prescribed an `init .`
+    // that then refused over the same marker.
+    if let Some((marker, shape)) = va_core::state::broken_ai_marker(start) {
+        let message = format!(
+            "broken .ai marker at {}: it is {shape}, so no workspace binds at or above {}; not a Vibe Assembly workspace",
+            marker.display(),
+            start.display()
+        );
+        let detail = format!(
+            "inspect {}; move it aside or remove it, then run `vibe-assembly-agent init .` in its directory to initialise a workspace, or start the MCP server in an existing workspace, then retry {tool}; `init` refuses while the marker sits there, nothing was created, and this same server picks the workspace up on the next call (no restart)",
+            marker.display()
+        );
+        return json!({
+            "code": -32602,
+            "message": message,
+            "data": {
+                "kind": "broken_marker",
+                "message": message,
+                "next_action": "inspect",
+                "next_action_detail": detail,
+            }
+        });
+    }
     let message = format!(
         "no .ai/ directory found at or above {}; not a Vibe Assembly workspace",
         start.display()
