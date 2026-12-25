@@ -1218,3 +1218,90 @@ fn help_and_version_refuse_stated_trailing_arguments_instead_of_dropping_them() 
     assert!(!ok && err.contains("unrecognized subcommand"), "{err}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn stated_json_before_agent_display_binds_instead_of_refusing_by_order() {
+    // ADR-456: ADR-451 gave a stated --json display a document
+    // and ADR-455 let one --json stand after the display flag,
+    // but the agent surfaces had no --json of their own before
+    // the display, so `agent --help --json` answered the help
+    // document while `agent --json --help` and
+    // `agent --json help roles` refused at exit 2, and the
+    // agent binary refused `--json --help`, `--json --version`,
+    // and `--json help roles` the same way, while the human
+    // CLI bound every order. The cold agent had to guess an
+    // order no help text stated. A stated --json before an
+    // agent display now binds the document; before a real
+    // subcommand it still refuses by name, stating where
+    // --json binds instead of executing under a dropped flag.
+    let base = std::env::temp_dir().join(format!("va-agent-json-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for args in [
+        vec!["agent", "--json", "--help"],
+        vec!["agent", "--json", "-h"],
+        vec!["agent", "--json", "help"],
+        vec!["agent", "--json", "help", "roles"],
+        vec!["agent", "--help", "--json"],
+        vec!["--json", "agent", "--help"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run vibe-assembly");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc = json_of(&stdout);
+        assert_eq!(doc["kind"], "help", "{args:?}: {stdout}");
+        assert!(
+            doc["help"].as_str().is_some_and(|h| h.contains("Usage:")),
+            "{args:?}: {stdout}"
+        );
+    }
+    // Before a real subcommand the stated --json refuses by
+    // name and executes nothing, exactly as the top-level
+    // placement already did.
+    for args in [
+        vec!["agent", "--json", "roles"],
+        vec!["agent", "--json", "roles", "--json"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run vibe-assembly");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc = json_of(&stdout);
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("put --json after the agent subcommand")),
+            "{args:?}: {stdout}"
+        );
+    }
+    // A stated --json with no agent subcommand at all refuses
+    // as a usage document, never a silent display or run.
+    let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(["agent", "--json"])
+        .current_dir(&base)
+        .output()
+        .expect("run vibe-assembly");
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert_eq!(json_of(&stdout)["next_action"], "fix_arguments", "{stdout}");
+    // The bound placement still answers.
+    let (ok, out, err) = run_cli(&base, &["agent", "roles", "--json"]);
+    assert!(ok, "{out} {err}");
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -149,6 +149,68 @@ fn clap_and_stderr_failures_keep_exact_codes() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
 
+    // ADR-456: a stated --json before the display binds the
+    // document too, as on the human CLI; the order of the two
+    // stated flags is not a guess. Before a real subcommand,
+    // or stated alone, it refuses by name at exit 2 and
+    // executes nothing (a bare --json never starts the MCP
+    // server, and --json init creates no directory).
+    for args in [
+        vec!["--json", "--help"],
+        vec!["--json", "-h"],
+        vec!["--json", "help"],
+        vec!["--json", "help", "roles"],
+    ] {
+        let output = command(&cwd, &args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["kind"], "help", "{args:?}: {stdout}");
+    }
+    for args in [vec!["--json", "--version"], vec!["--json", "-V"]] {
+        let output = command(&cwd, &args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["kind"], "version", "{args:?}: {stdout}");
+        assert_eq!(doc["name"], "vibe-assembly-agent", "{args:?}: {stdout}");
+    }
+    for (args, phrase) in [
+        (vec!["--json"], "beside --help"),
+        (vec!["--json", "roles"], "put --json after the subcommand"),
+        (
+            vec!["--json", "roles", "--json"],
+            "put --json after the subcommand",
+        ),
+        (vec!["--json", "up", "--json"], "put --json after the subcommand"),
+        (vec!["--json", "init", "demo456"], "put --json after the subcommand"),
+        (vec!["--json", "mcp"], "drop --json"),
+    ] {
+        let output = command(&cwd, &args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["kind"], "usage_error", "{args:?}: {stdout}");
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["error"].as_str().is_some_and(|e| e.contains(phrase)),
+            "{args:?}: {stdout}"
+        );
+    }
+    assert!(!cwd.join("demo456").exists(), "refused init created a directory");
+
     // A usage error keeps clap's exit 2 even when stderr
     // cannot take the diagnostic; never the old panic 101.
     let output = command(&cwd, &["--no-such-flag"])

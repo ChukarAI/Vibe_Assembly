@@ -279,6 +279,10 @@ enum Command {
     /// Agent-facing surface: role maps, Router model discovery, structured runs
     /// (implemented in the va-agent crate; this CLI delegates to it)
     Agent {
+        /// Emit machine-readable JSON (binds beside --help;
+        /// for a subcommand state it after the subcommand, e.g. `agent roles --json`)
+        #[arg(long)]
+        json: bool,
         #[command(subcommand)]
         action: va_agent::AgentCommand,
     },
@@ -959,7 +963,7 @@ fn command_wants_json(cli: &Cli) -> bool {
         | Some(Command::Patch { json, .. })
         | Some(Command::Blocks { json, .. }) => *json,
         Some(Command::Run { stream_jsonl, .. }) => *stream_jsonl,
-        Some(Command::Agent { action }) => va_agent::commands::agent_command_json(action),
+        Some(Command::Agent { action, .. }) => va_agent::commands::agent_command_json(action),
         Some(Command::Chat {
             action: Some(ChatAction::List { json } | ChatAction::Show { json, .. }),
             ..
@@ -1003,6 +1007,23 @@ fn global_flag_refusal(cli: &Cli) -> Option<ExitCode> {
             2,
             "--summary is the wave report on its own; drop the subcommand and --json, or drop --summary",
         ));
+    }
+    // ADR-456: a --json stated inside the agent group binds
+    // beside its --help display (agent --json --help and
+    // agent --json help roles answer documents in parse_cli,
+    // either order); before a real agent subcommand it
+    // refuses here, naming the bound placement, exactly as
+    // the top-level placement below already did.
+    if matches!(&cli.command, Some(Command::Agent { json: true, .. })) {
+        // The usage_error document shape ADR-448 gave this
+        // exact shape when clap refused it, kind included.
+        println!(
+            "{}",
+            va_core::process::usage_error_json(
+                "error: put --json after the agent subcommand, e.g. `agent roles --json`; nothing was executed"
+            )
+        );
+        return Some(ExitCode::from(2));
     }
     if !cli.json {
         return None;
@@ -1135,7 +1156,7 @@ fn real_main() -> ExitCode {
                 // ADR-454: it names fix_arguments for this
                 // stated argument, as the human refusal below
                 // and the agent binary now do.
-                if let Some(Command::Agent { action }) = &cli.command {
+                if let Some(Command::Agent { action, .. }) = &cli.command {
                     return va_agent::commands::agent_refuse_arguments(
                         &message,
                         va_agent::commands::agent_command_json(action),
@@ -1685,7 +1706,7 @@ fn real_main() -> ExitCode {
     // binary's discovery split (ADR-163) — `agent doctor --json`
     // outside a workspace reports its checks instead of refusing
     // in prose, exactly like `vibe-assembly-agent doctor --json`.
-    if let Some(Command::Agent { action }) = &cli.command {
+    if let Some(Command::Agent { action, .. }) = &cli.command {
         if !va_agent::commands::agent_command_requires_workspace(action) {
             let root = Workspace::discover(&start).unwrap_or_else(|| start.clone());
             return va_agent::run_agent(
@@ -1736,7 +1757,7 @@ fn real_main() -> ExitCode {
             };
         }
         Some(Command::Models { json }) => return run_models(&root, &p, cli.json || *json),
-        Some(Command::Agent { action }) => {
+        Some(Command::Agent { action, .. }) => {
             return va_agent::run_agent(&root, cli.root.as_deref(), action, &agent_style(&p))
         }
         Some(Command::Doctor {

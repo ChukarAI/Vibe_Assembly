@@ -32,6 +32,11 @@ struct Cli {
     #[arg(long, global = true)]
     root: Option<PathBuf>,
 
+    /// Emit machine-readable JSON (binds beside --help/--version;
+    /// for a subcommand state it after the subcommand, e.g. `roles --json`)
+    #[arg(long)]
+    json: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -159,6 +164,30 @@ fn parse_cli() -> Cli {
 
 fn real_main() -> ExitCode {
     let cli = parse_cli();
+    // ADR-456: the top-level --json binds beside a display
+    // (--json --help, --json --version, --json help roles
+    // answer their documents in parse_cli, in either order,
+    // as on the human CLI). Beside a real subcommand, or
+    // stated alone, it would drop silently while the command
+    // ran in prose (or, alone, while the MCP server started),
+    // so it refuses by name at exit 2 stating where --json
+    // binds, and executes nothing.
+    if cli.json {
+        let message = match &cli.command {
+            None => {
+                "error: --json stated alone binds nothing: state it beside --help or --version for a display document, or put --json after the subcommand, e.g. `roles --json`; nothing was executed"
+            }
+            Some(Command::Mcp) => {
+                "error: mcp speaks JSON-RPC on stdio and takes no --json flag; drop --json; nothing was executed"
+            }
+            Some(_) => {
+                "error: --json before the subcommand would not bind: put --json after the subcommand, e.g. `roles --json`, `up --json`, or `init <name> --json`; nothing was executed"
+            }
+        };
+        let doc = va_core::process::usage_error_json(message);
+        va_core::process::print_stdout(format_args!("{doc}"), true);
+        return ExitCode::from(2);
+    }
     // ADR-346: a stated --root binds or refuses, as in the
     // human CLI. Init creates under its stated parent and is
     // exempt; every other command, the bare MCP server
