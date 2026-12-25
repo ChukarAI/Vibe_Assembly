@@ -2292,7 +2292,7 @@ mod tests {
             (".ai/EXPERIENCE.markdown", "EXPERIENCE.markdown"),
             (".ai/EXPERIENCE.md.bak", "EXPERIENCE.md.bak"),
         ] {
-            if cfg!(windows) && rel.to_ascii_lowercase() == ".ai/experience.md" {
+            if cfg!(windows) && rel.eq_ignore_ascii_case(".ai/experience.md") {
                 continue;
             }
             std::fs::write(root.join(rel), honest).unwrap();
