@@ -406,6 +406,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Prior-art gate (ADR-425): before implementing an idea
+    /// or wave, search the archive (experience, decisions,
+    /// changelog, known bugs, incidents) for what was already
+    /// tried. Read-only; switch on next_action:
+    /// read_precedent | proceed | seed_archive.
+    PriorArt {
+        /// The idea or wave to check (non-empty, at most 4096
+        /// bytes; name its own words)
+        #[arg(long)]
+        query: String,
+        /// Emit machine-readable JSON (the prior-art document)
+        #[arg(long)]
+        json: bool,
+    },
     /// Run compiler checks and pinpoint errors to exact code block hashes
     Diagnose {
         /// Compiler check command (defaults to `cargo check --message-format=json`)
@@ -839,6 +853,7 @@ fn command_wants_json(cli: &Cli) -> bool {
         | Some(Command::Up { json, .. })
         | Some(Command::Repomap { json, .. })
         | Some(Command::Orient { json, .. })
+        | Some(Command::PriorArt { json, .. })
         | Some(Command::Graph { json, .. })
         | Some(Command::Diagnose { json, .. })
         | Some(Command::Prompt { json, .. })
@@ -1064,6 +1079,10 @@ fn real_main() -> ExitCode {
                 seen_files: seen_files.clone(),
             };
             return run_orient(&root, &request, cli.json || *json);
+        }
+        Some(Command::PriorArt { query, json }) => {
+            let root = Workspace::discover(&start).unwrap_or(start);
+            return run_prior_art(&root, query, cli.json || *json);
         }
         Some(Command::Graph {
             json,
@@ -4164,6 +4183,19 @@ fn run_orient(root: &Path, request: &va_harness::repomap::OrientRequest, json: b
     match va_agent::commands::orient_doc(root, request) {
         Ok(doc) => {
             va_agent::commands::print_orient_doc(&doc, json);
+            ExitCode::SUCCESS
+        }
+        Err(message) => refuse(json, 2, &message),
+    }
+}
+
+/// Prior-art gate (ADR-425): the shared archive search,
+/// printed in the asked shape; a query that cannot bind
+/// refuses at exit 2 naming it.
+fn run_prior_art(root: &Path, query: &str, json: bool) -> ExitCode {
+    match va_harness::prior_art::prior_art(root, query) {
+        Ok(doc) => {
+            va_agent::commands::print_prior_art_doc(&doc, json);
             ExitCode::SUCCESS
         }
         Err(message) => refuse(json, 2, &message),

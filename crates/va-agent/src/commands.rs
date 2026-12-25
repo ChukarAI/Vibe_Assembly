@@ -1161,7 +1161,8 @@ pub fn agent_command_requires_workspace(action: &AgentCommand) -> bool {
         | AgentCommand::Logs { .. }
         | AgentCommand::Resume { .. }
         | AgentCommand::Cancel { .. }
-        | AgentCommand::Orient { .. } => true,
+        | AgentCommand::Orient { .. }
+        | AgentCommand::PriorArt { .. } => true,
     }
 }
 
@@ -1186,7 +1187,8 @@ pub fn agent_command_json(action: &AgentCommand) -> bool {
         | AgentCommand::Doctor { json, .. }
         | AgentCommand::Eval { json, .. }
         | AgentCommand::Recommend { json, .. }
-        | AgentCommand::Orient { json, .. } => *json,
+        | AgentCommand::Orient { json, .. }
+        | AgentCommand::PriorArt { json, .. } => *json,
         AgentCommand::Runs { action, json, .. } => {
             *json
                 || matches!(
@@ -1885,6 +1887,21 @@ pub enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Prior-art gate (ADR-425): before implementing an idea
+    /// or wave, search the archive (experience, decisions,
+    /// changelog, known bugs, incidents) for what was already
+    /// tried. Read-only; switch on next_action:
+    /// read_precedent | proceed | seed_archive.
+    PriorArt {
+        /// The idea or wave to check (non-empty, at most 4096
+        /// bytes; name its own words)
+        #[arg(long)]
+        query: String,
+        /// Emit machine-readable JSON (the prior-art document:
+        /// status, ranked matches, sources, next_action)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// One Boss orientation document for `root` (ADR-422),
@@ -1893,6 +1910,16 @@ pub enum AgentCommand {
 /// nothing and the receipt rides in the document.
 pub fn orient_doc(root: &Path, request: &OrientRequest) -> Result<OrientDoc, String> {
     RepoMap::scan(root).orient(request)
+}
+
+/// Print one prior-art document in the asked shape
+/// (ADR-425), shared by the agent command and the human CLI.
+pub fn print_prior_art_doc(doc: &va_harness::prior_art::PriorArtDoc, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(doc).unwrap_or_default());
+    } else {
+        print!("{}", va_harness::prior_art::render_prior_art_text(doc));
+    }
 }
 
 /// Print one orientation document in the asked shape: the
@@ -3632,6 +3659,15 @@ pub fn run_agent(
             match orient_doc(root, &request) {
                 Ok(doc) => {
                     print_orient_doc(&doc, *json);
+                    ExitCode::SUCCESS
+                }
+                Err(message) => agent_error(&message, *json),
+            }
+        }
+        AgentCommand::PriorArt { query, json } => {
+            match va_harness::prior_art::prior_art(root, query) {
+                Ok(doc) => {
+                    print_prior_art_doc(&doc, *json);
                     ExitCode::SUCCESS
                 }
                 Err(message) => agent_error(&message, *json),

@@ -1028,7 +1028,7 @@ pub struct OrientDoc {
 /// split on non-alphanumerics and camelCase transitions,
 /// lowercased. Segment equality (never substring) keeps a
 /// query word like `the` from matching inside `other`.
-fn orient_segments(text: &str) -> BTreeSet<String> {
+pub(crate) fn orient_segments(text: &str) -> BTreeSet<String> {
     let mut segments = BTreeSet::new();
     let mut current = String::new();
     let mut prev_lower = false;

@@ -63,6 +63,12 @@
 //! exploratory whole-codebase work is measured before a slice
 //! is cut for execution.
 //!
+//! ADR-425: `vibe_assembly_prior_art` is the prior-art gate:
+//! before implementing an idea, search the archive
+//! (experience, decisions, changelog, known bugs, incidents)
+//! for what was already tried, with ranked matches and one
+//! exact next_action; an unreadable archive refuses by name.
+//!
 //! ADR-310: the request envelope states one coherent JSON-RPC
 //! 2.0 / MCP request or refuses as an invalid request before
 //! anything executes: the stated version, only request fields
@@ -963,6 +969,17 @@ fn tool_catalog() -> Value {
             }
         },
         {
+            "name": "vibe_assembly_prior_art",
+            "description": "Prior-art gate (ADR-425): before implementing an idea or wave, search the workspace archive (experience lessons, decisions, changelog, known bugs, incidents) for what was already tried. Read-only; writes nothing. Returns status precedent_found | no_precedent | empty_archive, ranked matches (source, file, title, matched tokens, strength, bounded excerpt), documents searched, sources searched and absent stated, and one exact next_action: read_precedent | proceed | seed_archive. Question stopwords never seed; an empty or stopword-only query refuses naming query. An archive file that exists but cannot be read refuses naming the file instead of answering as an empty archive. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "The idea or wave to check for precedent (required, non-empty, at most 4096 bytes); name its own words: mechanism, surface, or file" }
+                },
+                "required": ["query"]
+            }
+        },
+        {
             "name": "vibe_assembly_tool_detail",
             "description": "Load the full description and argument semantics for one or more tools by name (progressive disclosure, ADR-166): tools/list is a slim catalog (name, one-line summary, schema shape with property descriptions stripped but minimum/maximum/default kept), so call this before the first use of a tool, or whenever the summary leaves any doubt, instead of guessing argument meaning, ranges, defaults, or side effects. Pass `tool` (one name) or `tools` (array of names); returns the full catalog entries. An unknown name fails closed and lists every valid name. Works anywhere, inside or outside a workspace, and reads/writes nothing.",
             "inputSchema": {
@@ -1450,6 +1467,9 @@ fn tool_summary(name: &str) -> &'static str {
         }
         "vibe_assembly_orient" => {
             "Boss orientation: ranked map in receipted chunks inside an explicit byte budget; switch on next_action. [workspace]"
+        }
+        "vibe_assembly_prior_art" => {
+            "Prior-art gate: search experience/decisions/changelog/known-bugs/incidents before implementing; switch on next_action. [workspace]"
         }
         "vibe_assembly_tool_detail" => {
             "Full description and argument semantics for named tool(s); tools/list is slim, load detail before first use."
@@ -2125,7 +2145,8 @@ fn mcp_tool_requires_workspace(name: &str, args: &Value) -> bool {
         | "vibe_assembly_sync_inspect"
         | "vibe_assembly_sync_import"
         | "vibe_assembly_graph_health"
-        | "vibe_assembly_orient" => true,
+        | "vibe_assembly_orient"
+        | "vibe_assembly_prior_art" => true,
         _ => false,
     }
 }
@@ -4920,6 +4941,21 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 &serde_json::to_value(&doc).unwrap_or(Value::Null),
             ))
         }
+        "vibe_assembly_prior_art" => {
+            let r = workspace_root(root, start, name)?;
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    json!({"code": -32602, "message": "Missing required argument `query` (the idea or wave to check for precedent)"})
+                })?
+                .to_string();
+            let doc = va_harness::prior_art::prior_art(r, &query)
+                .map_err(|message| json!({"code": -32602, "message": message}))?;
+            Ok(tool_text(
+                &serde_json::to_value(&doc).unwrap_or(Value::Null),
+            ))
+        }
         unknown => Err(json!({
             "code": -32601,
             "message": format!("Unknown tool: {unknown}")
@@ -5289,6 +5325,7 @@ mod tests {
         assert!(names.contains(&"vibe_assembly_sync_import"));
         assert!(names.contains(&"vibe_assembly_graph_health"));
         assert!(names.contains(&"vibe_assembly_orient"));
+        assert!(names.contains(&"vibe_assembly_prior_art"));
     }
 
     /// ADR-166: `tools/list` is a slim catalog under a byte
@@ -5317,15 +5354,18 @@ mod tests {
         // action/target shape as dry-run (cloned, never retyped)
         // plus its enable/allowlist arguments; a live-input tool
         // is the last surface whose slim schema may diverge from
-        // the enforced one.
+        // the enforced one. Raised 19,000 -> 19,500 in ADR-425,
+        // measured 19,110: orient (ADR-422) and prior-art each
+        // add one lean tool; the surface stays one tool per
+        // gate, never a tool per verb.
         assert!(
-            resp_str.len() < 19_000,
-            "slim tools/list is {} bytes, budget 19000",
+            resp_str.len() < 19_500,
+            "slim tools/list is {} bytes, budget 19500",
             resp_str.len()
         );
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 28, "27 tools plus tool_detail");
+        assert_eq!(tools.len(), 29, "28 tools plus tool_detail");
         fn assert_no_property_descriptions(value: &Value) {
             match value {
                 Value::Object(map) => {
@@ -6226,6 +6266,10 @@ mod tests {
             (
                 "vibe_assembly_orient",
                 json!({"query": "a", "budget_bytes": 4000}),
+            ),
+            (
+                "vibe_assembly_prior_art",
+                json!({"query": "receipted orientation"}),
             ),
             (
                 "vibe_assembly_agent_roles",

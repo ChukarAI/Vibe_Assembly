@@ -462,6 +462,7 @@ Chat / Architect remains a hard read-only boundary.
 | `up` | Ensure Vibe Router + Vibe Local readiness, report authentication status, and discover LAN workers |
 | `repomap` | Print the token-budgeted, hash-anchored repository symbol map |
 | `orient` | Boss orientation (ADR-422): ranked file/symbol map in receipted chunks inside an explicit total byte budget, before cutting a slice |
+| `prior-art` | Prior-art gate (ADR-425): search experience/decisions/changelog/known-bugs/incidents for what was already tried, before implementing an idea |
 | `graph` | Dependency graph: import/call edges, cycles, dead-code candidates, symbol path, `export-diagram` architecture spec from the workspace manifests (ADR-201, drift-guarded); `--resolved` serves cached rust-analyzer edges only when every cached edge coheres with the current scan, else it recomputes or falls back to text edges (ADR-389) |
 | `sync export\|import\|inspect` | Local-first sync bundle (beta): conversations, run metadata, workspace manifest in one checksummed file |
 | `diagnose` | Run compiler checks and pinpoint errors to block hashes |
@@ -937,7 +938,7 @@ fallback chain — while per-role `max_tokens`, a per-call timeout knob, and a
 budget downgrade at 80% of the cost cap bound the run. Past runs teach the
 next plan through a run-experience section in the Boss prompt.
 
-The same surface exists as 28 MCP tools over stdio (`vibe-assembly-agent` with
+The same surface exists as 29 MCP tools over stdio (`vibe-assembly-agent` with
 no args, or `vibe-assembly mcp`); `tools/list` is a slim catalog (schema shape with machine-readable
 `minimum`/`maximum`/`default` kept, prose descriptions stripped) and
 `vibe_assembly_tool_detail` loads any tool's full description on demand
@@ -965,6 +966,8 @@ explicit `confirm: true` and never overwrites),
 candidates — candidates only, never claimed dead),
 `vibe_assembly_orient` (Boss orientation: ranked map in receipted
 chunks inside an explicit byte budget),
+`vibe_assembly_prior_art` (prior-art gate: archive precedent search
+before implementing),
 `vibe_assembly_list_blocks` / `vibe_assembly_patch_block` /
 `vibe_assembly_diagnose_blocks` (hash-anchored block inspection and
 patching), `vibe_assembly_judge_diff` (deterministic diff gate),
@@ -1101,6 +1104,25 @@ vibe-assembly-agent orient --query "how does routing work" --budget-bytes 20000 
 # expand: --step 1 --spent-bytes <receipt.cumulative_bytes> --seen-id <id> [--seen-id <id> ...]
 ```
 
+**Prior-art gate (ADR-425).** Before implementing an idea or wave,
+`vibe_assembly_prior_art` (MCP, workspace-bound),
+`vibe-assembly-agent prior-art`, and `vibe-assembly prior-art` search
+the workspace archive — experience lessons, decisions, changelog,
+known bugs, and incidents — for what was already tried. The document
+states `status` (`precedent_found` | `no_precedent` |
+`empty_archive`), ranked matches with source, matched tokens,
+strength, and a bounded excerpt, the documents and sources searched
+(absent sources stated, never silently skipped), and one exact
+`next_action` (`read_precedent` | `proceed` | `seed_archive`).
+Question stopwords never seed; an empty or stopword-only query
+refuses naming `query`. An archive file that exists but cannot be
+read refuses naming the file instead of answering as an empty
+archive, so a broken record never reads as "never tried". Read-only.
+
+```bash
+vibe-assembly-agent prior-art --query "receipted orientation chunks" --json
+```
+
 **`next_action` vocabulary.** Every agent surface names its next move
 the same way: a `next_action` value to switch on plus a
 `next_action_detail` naming the exact command, so no caller parses
@@ -1116,6 +1138,7 @@ produces them:
 | plan create/run/step/status/cancel | `run_plan`, `wait`, `submit_step`, `inspect`, `none` |
 | `init --json` | `doctor`, `inspect` |
 | `orient` | `expand`, `cut_slice`, `budget_exhausted` |
+| `prior-art` | `read_precedent`, `proceed`, `seed_archive` |
 
 Every failure on the agent surface reports a structured error
 `{"error": {"code", "message", "fix", "suggestions", "alternatives"}}`,

@@ -48,6 +48,7 @@ pub mod judge;
 pub mod live_planner;
 pub mod meter;
 pub mod patcher;
+pub mod prior_art;
 pub mod receipt;
 pub mod recipes;
 pub mod recursive;
