@@ -414,7 +414,11 @@ enum Command {
     /// decisions, changelog, or known-bugs record inside
     /// `.ai/` under a case-variant, hyphen, or backup name,
     /// or a known-bugs record at the root, refuses by name
-    /// instead of reading as an absent source (ADR-432).
+    /// instead of reading as an absent source (ADR-432),
+    /// and a recorded incident store that cannot state
+    /// itself coherently refuses by name instead of
+    /// precedent read from dropped stated lines
+    /// (ADR-434).
     PriorArt {
         /// The idea or wave to check (non-empty, at most 4096
         /// bytes; name its own words)
@@ -427,7 +431,12 @@ enum Command {
     /// Incident knowledge base (ADR-427): record one failure
     /// with symptom, root cause, verified fix, and regression
     /// guard, searchable through prior-art. A duplicate
-    /// signature refuses.
+    /// signature refuses, and a recorded store that
+    /// cannot state itself coherently (duplicate
+    /// signature or field, a stated line no reader
+    /// binds, an impossible date) refuses by name on
+    /// load, list, record, and prior-art instead of
+    /// dropping stated lines (ADR-434).
     IncidentRecord {
         /// Stable short name, unique in the store
         #[arg(long)]

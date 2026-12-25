@@ -158,6 +158,12 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
     // of an absent source or the canonical archive read as
     // the whole.
     refuse_misplaced_archive_source_files(root)?;
+    // A recorded incident store that cannot state itself
+    // coherently refuses here too (ADR-434), instead of
+    // precedent read from a duplicate signature or a
+    // stated line no reader binds. The raw text below is
+    // still the searched document grain.
+    crate::incident::load_incidents(root)?;
 
     let mut docs: Vec<ArchiveDoc> = Vec::new();
     let mut sources_searched: Vec<String> = Vec::new();

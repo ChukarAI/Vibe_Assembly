@@ -86,12 +86,25 @@ pub fn validate_incident_shape(entry: &IncidentEntry) -> Result<(), String> {
             .filter(|part| part.iter().all(|b| b.is_ascii_digit()))
             .map(|part| part.iter().fold(0u32, |n, b| n * 10 + u32::from(b - b'0')))
     };
-    let ok = matches!(
-        (digits(0..4), digits(5..7), digits(8..10)),
-        (Some(_), Some(1..=12), Some(1..=31))
-    ) && entry.date.len() == 10
+    // ADR-434: the date must be a real calendar day, not
+    // merely digit-shaped: 2026-02-31 states no day an
+    // incident could have been recorded on.
+    let leap = |year: u32| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = |year: u32, month: u32| match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap(year) => 29,
+        2 => 28,
+        _ => 0,
+    };
+    let ok = entry.date.len() == 10
         && date[4] == b'-'
-        && date[7] == b'-';
+        && date[7] == b'-'
+        && matches!(
+            (digits(0..4), digits(5..7), digits(8..10)),
+            (Some(year), Some(month), Some(day))
+                if year >= 1 && day >= 1 && day <= days_in_month(year, month)
+        );
     if !ok {
         return Err(format!(
             "incident states date `{}`, not YYYY-MM-DD; refusing",
@@ -101,18 +114,54 @@ pub fn validate_incident_shape(entry: &IncidentEntry) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_incidents(raw: &str) -> Vec<IncidentEntry> {
-    let mut out = Vec::new();
+/// Parse the recorded store whole or refuse by name
+/// (ADR-434): every stated line binds or the store is
+/// incoherent. A repeated field never last-wins, a stated
+/// line inside an entry that no reader binds (an extra
+/// field, a note, a continuation) never drops, a field
+/// before any heading never orphans, and a signature
+/// states one incident exactly once, case variants
+/// included, so the uniqueness the record path promises
+/// holds for the store as recorded, not only for the next
+/// record. The preamble before the first heading is the
+/// store header and prose; it states no incident.
+fn parse_incidents(raw: &str) -> Result<Vec<IncidentEntry>, String> {
+    const LABELS: [(&str, &str); 4] = [
+        ("- **Symptom:** ", "symptom"),
+        ("- **Root cause:** ", "root_cause"),
+        ("- **Verified fix:** ", "verified_fix"),
+        ("- **Regression guard:** ", "regression_guard"),
+    ];
+    let mut out: Vec<IncidentEntry> = Vec::new();
     let mut current: Option<IncidentEntry> = None;
+    let mut seen_fields: Vec<&str> = Vec::new();
     for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("### ") {
             if let Some(entry) = current.take() {
                 out.push(entry);
             }
-            let (date, signature) = match rest.split_once(" - ") {
-                Some((date, signature)) => (date.trim(), signature.trim()),
-                None => ("", rest.trim()),
+            seen_fields.clear();
+            let Some((date, signature)) = rest.split_once(" - ") else {
+                return Err(format!(
+                    "incident heading `{line}` states no `YYYY-MM-DD - signature`; refusing"
+                ));
             };
+            if date.trim() != date || signature.trim() != signature {
+                return Err(format!(
+                    "incident heading `{line}` states a padded date or signature; refusing"
+                ));
+            }
+            if out
+                .iter()
+                .any(|entry| entry.signature.eq_ignore_ascii_case(signature))
+            {
+                return Err(format!(
+                    "incident signature `{signature}` is recorded twice; a signature states one incident, so merge or rename the duplicate entry"
+                ));
+            }
             current = Some(IncidentEntry {
                 date: date.to_string(),
                 signature: signature.to_string(),
@@ -123,24 +172,48 @@ fn parse_incidents(raw: &str) -> Vec<IncidentEntry> {
             });
             continue;
         }
+        let stated_field = LABELS
+            .iter()
+            .find_map(|(label, name)| line.strip_prefix(label).map(|value| (*name, value)));
         let Some(entry) = current.as_mut() else {
+            if let Some((name, _)) = stated_field {
+                return Err(format!(
+                    "incident {name} line `{line}` states a field before any incident heading; refusing"
+                ));
+            }
             continue;
         };
-        for (label, slot) in [
-            ("- **Symptom:** ", &mut entry.symptom),
-            ("- **Root cause:** ", &mut entry.root_cause),
-            ("- **Verified fix:** ", &mut entry.verified_fix),
-            ("- **Regression guard:** ", &mut entry.regression_guard),
-        ] {
-            if let Some(value) = line.strip_prefix(label) {
-                *slot = value.trim().to_string();
-            }
+        let Some((name, value)) = stated_field else {
+            return Err(format!(
+                "incident `{}` states a line no reader binds: `{line}`; state only the four recorded fields, or move the line out of the entry",
+                entry.signature
+            ));
+        };
+        if seen_fields.contains(&name) {
+            return Err(format!(
+                "incident `{}` states {name} twice; refusing instead of letting the second value win",
+                entry.signature
+            ));
         }
+        seen_fields.push(name);
+        if value.trim() != value {
+            return Err(format!(
+                "incident `{}` states a padded {name}; refusing",
+                entry.signature
+            ));
+        }
+        let slot = match name {
+            "symptom" => &mut entry.symptom,
+            "root_cause" => &mut entry.root_cause,
+            "verified_fix" => &mut entry.verified_fix,
+            _ => &mut entry.regression_guard,
+        };
+        *slot = value.to_string();
     }
     if let Some(entry) = current.take() {
         out.push(entry);
     }
-    out
+    Ok(out)
 }
 
 /// Refuse a stated incident store that cannot bind where
@@ -247,8 +320,10 @@ pub(crate) fn refuse_misplaced_incident_files(root: &Path) -> Result<(), String>
 }
 
 /// Load the incident store; absent is empty, unreadable
-/// refuses by name (ADR-427), and a stated store that
-/// cannot bind refuses by name (ADR-430).
+/// refuses by name (ADR-427), a stated store that cannot
+/// bind refuses by name (ADR-430), and a recorded store
+/// that cannot state itself coherently refuses by name
+/// instead of dropping stated lines (ADR-434).
 pub fn load_incidents(root: &Path) -> Result<Vec<IncidentEntry>, String> {
     refuse_misplaced_incident_files(root)?;
     let raw =
@@ -256,7 +331,7 @@ pub fn load_incidents(root: &Path) -> Result<Vec<IncidentEntry>, String> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
-    let entries = parse_incidents(&raw);
+    let entries = parse_incidents(&raw).map_err(|why| format!(".ai/INCIDENTS.md {why}"))?;
     if entries.len() > INCIDENT_MAX_ENTRIES {
         return Err(format!(
             ".ai/INCIDENTS.md states {} incidents, over the {INCIDENT_MAX_ENTRIES} cap; refusing",
@@ -276,10 +351,11 @@ pub fn load_incidents(root: &Path) -> Result<Vec<IncidentEntry>, String> {
 pub fn record_incident(root: &Path, entry: IncidentEntry) -> Result<IncidentEntry, String> {
     validate_incident_shape(&entry)?;
     let mut entries = load_incidents(root)?;
-    if let Some(existing) = entries
-        .iter()
-        .find(|existing| existing.signature == entry.signature)
-    {
+    if let Some(existing) = entries.iter().find(|existing| {
+        existing
+            .signature
+            .eq_ignore_ascii_case(&entry.signature)
+    }) {
         return Err(format!(
             "incident `{}` is already recorded ({}); read it through prior-art instead of recording or debugging it twice",
             entry.signature, existing.date
@@ -479,6 +555,96 @@ mod tests {
             .unwrap_err()
             .contains("symptom"));
         assert_eq!(list_incidents(&root).unwrap().total, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incoherent_incident_store_refuses_instead_of_dropping_stated_lines() {
+        // ADR-434: the recorded store binds whole or refuses
+        // by name on load, list, record, and prior-art. A
+        // duplicate signature, a repeated field, an unbound
+        // stated line inside an entry, an impossible date, a
+        // padded field, or a field before any heading must
+        // never read as a coherent store with the stated
+        // line dropped or last-won, and a record must never
+        // rewrite the file dropping it.
+        let root = temp_root("incoherent");
+        let coherent = "# INCIDENTS\n\n### 2026-12-25 - alpha-bug\n\
+            - **Regression guard:** guard alpha\n\
+            - **Symptom:** alpha symptom\n\
+            - **Root cause:** cause alpha\n\
+            - **Verified fix:** fix alpha\n";
+        let store = root.join(".ai/INCIDENTS.md");
+        std::fs::write(&store, coherent).unwrap();
+        assert_eq!(list_incidents(&root).unwrap().total, 1);
+
+        let second = "\n### 2026-12-24 - alpha-bug\n\
+            - **Symptom:** beta symptom\n\
+            - **Root cause:** cause beta\n\
+            - **Verified fix:** fix beta\n\
+            - **Regression guard:** guard beta\n";
+        let shapes: Vec<(String, &str)> = vec![
+            (format!("{coherent}{second}"), "alpha-bug"),
+            (
+                format!("{coherent}{}", second.replace("alpha-bug", "ALPHA-BUG")),
+                "ALPHA-BUG",
+            ),
+            (
+                coherent.replace(
+                    "- **Root cause:**",
+                    "- **Symptom:** second symptom wins\n- **Root cause:**",
+                ),
+                "symptom",
+            ),
+            (
+                coherent.replace(
+                    "- **Root cause:**",
+                    "- **Severity:** high\n- **Root cause:**",
+                ),
+                "Severity",
+            ),
+            (
+                coherent.replace(
+                    "- **Root cause:**",
+                    "a stated note no reader binds\n- **Root cause:**",
+                ),
+                "a stated note",
+            ),
+            (coherent.replace("2026-12-25", "2026-02-31"), "2026-02-31"),
+            (
+                coherent.replace("alpha symptom", "alpha symptom "),
+                "symptom",
+            ),
+            (
+                format!("- **Symptom:** orphan symptom\n{coherent}"),
+                "orphan symptom",
+            ),
+        ];
+        for (raw, needle) in shapes {
+            std::fs::write(&store, &raw).unwrap();
+            let err = load_incidents(&root).unwrap_err();
+            assert!(err.contains(needle), "{needle}: {err}");
+            assert!(list_incidents(&root).unwrap_err().contains(needle));
+            assert!(record_incident(&root, entry("gamma-bug"))
+                .unwrap_err()
+                .contains(needle));
+            assert!(crate::prior_art::prior_art(&root, "alpha symptom")
+                .unwrap_err()
+                .contains(needle));
+            // Nothing was rewritten or dropped by a refusal.
+            assert_eq!(std::fs::read_to_string(&store).unwrap(), raw);
+        }
+
+        // The coherent store survived every refusal and a
+        // case-variant of its signature cannot record beside
+        // it into a store the next load would refuse.
+        std::fs::write(&store, coherent).unwrap();
+        assert_eq!(list_incidents(&root).unwrap().total, 1);
+        assert!(record_incident(&root, entry("ALPHA-BUG"))
+            .unwrap_err()
+            .contains("already recorded"));
+        record_incident(&root, entry("gamma-bug")).unwrap();
+        assert_eq!(list_incidents(&root).unwrap().total, 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
