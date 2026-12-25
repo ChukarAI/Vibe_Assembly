@@ -111,6 +111,17 @@ fn parse_cli() -> Cli {
                 rendered.to_string()
             };
             if to_stderr {
+                // ADR-448: a caller that stated --json was
+                // promised a document; a usage error answers
+                // in the JSON refusal shape (exit 2 kept),
+                // never prose the machine caller must parse
+                // by eye. Help and version stay prose below.
+                let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+                if va_core::process::argv_requests_json(&argv) {
+                    let doc = va_core::process::usage_error_json(&rendered.to_string());
+                    va_core::process::print_stdout(format_args!("{doc}"), true);
+                    std::process::exit(2);
+                }
                 va_core::process::print_stderr(format_args!("{text}"), false);
                 std::process::exit(2);
             }

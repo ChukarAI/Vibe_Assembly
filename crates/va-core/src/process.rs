@@ -490,6 +490,45 @@ pub fn print_stderr(args: fmt::Arguments<'_>, newline: bool) {
     }
 }
 
+/// Whether argv stated `--json` as a flag (ADR-448): a bare
+/// `--json` token, or `--json=<value>` (which clap refuses for
+/// a boolean flag, but the caller plainly asked for a
+/// document), before any bare `--` separator. A `--json`
+/// after `--` is positional data, and one inside another
+/// flag's `=` value is that flag's value, so neither counts.
+/// The program name (argv[0]) never counts.
+pub fn argv_requests_json(argv: &[OsString]) -> bool {
+    for arg in argv.iter().skip(1) {
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        if text == "--" {
+            return false;
+        }
+        if text == "--json" || text.starts_with("--json=") {
+            return true;
+        }
+    }
+    false
+}
+
+/// The JSON document a clap usage error answers with when the
+/// caller stated `--json` (ADR-448): the same
+/// `status`/`error` shape every runtime refusal uses, plus
+/// the kind and next_action a machine caller switches on,
+/// carrying clap's own rendered diagnostic (the typo, the
+/// tip, the usage line) as the error text. Nothing executed.
+pub fn usage_error_json(rendered: &str) -> String {
+    serde_json::json!({
+        "status": "error",
+        "kind": "usage_error",
+        "error": rendered.trim(),
+        "next_action": "fix_arguments",
+        "next_action_detail": "correct the arguments named in the error, or rerun with --help for the exact shape; nothing was executed",
+    })
+    .to_string()
+}
+
 /// Fold a recorded stderr failure into a binary's exit
 /// code: success becomes 1, failure codes pass through.
 pub fn exit_code_after_stderr_failure(code: ExitCode) -> ExitCode {

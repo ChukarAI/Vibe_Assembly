@@ -815,3 +815,52 @@ fn orient_cli_and_agent_expand_with_receipt() {
     assert!(err.contains("--bogus"), "{err}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn json_usage_error_is_a_json_document_not_prose() {
+    // ADR-448 (wave 363): a caller that stated --json was promised a
+    // document, but a clap usage error (typo'd subcommand or flag,
+    // missing required argument) answered prose on stderr, so the
+    // machine caller got a parse error instead of the refusal and
+    // had to guess whether anything ran. The usage refusal now
+    // rides the same JSON error shape, exit 2 kept, nothing run;
+    // help stays prose at exit 0 and a usage error without --json
+    // stays prose on stderr.
+    let base = std::env::temp_dir().join(format!("va-json-usage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for args in [
+        vec!["--json", "statu"],
+        vec!["status", "--jsoon", "--json"],
+        vec!["--json", "init"],
+        vec!["agent", "--json", "roles"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&base)
+            .output()
+            .expect("run vibe-assembly");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc = json_of(&stdout);
+        assert_eq!(doc["status"], "error", "{args:?}: {stdout}");
+        assert_eq!(doc["kind"], "usage_error", "{args:?}: {stdout}");
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["error"].as_str().is_some_and(|e| e.contains("error:")),
+            "{args:?}: {stdout}"
+        );
+    }
+    // No --json stated: clap prose on stderr, exit 2, as before.
+    let (ok, out, err) = run_cli(&base, &["statu"]);
+    assert!(!ok && out.is_empty() && err.contains("unrecognized subcommand"), "{out} {err}");
+    // A --json after a bare -- is positional data, not a stated flag:
+    // the refusal stays prose.
+    let (ok, out, err) = run_cli(&base, &["blocks", "--", "--json"]);
+    assert!(!ok, "{out} {err}");
+    assert!(serde_json::from_str::<serde_json::Value>(&out).is_err() || out.is_empty(), "{out}");
+    // Help beside --json is not an error: prose help, exit 0.
+    let (ok, out, _err) = run_cli(&base, &["--json", "--help"]);
+    assert!(ok && out.contains("Usage:"), "{out}");
+    let _ = std::fs::remove_dir_all(&base);
+}
