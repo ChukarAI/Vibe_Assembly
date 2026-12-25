@@ -470,6 +470,7 @@ Chat / Architect remains a hard read-only boundary.
 | `orient` | Boss orientation (ADR-422): ranked file/symbol map in receipted chunks inside an explicit total byte budget, before cutting a slice |
 | `prior-art` | Prior-art gate (ADR-425): search experience/decisions/changelog/known-bugs/incidents for what was already tried, before implementing an idea |
 | `incident-record` / `incident-list` | Incident knowledge base (ADR-427): record symptom/root cause/verified fix/regression guard once, searchable through prior-art |
+| `archive-baseline` | Archive-as-baseline (ADR-429): fingerprint archive + environment; a canary is owed only on drift (`--record` writes the baseline) |
 | `graph` | Dependency graph: import/call edges, cycles, dead-code candidates, symbol path, `export-diagram` architecture spec from the workspace manifests (ADR-201, drift-guarded); `--resolved` serves cached rust-analyzer edges only when every cached edge coheres with the current scan, else it recomputes or falls back to text edges (ADR-389) |
 | `sync export\|import\|inspect` | Local-first sync bundle (beta): conversations, run metadata, workspace manifest in one checksummed file |
 | `diagnose` | Run compiler checks and pinpoint errors to block hashes |
@@ -1144,6 +1145,17 @@ the experience lessons it complements: experience teaches recovery,
 incidents name the exact failure. The prior-art gate searches
 incidents with the rest of the archive, so the same bug is never
 debugged twice.
+
+**Archive-as-baseline (ADR-429).** The archive is the eval baseline:
+`archive-baseline` fingerprints the five archive sources plus the
+environment (os/arch/family) and judges them against
+`.ai/archive-baseline.json`. No drift owes no canary
+(`next_action: none`); drift names the moved sources and owes one
+(`run_canary`); no recorded baseline states `record_baseline`
+instead of claiming either way, and an unreadable baseline refuses
+by name. `--record` writes the baseline; without it the check is
+read-only. Agent and human CLI only, no MCP tool, keeping the
+surface lean.
 
 **`next_action` vocabulary.** Every agent surface names its next move
 the same way: a `next_action` value to switch on plus a

@@ -1164,7 +1164,8 @@ pub fn agent_command_requires_workspace(action: &AgentCommand) -> bool {
         | AgentCommand::Orient { .. }
         | AgentCommand::PriorArt { .. }
         | AgentCommand::IncidentRecord { .. }
-        | AgentCommand::IncidentList { .. } => true,
+        | AgentCommand::IncidentList { .. }
+        | AgentCommand::ArchiveBaseline { .. } => true,
     }
 }
 
@@ -1192,7 +1193,8 @@ pub fn agent_command_json(action: &AgentCommand) -> bool {
         | AgentCommand::Orient { json, .. }
         | AgentCommand::PriorArt { json, .. }
         | AgentCommand::IncidentRecord { json, .. }
-        | AgentCommand::IncidentList { json } => *json,
+        | AgentCommand::IncidentList { json }
+        | AgentCommand::ArchiveBaseline { json, .. } => *json,
         AgentCommand::Runs { action, json, .. } => {
             *json
                 || matches!(
@@ -1936,6 +1938,17 @@ pub enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Archive-as-baseline (ADR-429): fingerprint the archive
+    /// plus environment; a canary is owed only on drift.
+    /// --record writes the baseline; without it, read-only.
+    ArchiveBaseline {
+        /// Record the current archive as the baseline
+        #[arg(long)]
+        record: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// One Boss orientation document for `root` (ADR-422),
@@ -1944,6 +1957,18 @@ pub enum AgentCommand {
 /// nothing and the receipt rides in the document.
 pub fn orient_doc(root: &Path, request: &OrientRequest) -> Result<OrientDoc, String> {
     RepoMap::scan(root).orient(request)
+}
+
+/// Print one archive-baseline document (ADR-429).
+pub fn print_archive_baseline_doc(doc: &va_harness::prior_art::ArchiveBaselineDoc, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(doc).unwrap_or_default());
+    } else {
+        print!(
+            "{}",
+            va_harness::prior_art::render_archive_baseline_text(doc)
+        );
+    }
 }
 
 /// Print one incident document in the asked shape (ADR-427).
@@ -3759,6 +3784,15 @@ pub fn run_agent(
             }
             Err(message) => agent_error(&message, *json),
         },
+        AgentCommand::ArchiveBaseline { record, json } => {
+            match va_harness::prior_art::archive_baseline(root, *record) {
+                Ok(doc) => {
+                    print_archive_baseline_doc(&doc, *json);
+                    ExitCode::SUCCESS
+                }
+                Err(message) => agent_error(&message, *json),
+            }
+        }
         AgentCommand::Recommend { role, top, json } => {
             // ADR-343: the stated count binds in the same
             // 1..=500 range the MCP twin enforces; --top 0

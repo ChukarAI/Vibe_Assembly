@@ -450,6 +450,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Archive-as-baseline (ADR-429): fingerprint the archive
+    /// plus environment; a canary is owed only on drift.
+    /// --record writes the baseline; without it, read-only.
+    ArchiveBaseline {
+        /// Record the current archive as the baseline
+        #[arg(long)]
+        record: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run compiler checks and pinpoint errors to exact code block hashes
     Diagnose {
         /// Compiler check command (defaults to `cargo check --message-format=json`)
@@ -891,6 +902,7 @@ fn command_wants_json(cli: &Cli) -> bool {
         | Some(Command::PriorArt { json, .. })
         | Some(Command::IncidentRecord { json, .. })
         | Some(Command::IncidentList { json })
+        | Some(Command::ArchiveBaseline { json, .. })
         | Some(Command::Graph { json, .. })
         | Some(Command::Diagnose { json, .. })
         | Some(Command::Prompt { json, .. })
@@ -1163,6 +1175,16 @@ fn real_main() -> ExitCode {
             return match va_harness::incident::list_incidents(&root) {
                 Ok(doc) => {
                     va_agent::commands::print_incident_doc(&doc, cli.json || *json);
+                    ExitCode::SUCCESS
+                }
+                Err(message) => refuse(cli.json || *json, 2, &message),
+            };
+        }
+        Some(Command::ArchiveBaseline { record, json }) => {
+            let root = Workspace::discover(&start).unwrap_or(start);
+            return match va_harness::prior_art::archive_baseline(&root, *record) {
+                Ok(doc) => {
+                    va_agent::commands::print_archive_baseline_doc(&doc, cli.json || *json);
                     ExitCode::SUCCESS
                 }
                 Err(message) => refuse(cli.json || *json, 2, &message),

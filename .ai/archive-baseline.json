@@ -1,0 +1,11 @@
+{
+  "archive_fingerprint": "a9fed9ecdb33960377eb51573a308ab0be89a08063b6f0da92cb49f7f9ef1233",
+  "environment_fingerprint": "3ddd6f0fdf9402b87002976cced902e85a8502c26b63c7a9ef33e40db2d53f84",
+  "sources": {
+    "changelog": "7535812360b20237ed4f468f596d795f6d38871a8f2738cf4c7e033433761b78",
+    "decisions": "ea8b3e11597ce584f711281d2f3f84f742dd3891573e16da9a189747a625375c",
+    "experience": "absent",
+    "incidents": "2ec9d96b64e2117d7eca20b724b1eef5cd1cd4d09b92d87cdbf8691720bddeb3",
+    "known_bugs": "663c83c7803a62ad3c57a18fde00d4f77d6cde77d1cdba8f82fd252547575b69"
+  }
+}

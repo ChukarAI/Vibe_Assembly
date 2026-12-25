@@ -399,6 +399,36 @@ mod tests {
     }
 
     #[test]
+    fn archive_baseline_drift_owes_canary_only_on_drift() {
+        // ADR-429: no baseline states record_baseline, a
+        // recorded baseline with no change owes no canary,
+        // and a moved archive source states drift naming it.
+        let root = temp_root("baseline");
+        std::fs::write(root.join(".ai/decisions.md"), "# Decisions\n").unwrap();
+        let doc = archive_baseline(&root, false).unwrap();
+        assert_eq!(doc.status, "no_baseline", "{doc:?}");
+        assert_eq!(doc.next_action, "record_baseline");
+
+        let doc = archive_baseline(&root, true).unwrap();
+        assert_eq!(doc.status, "recorded", "{doc:?}");
+        let doc = archive_baseline(&root, false).unwrap();
+        assert_eq!(doc.status, "no_drift", "{doc:?}");
+        assert_eq!(doc.next_action, "none");
+        assert!(doc.drifted_sources.is_empty());
+
+        std::fs::write(
+            root.join(".ai/decisions.md"),
+            "# Decisions\n\n## [ADR-1] New\n",
+        )
+        .unwrap();
+        let doc = archive_baseline(&root, false).unwrap();
+        assert_eq!(doc.status, "drift", "{doc:?}");
+        assert_eq!(doc.next_action, "run_canary");
+        assert_eq!(doc.drifted_sources, vec!["decisions".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn prior_art_unreadable_archive_refuses_by_name() {
         // ADR-425: a symlinked decisions file refuses naming
         // it instead of answering as an empty archive.
@@ -411,4 +441,186 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// Archive-as-baseline (ADR-429, wave 344): the archive is
+/// the eval baseline, so its fingerprint plus the environment
+/// fingerprint decide whether a canary re-run is owed. No
+/// drift, no canary; drift states exactly which source moved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveBaselineDoc {
+    /// `recorded` | `no_drift` | `drift` | `no_baseline`.
+    pub status: String,
+    pub archive_fingerprint: String,
+    pub environment_fingerprint: String,
+    /// Per-source hash or `absent`, stated.
+    pub sources: std::collections::BTreeMap<String, String>,
+    /// Sources whose hash moved since the recorded baseline.
+    pub drifted_sources: Vec<String>,
+    /// `run_canary` | `none` | `record_baseline`.
+    pub next_action: String,
+    pub next_action_detail: String,
+}
+
+const ARCHIVE_SOURCES: &[(&str, &str)] = &[
+    ("experience", "EXPERIENCE.md"),
+    ("decisions", "decisions.md"),
+    ("changelog", "changelog.md"),
+    ("known_bugs", "known_bugs.md"),
+    ("incidents", "INCIDENTS.md"),
+];
+
+fn archive_sources(root: &Path) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut sources = std::collections::BTreeMap::new();
+    for (source, name) in ARCHIVE_SOURCES {
+        let raw = va_core::router::read_ai_text(root, name, va_core::router::AI_STATE_MAX_BYTES)?;
+        sources.insert(
+            source.to_string(),
+            match raw {
+                Some(text) => crate::sync_bundle::sha256_hex(text.as_bytes()),
+                None => "absent".to_string(),
+            },
+        );
+    }
+    Ok(sources)
+}
+
+fn environment_fingerprint() -> String {
+    crate::sync_bundle::sha256_hex(
+        format!(
+            "os {} arch {} family {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::env::consts::FAMILY
+        )
+        .as_bytes(),
+    )
+}
+
+/// Judge the archive against its recorded baseline
+/// (ADR-429). `record` writes `.ai/archive-baseline.json`
+/// through the bounded `.ai` boundary; without it the check
+/// is read-only. A baseline file that cannot be read or
+/// parsed refuses by name instead of reading as no baseline.
+pub fn archive_baseline(root: &Path, record: bool) -> Result<ArchiveBaselineDoc, String> {
+    let sources = archive_sources(root)?;
+    let mut material = String::new();
+    for (source, hash) in &sources {
+        material.push_str(&format!("{source} {hash}\n"));
+    }
+    let archive_fingerprint = crate::sync_bundle::sha256_hex(material.as_bytes());
+    let environment_fingerprint = environment_fingerprint();
+
+    if record {
+        let stored = serde_json::json!({
+            "archive_fingerprint": archive_fingerprint,
+            "environment_fingerprint": environment_fingerprint,
+            "sources": sources,
+        });
+        va_core::router::write_ai_text(
+            root,
+            "archive-baseline.json",
+            &serde_json::to_string_pretty(&stored).unwrap_or_default(),
+            va_core::router::AI_STATE_MAX_BYTES,
+        )?;
+        return Ok(ArchiveBaselineDoc {
+            status: "recorded".to_string(),
+            archive_fingerprint,
+            environment_fingerprint,
+            sources,
+            drifted_sources: Vec::new(),
+            next_action: "none".to_string(),
+            next_action_detail:
+                "archive baseline recorded; a canary is owed only when a later check states drift"
+                    .to_string(),
+        });
+    }
+
+    let raw = va_core::router::read_ai_text(
+        root,
+        "archive-baseline.json",
+        va_core::router::AI_STATE_MAX_BYTES,
+    )?;
+    let Some(raw) = raw else {
+        return Ok(ArchiveBaselineDoc {
+            status: "no_baseline".to_string(),
+            archive_fingerprint,
+            environment_fingerprint,
+            sources,
+            drifted_sources: Vec::new(),
+            next_action: "record_baseline".to_string(),
+            next_action_detail:
+                "no archive baseline is recorded, so drift cannot be judged; record one, then a canary is owed only on drift"
+                    .to_string(),
+        });
+    };
+    let stored: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        format!(".ai/archive-baseline.json is unreadable ({e}); refusing instead of reading it as no baseline")
+    })?;
+    let stored_sources = stored
+        .get("sources")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| ".ai/archive-baseline.json states no sources map; refusing".to_string())?;
+    let mut drifted_sources: Vec<String> = Vec::new();
+    for (source, hash) in &sources {
+        let before = stored_sources
+            .get(source)
+            .and_then(|v| v.as_str())
+            .unwrap_or("absent");
+        if before != hash {
+            drifted_sources.push(source.clone());
+        }
+    }
+    let env_drift = stored
+        .get("environment_fingerprint")
+        .and_then(|v| v.as_str())
+        != Some(environment_fingerprint.as_str());
+    if env_drift {
+        drifted_sources.push("environment".to_string());
+    }
+    if drifted_sources.is_empty() {
+        Ok(ArchiveBaselineDoc {
+            status: "no_drift".to_string(),
+            archive_fingerprint,
+            environment_fingerprint,
+            sources,
+            drifted_sources,
+            next_action: "none".to_string(),
+            next_action_detail:
+                "archive and environment match the recorded baseline; no canary is owed".to_string(),
+        })
+    } else {
+        Ok(ArchiveBaselineDoc {
+            status: "drift".to_string(),
+            archive_fingerprint,
+            environment_fingerprint,
+            sources,
+            next_action_detail: format!(
+                "drift in {}; run the canary eval against the archive baseline, then record the new baseline",
+                drifted_sources.join(", ")
+            ),
+            drifted_sources,
+            next_action: "run_canary".to_string(),
+        })
+    }
+}
+
+pub fn render_archive_baseline_text(doc: &ArchiveBaselineDoc) -> String {
+    let mut out = format!(
+        "archive-baseline: {} (archive {}, environment {})\n",
+        doc.status,
+        &doc.archive_fingerprint[..12.min(doc.archive_fingerprint.len())],
+        &doc.environment_fingerprint[..12.min(doc.environment_fingerprint.len())]
+    );
+    for (source, hash) in &doc.sources {
+        out.push_str(&format!("- {source}: {}\n", &hash[..12.min(hash.len())]));
+    }
+    if !doc.drifted_sources.is_empty() {
+        out.push_str(&format!("drifted: {}\n", doc.drifted_sources.join(", ")));
+    }
+    out.push_str(&format!(
+        "next_action: {} — {}\n",
+        doc.next_action, doc.next_action_detail
+    ));
+    out
 }
