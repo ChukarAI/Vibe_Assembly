@@ -1604,8 +1604,9 @@ fn init_next_command_binds_the_stated_root() {
     let (code, stdout, stderr) = run_cli_full(&here, &["--root", "../b", "init", "demo"]);
     assert_eq!(code, 0, "{stdout} {stderr}");
     assert!(there.join("demo/.ai").is_dir());
+    let sep = if cfg!(windows) { "\\" } else { "/" };
     assert!(
-        stdout.contains("cd \"../b/demo\" && vibe-assembly doctor"),
+        stdout.contains(&format!("cd \"..{sep}b{sep}demo\" && vibe-assembly doctor")),
         "{stdout}"
     );
     assert!(!stdout.contains("`cd demo &&"), "{stdout}");
@@ -1614,8 +1615,11 @@ fn init_next_command_binds_the_stated_root() {
     let (code, stdout, stderr) =
         run_cli_full(&here, &["--root", "../b", "init", "demo2", "--json"]);
     assert_eq!(code, 0, "{stdout} {stderr}");
+    let json_sep = if cfg!(windows) { "\\\\" } else { "/" };
     assert!(
-        stdout.contains("cd \\\"../b/demo2\\\" && vibe-assembly doctor"),
+        stdout.contains(&format!(
+            "cd \\\"..{json_sep}b{json_sep}demo2\\\" && vibe-assembly doctor"
+        )),
         "{stdout}"
     );
 
@@ -1625,7 +1629,7 @@ fn init_next_command_binds_the_stated_root() {
     assert_eq!(code, 0, "{stdout} {stderr}");
     assert!(inplace.join(".ai").is_dir());
     assert!(
-        stdout.contains("cd \"../c\" && vibe-assembly doctor"),
+        stdout.contains(&format!("cd \"..{sep}c\" && vibe-assembly doctor")),
         "{stdout}"
     );
 
@@ -1633,7 +1637,10 @@ fn init_next_command_binds_the_stated_root() {
     // entering the stated target, not the bare name.
     let (code, _, stderr) = run_cli_full(&here, &["--root", "../b", "init", "demo"]);
     assert_eq!(code, 1, "{stderr}");
-    assert!(stderr.contains("cd \"../b/demo\""), "{stderr}");
+    assert!(
+        stderr.contains(&format!("cd \"..{sep}b{sep}demo\"")),
+        "{stderr}"
+    );
     assert!(!stderr.contains("`cd demo`"), "{stderr}");
 
     // The plain shape and a root naming the cwd keep the
@@ -2564,7 +2571,14 @@ fn harness_inspect_refuses_unreadable_or_incoherent_experience() {
     // beside a pristine base; the canonical store alone
     // lists again once the stated copy is gone.
     std::fs::write(base.join(".ai/EXPERIENCE.md"), honest).unwrap();
-    for rel in ["EXPERIENCE.md", ".ai/experience.md"] {
+    // On a case-insensitive filesystem the lowercase name is
+    // the canonical file itself, not a stated copy beside it.
+    let stated: &[&str] = if cfg!(windows) {
+        &["EXPERIENCE.md"]
+    } else {
+        &["EXPERIENCE.md", ".ai/experience.md"]
+    };
+    for rel in stated.iter().copied() {
         std::fs::write(base.join(rel), honest).unwrap();
         for args in [
             vec!["harness", "inspect", "--json"],
