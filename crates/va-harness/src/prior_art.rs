@@ -1110,7 +1110,15 @@ mod tests {
             "known_bugs.md",
             "known-bugs.md",
         ] {
-            if cfg!(windows) && stated.eq_ignore_ascii_case(".ai/decisions.md") {
+            // On a case-insensitive filesystem a case-variant
+            // of any canonical source is that source itself,
+            // whether or not the canonical file already
+            // exists, so it binds instead of refusing.
+            if cfg!(windows)
+                && [".ai/decisions.md", ".ai/changelog.md", ".ai/known_bugs.md"]
+                    .iter()
+                    .any(|canonical| stated.eq_ignore_ascii_case(canonical))
+            {
                 continue;
             }
             let path = root.join(stated);
@@ -1135,13 +1143,17 @@ mod tests {
         // named instead of empty_archive, and record
         // creates no baseline beside it.
         let root = temp_root("source-misplaced-none");
-        std::fs::write(root.join(".ai/Decisions.md"), "## frobnicator\n").unwrap();
+        // A backup name, not a case-variant: on a
+        // case-insensitive filesystem `.ai/Decisions.md`
+        // beside no canonical archive is the canonical
+        // decisions file itself and binds.
+        std::fs::write(root.join(".ai/decisions.md.bak"), "## frobnicator\n").unwrap();
         assert!(prior_art(&root, "frobnicator widget")
             .unwrap_err()
-            .contains(".ai/Decisions.md"));
+            .contains(".ai/decisions.md.bak"));
         assert!(archive_baseline(&root, true)
             .unwrap_err()
-            .contains(".ai/Decisions.md"));
+            .contains(".ai/decisions.md.bak"));
         assert!(!root.join(".ai/archive-baseline.json").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
