@@ -398,6 +398,14 @@ fn archive_sources(root: &Path) -> Result<std::collections::BTreeMap<String, Str
     // record that cannot bind would record a baseline the
     // archive never stated (ADR-432).
     refuse_misplaced_archive_source_files(root)?;
+    // Fingerprinting an incident store or a lesson file
+    // that cannot state itself coherently would record
+    // it as the eval baseline and then certify no_drift
+    // beside the prior-art gate refusing the same store
+    // by name (ADR-440), so both coherent loads bind
+    // before any source hash is taken.
+    crate::incident::load_incidents(root)?;
+    ExperienceStore::load_checked(root)?;
     let mut sources = std::collections::BTreeMap::new();
     for (source, name) in ARCHIVE_SOURCES {
         let raw = va_core::router::read_ai_text(root, name, va_core::router::AI_STATE_MAX_BYTES)?;
@@ -1182,6 +1190,61 @@ mod tests {
         let doc = archive_baseline(&root, false).unwrap();
         assert_eq!(doc.status, "drift", "{doc:?}");
         assert_eq!(doc.drifted_sources, vec!["environment".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn incoherent_archive_source_refuses_instead_of_baseline_no_drift() {
+        // ADR-440: the baseline fingerprint judged the raw
+        // archive bytes alone, so an incident store or a
+        // lesson file that cannot state itself coherently
+        // recorded as the eval baseline and then certified
+        // no_drift, beside the prior-art gate refusing the
+        // same store by name. Check and record alike refuse
+        // the incoherent source, the recorded baseline
+        // survives untouched, and the coherent archive
+        // still binds at no_drift.
+        let root = temp_root("source-incoherent");
+        std::fs::write(root.join(".ai/decisions.md"), "# Decisions\n").unwrap();
+        assert_eq!(archive_baseline(&root, true).unwrap().status, "recorded");
+        let baseline_path = root.join(".ai/archive-baseline.json");
+        let coherent_baseline = std::fs::read_to_string(&baseline_path).unwrap();
+        assert_eq!(archive_baseline(&root, false).unwrap().status, "no_drift");
+
+        std::fs::write(
+            root.join(".ai/INCIDENTS.md"),
+            "# INCIDENTS\n\n### 2026-02-31 - dup-sig\n- **Symptom:** first symptom stated\n- **Symptom:** second symptom wins\n- **Severity:** high\n- **Root cause:** cause stated\n- **Verified fix:** fix stated\n- **Regression guard:** guard stated\n\n### 2026-12-25 - dup-sig\n- **Symptom:** other symptom\n- **Root cause:** cause stated\n- **Verified fix:** fix stated\n- **Regression guard:** guard stated\n",
+        )
+        .unwrap();
+        for record in [false, true] {
+            let err = archive_baseline(&root, record).unwrap_err();
+            assert!(err.contains(".ai/INCIDENTS.md"), "{err}");
+            assert!(err.contains("dup-sig"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&baseline_path).unwrap(),
+            coherent_baseline
+        );
+        std::fs::remove_file(root.join(".ai/INCIDENTS.md")).unwrap();
+        assert_eq!(archive_baseline(&root, false).unwrap().status, "no_drift");
+
+        std::fs::write(
+            root.join(".ai/EXPERIENCE.md"),
+            "# EXPERIENCE\n\n### 2026-02-31 - rust / harness\n- **Signature:** `sig-one`\n- **Candidate:** invariant\n- **Lesson:** first lesson stated\n- **Lesson:** second lesson wins\n- **Rationale:** rationale stated\n",
+        )
+        .unwrap();
+        for record in [false, true] {
+            let err = archive_baseline(&root, record).unwrap_err();
+            assert!(err.contains(".ai/EXPERIENCE.md"), "{err}");
+            assert!(err.contains("incoherent"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&baseline_path).unwrap(),
+            coherent_baseline
+        );
+        std::fs::remove_file(root.join(".ai/EXPERIENCE.md")).unwrap();
+        assert_eq!(archive_baseline(&root, false).unwrap().status, "no_drift");
         let _ = std::fs::remove_dir_all(&root);
     }
 

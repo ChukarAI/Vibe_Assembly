@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1613 tests in the workspace (1611 passing locally; the 2
+**Current status:** 1614 tests in the workspace (1612 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1209,7 +1209,11 @@ source and stays unjudged. A recorded baseline that cannot state
 itself coherently (an archive fingerprint that does not match its
 own stated sources, a field or source no reader binds, a missing
 or non-string source hash, a repeated key) refuses by name
-instead of certifying no drift (ADR-433).
+instead of certifying no drift (ADR-433). An incident store or
+lesson file that cannot state itself coherently refuses by name
+on the baseline check and record instead of recording as the
+eval baseline or certifying no drift beside the prior-art gate
+refusing the same store (ADR-440).
 
 **`next_action` vocabulary.** Every agent surface names its next move
 the same way: a `next_action` value to switch on plus a
@@ -1325,7 +1329,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1613 tests (1611 passing locally; 2 pre-existing sandbox
+Current workspace: **1614 tests (1612 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

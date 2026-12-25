@@ -1963,7 +1963,9 @@ pub enum AgentCommand {
     /// stated archive source that cannot bind (ADR-432),
     /// and a recorded baseline that cannot state itself
     /// coherently refuses instead of certifying no drift
-    /// (ADR-433).
+    /// (ADR-433), as does an incident store or lesson
+    /// file that cannot state itself coherently instead
+    /// of recording or certifying no drift (ADR-440).
     ArchiveBaseline {
         /// Record the current archive as the baseline
         #[arg(long)]
