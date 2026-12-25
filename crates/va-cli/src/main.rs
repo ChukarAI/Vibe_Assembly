@@ -661,7 +661,10 @@ enum ComputerUseCommand {
     /// the focused window must match the plan target and the
     /// allowlist, sensitive (password/payment) targets take over
     /// with zero execution, a status indicator is written to
-    /// `.ai/computer_use_live.json` while live, and creating the
+    /// `.ai/computer_use_live.json` while live (a stated indicator
+    /// or audit copy at the root or under a hyphen, case-variant,
+    /// or backup name refuses by name instead of going stale),
+    /// and creating the
     /// stop file (default `.ai/computer_use_stop`) halts the batch
     /// between actions, and a stated stop at the root or under a
     /// hyphen, case-variant, suffixed, or backup name refuses by

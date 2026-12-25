@@ -423,6 +423,39 @@ pub fn run_live_batch(
             return Err(ComputerUseError::PolicyDenied(error));
         }
     }
+    // ADR-428: a stated live indicator or audit log that
+    // cannot bind where it sits refuses by name before
+    // any driver call, beside coherent canonical
+    // receipts and beside none alike: running would
+    // leave the stated copy claiming `live` after the
+    // batch stopped, or holding an audit trail missing
+    // the actions just receipted, read as the whole.
+    if let Some(indicator_path) = &enable.indicator_path {
+        if let Some(error) = misplaced_stated_file_error(
+            indicator_path,
+            "computer_use_live.json",
+            &["computer_use_live.json", "computer-use-live.json"],
+            "live-indicator",
+            "the indicator is `.ai/computer_use_live.json`; move the stated \
+             file there, or remove it",
+        ) {
+            aborted.store(true, Ordering::SeqCst);
+            return Err(ComputerUseError::PolicyDenied(error));
+        }
+    }
+    if let Some(audit_path) = &enable.audit_path {
+        if let Some(error) = misplaced_stated_file_error(
+            audit_path,
+            "computer_use_audit.jsonl",
+            &["computer_use_audit.jsonl", "computer-use-audit.jsonl"],
+            "audit-log",
+            "the audit log is `.ai/computer_use_audit.jsonl`; move the stated \
+             file there, or remove it",
+        ) {
+            aborted.store(true, Ordering::SeqCst);
+            return Err(ComputerUseError::PolicyDenied(error));
+        }
+    }
     let actual = driver.active_target();
     let bounds = driver.screen_bounds();
     let refuse = |reason: String| -> Result<LiveReport, ComputerUseError> {
@@ -570,7 +603,7 @@ pub fn run_live_batch(
                 while !done.load(Ordering::SeqCst) {
                     polls += 1;
                     if stop_file.exists()
-                        || (polls % 10 == 0 && misplaced_stop_error(stop_file).is_some())
+                        || (polls.is_multiple_of(10) && misplaced_stop_error(stop_file).is_some())
                     {
                         aborted.store(true, Ordering::SeqCst);
                         break;
@@ -2774,6 +2807,157 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.batch.executed, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_misplaced_indicator_or_audit_refuses_instead_of_stale_receipts() {
+        // ADR-428: a stated live indicator or audit log
+        // outside its canonical `.ai/` path used to read
+        // as no receipt at all, so a batch ran and wrote
+        // the canonical files while the stated copy kept
+        // claiming `live` after the batch stopped, or
+        // kept an audit trail missing the actions just
+        // receipted, and no surface named it.
+        let dir = std::env::temp_dir().join(format!(
+            "va-cu-receipts-misplaced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".ai")).unwrap();
+        let indicator = dir.join(".ai").join("computer_use_live.json");
+        let audit = dir.join(".ai").join("computer_use_audit.jsonl");
+        std::fs::write(&indicator, "{\"state\":\"stopped\"}").unwrap();
+        std::fs::write(&audit, "{\"action\":\"earlier\"}\n").unwrap();
+        let mut enable = enable(&["notepad"]);
+        enable.indicator_path = Some(indicator.clone());
+        enable.audit_path = Some(audit.clone());
+        std::fs::write(dir.join("notes.txt"), "stray").unwrap();
+        std::fs::write(dir.join(".ai").join("notes.txt"), "stray").unwrap();
+        for stated in [
+            "computer_use_live.json",
+            "computer-use-live.json",
+            ".ai/computer-use-live.json",
+            ".ai/Computer_Use_Live.JSON",
+            ".ai/computer_use_live.json.bak",
+            "computer_use_audit.jsonl",
+            "computer-use-audit.jsonl",
+            ".ai/computer-use-audit.jsonl",
+            ".ai/Computer_Use_Audit.JSONL",
+            ".ai/computer_use_audit.jsonl.bak",
+        ] {
+            std::fs::write(dir.join(stated), "{\"state\":\"live\"}").unwrap();
+            let mut driver = DryRunDriver::new(target("notepad", "notes"));
+            let aborted = AtomicBool::new(false);
+            let err = run_live_batch(
+                &mut driver,
+                &enable,
+                &target("notepad", "notes"),
+                &click(),
+                &aborted,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("`{stated}`")),
+                "{stated} -> {err}"
+            );
+            assert!(
+                driver.executed.is_empty() && driver.captures == 0,
+                "{stated}: zero execution, zero screenshots"
+            );
+            // The canonical receipts survive untouched:
+            // no indicator rewrite, no audit append.
+            assert_eq!(
+                std::fs::read_to_string(&indicator).unwrap(),
+                "{\"state\":\"stopped\"}",
+                "{stated}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&audit).unwrap(),
+                "{\"action\":\"earlier\"}\n",
+                "{stated}"
+            );
+            std::fs::remove_file(dir.join(stated)).unwrap();
+        }
+        // A folder wearing a misplaced name states a
+        // receipt too.
+        std::fs::create_dir(dir.join(".ai").join("computer-use-audit.jsonl")).unwrap();
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        let aborted = AtomicBool::new(false);
+        let err = run_live_batch(
+            &mut driver,
+            &enable,
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("`.ai/computer-use-audit.jsonl`"),
+            "{err}"
+        );
+        assert!(driver.executed.is_empty() && driver.captures == 0);
+        std::fs::remove_dir(dir.join(".ai").join("computer-use-audit.jsonl")).unwrap();
+        // Beside no canonical receipts, the stated copy
+        // is named instead of a fresh canonical pair
+        // silently starting beside it.
+        std::fs::remove_file(&indicator).unwrap();
+        std::fs::remove_file(&audit).unwrap();
+        std::fs::write(dir.join("computer_use_live.json"), "{\"state\":\"live\"}").unwrap();
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        let aborted = AtomicBool::new(false);
+        let err = run_live_batch(
+            &mut driver,
+            &enable,
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("`computer_use_live.json`"),
+            "{err}"
+        );
+        assert!(driver.executed.is_empty() && driver.captures == 0);
+        assert!(!indicator.exists() && !audit.exists());
+        std::fs::remove_file(dir.join("computer_use_live.json")).unwrap();
+        // Custom stated receipt paths keep their
+        // exact-path reading with no guessed variants,
+        // and the canonical pair alone still binds.
+        let mut custom = enable.clone();
+        custom.indicator_path = Some(dir.join("indicator.json"));
+        custom.audit_path = Some(dir.join("audit.jsonl"));
+        std::fs::write(dir.join("computer_use_live.json"), "{\"state\":\"live\"}").unwrap();
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        let aborted = AtomicBool::new(false);
+        let report = run_live_batch(
+            &mut driver,
+            &custom,
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.batch.executed, 1);
+        std::fs::remove_file(dir.join("computer_use_live.json")).unwrap();
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        let aborted = AtomicBool::new(false);
+        let report = run_live_batch(
+            &mut driver,
+            &enable,
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.batch.executed, 1);
+        assert!(std::fs::read_to_string(&indicator)
+            .unwrap()
+            .contains("\"stopped\""));
+        assert_eq!(std::fs::read_to_string(&audit).unwrap().lines().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

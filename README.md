@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1598 tests in the workspace (1596 passing locally; the 2
+**Current status:** 1604 tests in the workspace (1602 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -371,7 +371,11 @@ an unknown window, or a sensitive surface stops further input, and a
 failed before-screenshot stops the mutating action instead of
 executing it without its receipt. While live,
 `.ai/computer_use_live.json` states `live` (then `stopped`) and the
-batch refuses to start if that indicator cannot be written;
+batch refuses to start if that indicator cannot be written, or if a
+stated indicator or audit copy at the workspace root or under a
+hyphen, case-variant, or backup name cannot bind where it sits,
+instead of leaving that copy claiming `live` or missing the
+actions just receipted;
 creating `.ai/computer_use_stop` halts between
 actions, and a stated stop at the workspace root or under a
 hyphen, case-variant, suffixed, or backup name refuses by name
@@ -1255,7 +1259,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1598 tests (1596 passing locally; 2 pre-existing sandbox
+Current workspace: **1604 tests (1602 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
