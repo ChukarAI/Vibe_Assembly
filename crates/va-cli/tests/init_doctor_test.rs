@@ -181,6 +181,23 @@ fn diagnose_failure_is_visible_in_exit_code_and_json() {
     assert!(stdout.contains("\"exit_code\": 3"), "{stdout}");
     assert!(stdout.contains("\"diagnostics\": []"), "{stdout}");
 
+    // ADR-444: a failing command whose output pins nothing
+    // states that output in the JSON document; the bare
+    // verdict forced the reader to guess what failed.
+    let command = if cfg!(windows) {
+        "echo stated-boom & exit 3"
+    } else {
+        "echo stated-boom; exit 3"
+    };
+    let (code, stdout, _) = run_cli_full(&base, &["diagnose", "--json", "--command", command]);
+    assert_eq!(code, 1, "failing diagnose must exit 1: {stdout}");
+    assert!(stdout.contains("\"output\""), "{stdout}");
+    assert!(stdout.contains("stated-boom"), "{stdout}");
+    assert!(
+        stdout.contains("\"unpinned_error_diagnostics\": 0"),
+        "{stdout}"
+    );
+
     let (code, stdout, _) = run_cli_full(&base, &["diagnose", "--command", "exit 3"]);
     assert_eq!(code, 1, "human diagnose must exit 1: {stdout}");
     assert!(stdout.contains("non-zero exit code"), "{stdout}");

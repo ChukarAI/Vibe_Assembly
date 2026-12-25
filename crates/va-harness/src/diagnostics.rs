@@ -293,6 +293,11 @@ pub enum DiagnoseExit {
 pub struct DiagnoseOutcome {
     pub pinned: Vec<PinnedDiagnostic>,
     pub error_diagnostics: usize,
+    /// Error diagnostics that pinned no workspace block
+    /// (ADR-444): stated beside the pinned list so no
+    /// surface renders the pinned feedback as the whole
+    /// failure while an unpinned error's message vanishes.
+    pub unpinned_error_diagnostics: usize,
     pub failed: bool,
 }
 
@@ -319,9 +324,17 @@ impl DiagnosticPinpointer {
             DiagnoseExit::Ran(code) => code != Some(0),
             DiagnoseExit::NotRun => false,
         };
+        let pinned = Self::pin_diagnostics(repo_root, &raw);
+        let pinned_errors = pinned
+            .iter()
+            .filter(|d| {
+                d.level == "error" || d.level == "error: internal compiler error"
+            })
+            .count();
         DiagnoseOutcome {
-            pinned: Self::pin_diagnostics(repo_root, &raw),
+            pinned,
             error_diagnostics,
+            unpinned_error_diagnostics: error_diagnostics.saturating_sub(pinned_errors),
             failed: command_failed || error_diagnostics > 0,
         }
     }
@@ -758,6 +771,54 @@ mod tests {
             assert_eq!(outcome.error_diagnostics, 1);
             assert!(outcome.pinned.is_empty());
         }
+    }
+
+    #[test]
+    fn diagnose_outcome_states_unpinned_error_count_beside_pinned() {
+        // ADR-444: a pinned error beside an unpinned one used
+        // to state only the total, so every surface rendered
+        // the pinned feedback as the whole failure and the
+        // second error's message vanished.
+        let root =
+            std::env::temp_dir().join(format!("va-diag-unpinned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn real() -> u32 {\n    2\n}\n").unwrap();
+        let output = "error[E0425]: cannot find value `total`\n --> src/lib.rs:2:5\n\
+                      error[E0432]: unresolved import `foo`\n --> src/nope.rs:10:5\n\
+                      warning: unused variable\n --> src/lib.rs:1:1\n";
+        let outcome = DiagnosticPinpointer::diagnose_outcome(
+            &root,
+            output,
+            DiagnoseExit::Ran(Some(101)),
+        );
+        assert!(outcome.failed, "{outcome:?}");
+        assert_eq!(outcome.error_diagnostics, 2, "{outcome:?}");
+        assert_eq!(outcome.unpinned_error_diagnostics, 1, "{outcome:?}");
+        assert_eq!(
+            outcome
+                .pinned
+                .iter()
+                .filter(|d| d.level == "error")
+                .count(),
+            1,
+            "{outcome:?}"
+        );
+
+        // A plain failing command states no error diagnostic
+        // and no unpinned count; its output is the evidence
+        // the surfaces must state instead.
+        let plain = DiagnosticPinpointer::diagnose_outcome(
+            &root,
+            "stated-boom\n",
+            DiagnoseExit::Ran(Some(3)),
+        );
+        assert!(plain.failed, "{plain:?}");
+        assert_eq!(plain.error_diagnostics, 0);
+        assert_eq!(plain.unpinned_error_diagnostics, 0);
+        assert!(plain.pinned.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -4130,6 +4130,18 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         va_harness::diagnostics::OBSERVATION_MAX_BYTES,
                     )
                 )
+            } else if outcome.unpinned_error_diagnostics > 0 {
+                // ADR-444: pinned feedback beside unpinned
+                // errors is not the whole failure; state the
+                // unpinned count and the bounded output.
+                format!(
+                    "{feedback}\n{} error diagnostic(s) pinned no workspace block. Output:\n{}",
+                    outcome.unpinned_error_diagnostics,
+                    va_harness::diagnostics::truncate_observation(
+                        &output_text,
+                        va_harness::diagnostics::OBSERVATION_MAX_BYTES,
+                    )
+                )
             } else {
                 feedback
             };

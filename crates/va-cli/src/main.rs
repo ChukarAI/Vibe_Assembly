@@ -4632,6 +4632,7 @@ fn run_diagnose(root: &Path, command: Option<&str>, json: bool) -> ExitCode {
             "command": cmd,
             "exit_code": exit_code,
             "error_diagnostics": outcome.error_diagnostics,
+            "unpinned_error_diagnostics": outcome.unpinned_error_diagnostics,
             "diagnostics": pinned,
         });
         if outcome.failed {
@@ -4639,6 +4640,19 @@ fn run_diagnose(root: &Path, command: Option<&str>, json: bool) -> ExitCode {
             payload["next_action_detail"] = serde_json::json!(
                 "fix the diagnostics above (or the command, when exit_code is non-zero with none pinned), then rerun diagnose"
             );
+            // ADR-444: a failure that pinned nothing, or
+            // pinned only some of its errors, states the
+            // bounded command output; the bare verdict
+            // forced the reader to guess what failed, the
+            // exact guess the MCP surface already refuses.
+            if pinned.is_empty() || outcome.unpinned_error_diagnostics > 0 {
+                payload["output"] = serde_json::json!(
+                    va_harness::diagnostics::truncate_observation(
+                        &combined,
+                        va_harness::diagnostics::OBSERVATION_MAX_BYTES,
+                    )
+                );
+            }
         }
         match serde_json::to_string_pretty(&payload) {
             Ok(s) => {
@@ -4690,6 +4704,22 @@ fn run_diagnose(root: &Path, command: Option<&str>, json: bool) -> ExitCode {
             }
             let feedback = va_harness::diagnostics::PinnedDiagnostic::format_feedback(pinned);
             println!("{feedback}");
+            // ADR-444: unpinned errors beside pinned ones
+            // state themselves and the bounded output, so
+            // the pinned list never reads as the whole
+            // failure.
+            if outcome.unpinned_error_diagnostics > 0 {
+                println!(
+                    "   {}⚠ {} error diagnostic(s) pinned no workspace block. Output:{}\n{}",
+                    p.yellow,
+                    outcome.unpinned_error_diagnostics,
+                    p.reset,
+                    va_harness::diagnostics::truncate_observation(
+                        &combined,
+                        va_harness::diagnostics::OBSERVATION_MAX_BYTES,
+                    )
+                );
+            }
         }
         println!();
         if outcome.failed {
