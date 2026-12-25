@@ -1809,3 +1809,75 @@ fn a_root_stated_twice_across_placements_refuses_instead_of_dropping_one() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn invalid_plan_and_chat_ids_name_fix_arguments_not_inspect() {
+    // ADR-466: a stated run id that cannot bind answered
+    // invalid_run_id with next_action fix_arguments, but the
+    // plan and chat twins stated the same class as a missing
+    // record to inspect: plan-status, plan-run, and
+    // plan-cancel answered plan_not_found / inspect for an
+    // empty or traversal plan id, and chat show answered
+    // inspect at exit 1 for an empty or traversal
+    // conversation id, while the MCP chat twin already
+    // answered invalid_params. A cold agent switching on
+    // next_action was sent to inspect a registry for an id
+    // no registry can hold. Invalid stated ids now refuse
+    // as fix_arguments before any registry state is read; a
+    // well-formed id with no record stays inspect.
+    let (base, root) = fresh_workspace("invalid-ids");
+    for args in [
+        vec!["agent", "plan-status", "../../etc", "--json"],
+        vec!["agent", "plan-status", "", "--json"],
+        vec!["agent", "plan-run", "a/b", "--json"],
+        vec!["agent", "plan-cancel", "..", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&root, &args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        let doc = json_of(&stdout);
+        assert_eq!(doc["error"]["code"], "invalid_plan_id", "{args:?}: {stdout}");
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["next_action_detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("plan-<hex>")),
+            "{args:?}: {stdout}"
+        );
+    }
+    for id in ["../../etc", "", "a b"] {
+        let (code, stdout, stderr) = run_cli_full(&root, &["chat", "show", id, "--json"]);
+        assert_eq!(code, 2, "chat show {id:?}: {stdout} {stderr}");
+        let doc = json_of(&stdout);
+        assert_eq!(doc["next_action"], "fix_arguments", "{stdout}");
+        assert!(
+            doc["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("invalid conversation id") && e.contains("chat list")),
+            "{stdout}"
+        );
+        for args in [
+            vec!["chat", "handoff", id],
+            vec!["chat", "--continue", id],
+        ] {
+            let (code, stdout, stderr) = run_cli_full(&root, &args);
+            assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+            assert!(
+                stderr.contains("invalid conversation id") && stderr.contains("chat list"),
+                "{args:?}: {stderr}"
+            );
+        }
+    }
+    // Survivors: a well-formed id with no record stays a
+    // missing record to inspect, on both surfaces.
+    let (code, stdout, stderr) =
+        run_cli_full(&root, &["agent", "plan-status", "plan-0123456789abcdef", "--json"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc = json_of(&stdout);
+    assert_eq!(doc["error"]["code"], "plan_not_found", "{stdout}");
+    assert_eq!(doc["next_action"], "inspect", "{stdout}");
+    let (code, stdout, stderr) =
+        run_cli_full(&root, &["chat", "show", "chat-0123456789abcdef", "--json"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert_eq!(json_of(&stdout)["next_action"], "inspect", "{stdout}");
+    let _ = std::fs::remove_dir_all(&base);
+}

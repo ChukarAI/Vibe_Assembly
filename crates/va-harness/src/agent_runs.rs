@@ -417,6 +417,19 @@ pub fn invalid_run_id_error(id: &str) -> AgentError {
     )
 }
 
+/// The structured refusal for a plan id [`valid_run_id`]
+/// rejects (ADR-466): the plan twin of
+/// [`invalid_run_id_error`], so an empty or traversal plan
+/// id names `fix_arguments` through its `invalid_` code
+/// instead of reading as a missing plan to inspect.
+pub fn invalid_plan_id_error(id: &str) -> AgentError {
+    AgentError::new(
+        "invalid_plan_id",
+        format!("invalid plan id `{id}`"),
+        "pass a plan id of 1..=80 letters, digits, `-` or `_` from `agent plan-create` (plan-<hex>)",
+    )
+}
+
 pub fn runs_dir(root: &Path) -> PathBuf {
     root.join(".ai").join(AGENT_RUNS_DIR)
 }
@@ -2621,11 +2634,7 @@ pub fn acquire_plan_lock(root: &Path, plan_id: &str) -> Result<FileLockGuard, Ag
     // the id is validated here too — a traversal plan id must not
     // write a lock outside the registry.
     if !valid_run_id(plan_id) {
-        return Err(AgentError::new(
-            "plan_not_found",
-            format!("no plan `{plan_id}`"),
-            "pass the plan id from `agent plan-create` (plan-<hex>)",
-        ));
+        return Err(invalid_plan_id_error(plan_id));
     }
     let path = plan_lock_path(root, plan_id);
     acquire_lock_file(root, &path, plan_id, "plan", 0, "plan_busy", &|id| {

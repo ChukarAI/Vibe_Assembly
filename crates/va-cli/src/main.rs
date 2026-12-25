@@ -27,7 +27,8 @@ use va_core::runtime::detect_system_specs;
 use va_core::state::Workspace;
 use va_harness::chat_store::{
     append_message, create_conversation, list_conversations, load_conversation,
-    new_conversation_id, ChatMessage, ChatRole, Conversation, HANDOFF_MAX_BYTES,
+    new_conversation_id, valid_conversation_id, ChatMessage, ChatRole, Conversation,
+    HANDOFF_MAX_BYTES,
 };
 use va_harness::computer_use::{
     parse_actions_value, parse_target_value, AppApprovalMode, ComputerAction, ComputerUseRunner,
@@ -876,6 +877,16 @@ fn refuse(json: bool, code: u8, message: &str) -> ExitCode {
         eprintln!("❌ {message}");
     }
     ExitCode::from(code)
+}
+
+/// ADR-466: a stated conversation id that cannot bind is
+/// a stated argument the caller can correct, like an
+/// invalid run or plan id, not a missing conversation to
+/// inspect. The remedy names where real ids are listed.
+fn invalid_conversation_id_refusal(id: &str) -> String {
+    format!(
+        "invalid conversation id `{id}`; pass an id of 1..=80 letters, digits, `-` or `_` from `chat list`"
+    )
 }
 
 /// ADR-347: a stated flag with an empty value refuses
@@ -1761,6 +1772,11 @@ fn real_main() -> ExitCode {
                     );
                 }
                 return run_chat_action(&root, action, cli.json);
+            }
+            if let Some(id) = continue_id {
+                if !valid_conversation_id(id) {
+                    return refuse(false, 2, &invalid_conversation_id_refusal(id));
+                }
             }
             let language = match lang.as_deref().unwrap_or("auto").parse::<LanguageLens>() {
                 Ok(l) => l,
@@ -4163,6 +4179,9 @@ fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitC
                 ExitCode::from(1)
             }
         }
+        ChatAction::Show { id, json } if !valid_conversation_id(id) => {
+            refuse(global_json || *json, 2, &invalid_conversation_id_refusal(id))
+        }
         ChatAction::Show { id, json } => match load_conversation(root, id) {
             Ok(conversation) => {
                 if global_json || *json {
@@ -4200,6 +4219,9 @@ fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitC
             2,
             "--max-bytes must be at least 1; a zero bound would print an empty handoff",
         ),
+        ChatAction::Handoff { id, .. } if !valid_conversation_id(id) => {
+            refuse(false, 2, &invalid_conversation_id_refusal(id))
+        }
         ChatAction::Handoff { id, max_bytes } => match load_conversation(root, id) {
             Ok(conversation) => {
                 // Task text only, so it pipes into `prompt`.

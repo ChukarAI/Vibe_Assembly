@@ -33,7 +33,8 @@ use crate::agent_run::{
     AgentRunPreview, AgentRunRequest,
 };
 use crate::agent_runs::{
-    acquire_plan_lock, append_event, misplaced_plan_files, now_ms, read_registry_file,
+    acquire_plan_lock, append_event, invalid_plan_id_error, misplaced_plan_files, now_ms,
+    read_registry_file,
     refuse_symlinked_registry_dirs, runs_dir, RegistryReadError, RUN_RECORD_MAX_BYTES,
 };
 use crate::session::Session;
@@ -631,11 +632,7 @@ fn misplaced_plan_copies(root: &Path, plan_id: &str) -> Vec<String> {
 /// containing a path separator is rejected rather than read.
 pub fn load_plan(root: &Path, plan_id: &str) -> Result<PlanRecord, AgentError> {
     if !crate::agent_runs::valid_run_id(plan_id) {
-        return Err(AgentError::new(
-            "plan_not_found",
-            format!("no plan `{plan_id}`"),
-            "pass the plan id from `agent plan-create` (plan-<hex>)",
-        ));
+        return Err(invalid_plan_id_error(plan_id));
     }
     // ADR-420: a stated copy of this plan that cannot bind
     // where it sits refuses by name, beside an absent
@@ -1651,7 +1648,7 @@ mod tests {
         let root = temp_root();
         assert_eq!(
             load_plan(&root, "../secret").unwrap_err().code,
-            "plan_not_found"
+            "invalid_plan_id"
         );
         std::fs::remove_dir_all(&root).ok();
     }
