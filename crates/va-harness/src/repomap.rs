@@ -1039,7 +1039,10 @@ fn rounded6(value: f64) -> f64 {
 /// Word segments of a symbol name or path for query matching:
 /// split on non-alphanumerics and camelCase transitions,
 /// lowercased. Segment equality (never substring) keeps a
-/// query word like `the` from matching inside `other`.
+/// query word like `the` from matching inside `other`;
+/// equality is judged on `orient_stem` forms, so a stranger's
+/// morphological variant (`routing`, `taxes`, `verifying`)
+/// binds the segment it names (`router`, `tax`, `verify`).
 pub(crate) fn orient_segments(text: &str) -> BTreeSet<String> {
     let mut segments = BTreeSet::new();
     let mut current = String::new();
@@ -1065,6 +1068,58 @@ pub(crate) fn orient_segments(text: &str) -> BTreeSet<String> {
         segments.insert(current.to_lowercase());
     }
     segments
+}
+
+/// Deterministic light stem for orient/prior-art matching
+/// (ADR-439): the same suffix rules on query tokens and on
+/// path/symbol/archive segments, so equality survives the
+/// morphological variants a cold agent actually writes.
+/// Measured on the expanded corpus before this stem:
+/// precision 22/52, recall 22/26, with four tasks at
+/// confidence `none` revealing graph-rank padding instead
+/// of the named files. Rules are suffix-only and bounded;
+/// a stem is a match key, never shown as a symbol name.
+pub(crate) fn orient_stem(word: &str) -> String {
+    let mut stem = word.to_string();
+    if stem.len() <= 3 {
+        return stem;
+    }
+    if stem.len() > 4 && (stem.ends_with("ies") || stem.ends_with("ied")) {
+        stem.truncate(stem.len() - 3);
+        stem.push('y');
+        return stem;
+    }
+    if stem.len() > 6 && stem.ends_with("ing") {
+        stem.truncate(stem.len() - 3);
+        undouble(&mut stem);
+    } else if stem.len() > 5 && stem.ends_with("ed") {
+        stem.truncate(stem.len() - 2);
+        undouble(&mut stem);
+    } else if stem.len() > 6 && stem.ends_with("ion") {
+        stem.truncate(stem.len() - 3);
+    }
+    if stem.len() >= 6 && stem.ends_with("er") {
+        stem.truncate(stem.len() - 2);
+    }
+    if stem.len() > 4 && stem.ends_with("es") {
+        stem.truncate(stem.len() - 2);
+    } else if stem.len() >= 4 && stem.ends_with('s') && !stem.ends_with("ss") {
+        stem.truncate(stem.len() - 1);
+    }
+    if stem.len() > 4 && stem.ends_with('e') {
+        stem.truncate(stem.len() - 1);
+    }
+    stem
+}
+
+fn undouble(stem: &mut String) {
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 2
+        && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+        && !b"aeiou".contains(&bytes[bytes.len() - 1])
+    {
+        stem.truncate(stem.len() - 1);
+    }
 }
 
 impl RepoMap {
@@ -1184,7 +1239,8 @@ impl RepoMap {
         let degrees = symbol_degrees(&edges);
         let query_tokens: BTreeSet<String> = orient_segments(query)
             .into_iter()
-            .filter(|token| token.len() >= 4 && !ORIENT_STOPWORDS.contains(&token.as_str()))
+            .filter(|token| token.len() >= 3 && !ORIENT_STOPWORDS.contains(&token.as_str()))
+            .map(|token| orient_stem(&token))
             .collect();
         struct Ranked {
             entry: OrientEntry,
@@ -1199,7 +1255,10 @@ impl RepoMap {
                 continue;
             }
             let display = crate::display_rel_path(path);
-            let path_segments = orient_segments(&display);
+            let path_segments: BTreeSet<String> = orient_segments(&display)
+                .into_iter()
+                .map(|segment| orient_stem(&segment))
+                .collect();
             let path_tokens: BTreeSet<String> = query_tokens
                 .iter()
                 .filter(|token| path_segments.contains(*token))
@@ -1251,7 +1310,10 @@ impl RepoMap {
             } else {
                 for sym in &file.symbols {
                     let mentioned = task_mentions_symbol(query, &sym.name);
-                    let symbol_segments = orient_segments(&sym.name);
+                    let symbol_segments: BTreeSet<String> = orient_segments(&sym.name)
+                        .into_iter()
+                        .map(|segment| orient_stem(&segment))
+                        .collect();
                     let mut matched_tokens = path_tokens.clone();
                     matched_tokens.extend(
                         query_tokens
@@ -5964,15 +6026,19 @@ mod edge_tests {
 
     #[test]
     fn orient_matcher_fixture_corpus_precision_recall() {
-        // ADR-423, wave 338: fixture corpus of real-shaped
-        // tasks with known correct files. Precision/recall
-        // are measured over files revealed at step 0 inside a
-        // 4000-byte budget. Before the matcher (no stopwords,
-        // no strength, graph-rank padding to the budget) the
-        // same corpus measured precision 9/36 and recall 9/9
-        // on the shipped binary; the assertions below pin the
-        // after numbers exactly, so a matcher regression
-        // fails here instead of drifting silently.
+        // ADR-423, wave 338, expanded ADR-439 wave 354:
+        // fixture corpus of real-shaped tasks with known
+        // correct files across Rust, TypeScript, Python, and
+        // Go shapes, including the morphological variants
+        // and short tokens (tax, api, jwt, sql, css) a cold
+        // agent writes. Precision/recall are measured over
+        // files revealed at step 0 inside a 4000-byte budget.
+        // The original six tasks measured precision 9/36
+        // before the ADR-423 matcher and 9/10 after; the
+        // expanded twenty measured 22/52 and recall 22/26
+        // before the ADR-439 stem. Assertions pin the after
+        // numbers exactly, so a matcher regression fails
+        // here instead of drifting silently.
         let files: &[(&str, &str)] = &[
             ("src/router.rs", "pub fn route_request() { dispatch_model(); }\npub fn dispatch_model() { pick_endpoint(); }\npub fn pick_endpoint() {}\npub fn router_health() {}\n"),
             ("src/endpoint_pool.rs", "pub fn pick_endpoint() {}\npub fn pool_capacity() {}\npub fn endpoint_latency() {}\n"),
@@ -5990,6 +6056,14 @@ mod edge_tests {
             ("src/worker.rs", "pub fn worker_loop() { process_job(); }\npub fn process_job() {}\npub fn worker_status() {}\n"),
             ("src/model.rs", "pub fn model_weights() {}\npub fn load_model() {}\npub fn model_config() {}\n"),
             ("src/session.rs", "pub fn session_create() {}\npub fn session_expire() {}\npub fn session_token() {}\n"),
+            ("web/src/components/UserProfile.tsx", "export function UserProfileCard() { formatDisplayName(); }\nexport function formatDisplayName() {}\nexport class ProfileStore {}\n"),
+            ("web/src/api/client.ts", "export async function fetchUsers() { retryRequest(); }\nexport function retryRequest() {}\nexport interface ApiError {}\n"),
+            ("services/payments.py", "def process_payment():\n    refund_charge()\ndef refund_charge():\n    pass\nclass PaymentGateway:\n    pass\n"),
+            ("services/tax_engine.py", "def calculate_tax():\n    tax_rate_for_region()\ndef tax_rate_for_region():\n    pass\n"),
+            ("cmd/server/main.go", "func StartServer() { handleHealthCheck() }\nfunc handleHealthCheck() {}\n"),
+            ("internal/auth/jwt.go", "func VerifyJWT() { issueToken() }\nfunc issueToken() {}\n"),
+            ("src/sql_queries.rs", "pub fn build_sql_query() { escape_sql_literal(); }\npub fn escape_sql_literal() {}\n"),
+            ("src/css_theme.rs", "pub fn css_variables() { theme_tokens(); }\npub fn theme_tokens() {}\n"),
         ];
         let mut map = RepoMap::new(Path::new("/ws"));
         for (path, content) in files {
@@ -6011,6 +6085,35 @@ mod edge_tests {
                 &["src/queue.rs", "src/worker.rs"],
             ),
             ("how does search ranking work", &["src/search.rs"]),
+            (
+                "routing requests to endpoints",
+                &["src/router.rs", "src/endpoint_pool.rs"],
+            ),
+            ("invoices and taxes", &["src/billing.rs"]),
+            (
+                "verifying session tokens",
+                &["src/auth.rs", "src/session.rs"],
+            ),
+            ("evicting stale cache entries", &["src/cache.rs"]),
+            ("scheduling queued jobs", &["src/queue.rs", "src/worker.rs"]),
+            ("ranking search results", &["src/search.rs"]),
+            (
+                "user profile display name formatting",
+                &["web/src/components/UserProfile.tsx"],
+            ),
+            (
+                "fetching users from the api with retries",
+                &["web/src/api/client.ts"],
+            ),
+            (
+                "processing payments and refunding charges",
+                &["services/payments.py"],
+            ),
+            ("tax rates by region", &["services/tax_engine.py"]),
+            ("jwt verification", &["internal/auth/jwt.go"]),
+            ("sql query escaping", &["src/sql_queries.rs"]),
+            ("css theme variables", &["src/css_theme.rs"]),
+            ("health check handler", &["cmd/server/main.go"]),
         ];
         let (mut tp, mut fp, mut fn_) = (0usize, 0usize, 0usize);
         for (query, correct) in tasks {
@@ -6026,8 +6129,11 @@ mod edge_tests {
             fp += doc.files_revealed.len() - hits;
             fn_ += correct.len() - hits;
         }
-        // Measured after numbers, pinned exactly.
-        assert_eq!((tp, fp, fn_), (9, 1, 0));
+        // Measured after numbers, pinned exactly: precision
+        // 26/45, recall 26/26. The same expanded corpus
+        // before the stem measured precision 22/52 and
+        // recall 22/26, four tasks at confidence `none`.
+        assert_eq!((tp, fp, fn_), (26, 19, 0));
     }
 
     #[test]
@@ -6060,7 +6166,10 @@ mod edge_tests {
             "contract blocks spent the budget: {:?}",
             doc.files_revealed
         );
-        assert!(doc.files_revealed.contains(&"src/router.rs".to_string()), "{doc:?}");
+        assert!(
+            doc.files_revealed.contains(&"src/router.rs".to_string()),
+            "{doc:?}"
+        );
         assert!(
             !serde_json::to_string(&doc).unwrap().contains("-0.0"),
             "negative zero in orient document: {doc:?}"
@@ -6070,7 +6179,8 @@ mod edge_tests {
             .orient(&orient_request("active task contract", 4_000))
             .unwrap();
         assert!(
-            doc.files_revealed.contains(&".ai/active_task.md".to_string()),
+            doc.files_revealed
+                .contains(&".ai/active_task.md".to_string()),
             "named contract file must bind: {:?}",
             doc.files_revealed
         );

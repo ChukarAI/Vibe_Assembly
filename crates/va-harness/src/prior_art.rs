@@ -15,7 +15,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::experience::ExperienceStore;
-use crate::repomap::{orient_segments, ORIENT_STOPWORDS};
+use crate::repomap::{orient_segments, orient_stem, ORIENT_STOPWORDS};
 
 /// Query bound, the orient bound (ADR-425).
 pub const PRIOR_ART_MAX_QUERY_BYTES: usize = 4_096;
@@ -140,7 +140,8 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
     }
     let tokens: BTreeSet<String> = orient_segments(query)
         .into_iter()
-        .filter(|token| token.len() >= 4 && !ORIENT_STOPWORDS.contains(&token.as_str()))
+        .filter(|token| token.len() >= 3 && !ORIENT_STOPWORDS.contains(&token.as_str()))
+        .map(|token| orient_stem(&token))
         .collect();
     if tokens.is_empty() {
         return Err(
@@ -243,7 +244,10 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
     let mut token_df: BTreeMap<String, usize> = BTreeMap::new();
     let mut matched: Vec<(usize, BTreeSet<String>)> = Vec::new();
     for (index, doc) in docs.iter().enumerate() {
-        let segments = orient_segments(&doc.text);
+        let segments: BTreeSet<String> = orient_segments(&doc.text)
+            .into_iter()
+            .map(|segment| orient_stem(&segment))
+            .collect();
         let hits: BTreeSet<String> = tokens
             .iter()
             .filter(|token| segments.contains(*token))

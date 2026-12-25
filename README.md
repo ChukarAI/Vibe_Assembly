@@ -1120,8 +1120,12 @@ surfaces own them); they enter only when the query names their path
 (ADR-438). An empty repo answers `status: empty` with a detail
 saying no slice exists.
 
-**Matcher (ADR-423).** Question stopwords (`how`, `does`, `work`, ...)
-never seed matching; each entry states `match_strength`, the inverse
+**Matcher (ADR-423, stem ADR-439).** Question stopwords (`how`,
+`does`, `work`, ...) never seed matching; query tokens and
+path/symbol segments are compared on a deterministic light stem, so
+`routing` binds `router`, `taxes` binds `tax`, and short tokens
+(`tax`, `api`, `jwt`, `sql`, `css`) seed matching instead of being
+dropped. Each entry states `match_strength`, the inverse
 document frequency summed over its matched query tokens, so a rare
 token outweighs a common one. Every document states
 `match_confidence` (`high` | `low` | `none`) with its measured basis:
@@ -1131,9 +1135,12 @@ confidence widens the step chunk x2 automatically — capped by the
 remaining budget, stated as `widened_from_step_bytes` in the receipt —
 and admits graph-rank entries, so a vague query gets a wider slice
 instead of a confidently wrong narrow one. On the fixture corpus of
-six tasks with known correct files (4000-byte budget, step 0), file
-precision measured 9/36 before the matcher and 9/10 after, recall 9/9
-both times; the corpus test pins those counts exactly.
+twenty tasks with known correct files across Rust, TypeScript,
+Python, and Go shapes (4000-byte budget, step 0), file precision
+measured 22/52 and recall 22/26 before the stem (four tasks at
+confidence `none`) and precision 26/45 with recall 26/26 after; the
+corpus test pins those counts exactly. The original six tasks
+measured precision 9/36 before the ADR-423 matcher and 9/10 after.
 
 ```bash
 vibe-assembly-agent orient --query "how does routing work" --budget-bytes 20000 --json
