@@ -633,7 +633,9 @@ enum ComputerUseCommand {
     /// with zero execution, a status indicator is written to
     /// `.ai/computer_use_live.json` while live, and creating the
     /// stop file (default `.ai/computer_use_stop`) halts the batch
-    /// between actions. Coordinates are physical pixels (scale 1)
+    /// between actions, and a stated stop at the root or under a
+    /// hyphen, case-variant, suffixed, or backup name refuses by
+    /// name instead of reading as no stop. Coordinates are physical pixels (scale 1)
     /// validated against the real screen. Plan format as dry-run;
     /// `scale`/`bounds`/`policy` in the plan are refused here (the
     /// live flags and the real screen govern).

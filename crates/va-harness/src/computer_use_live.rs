@@ -42,7 +42,7 @@
 //! macOS have no live driver: construction fails closed with that
 //! stated, and dry-run remains available.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -249,6 +249,138 @@ impl DesktopDriver for FocusGuardDriver<'_> {
     }
 }
 
+/// A stated computer-use file that cannot bind where it
+/// sits (ADR-426): at the workspace root, or under a
+/// hyphen, case-variant, suffixed, or backup name inside
+/// `.ai/`, in the flat shapes a cold agent guesses first.
+/// The live boundary judged only the canonical path, so a
+/// stated emergency stop there read as no stop at all and
+/// the batch injected input beside it. Bounded per
+/// directory like the other stated-file scans; a missing
+/// or non-directory `.ai` states nothing inside it. Only
+/// the documented canonical name is judged: a custom
+/// stated path keeps its exact-path reading.
+fn misplaced_stated_file_error(
+    canonical: &Path,
+    expected_name: &str,
+    stems: &[&str],
+    label: &str,
+    advice: &str,
+) -> Option<String> {
+    const STATED_DIR_MAX_ENTRIES: usize = 8_192;
+    if canonical.file_name().and_then(|name| name.to_str()) != Some(expected_name) {
+        return None;
+    }
+    let parent = canonical.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    let parent_is_ai = parent.file_name().and_then(|name| name.to_str()) == Some(".ai");
+    let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
+    if parent_is_ai {
+        if let Some(root) = parent.parent() {
+            if !root.as_os_str().is_empty() {
+                dirs.push((root.to_path_buf(), false));
+            }
+        }
+    }
+    dirs.push((parent.to_path_buf(), true));
+    let mut unknown: Vec<String> = Vec::new();
+    for (dir, binding) in dirs {
+        if binding
+            && parent_is_ai
+            && !matches!(
+                std::fs::symlink_metadata(&dir),
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+            )
+        {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Some(format!(
+                    "cannot judge stated {label} files in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                ));
+            }
+        };
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > STATED_DIR_MAX_ENTRIES {
+                return Some(format!(
+                    "{} holds more than {STATED_DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as {label} state",
+                    dir.display()
+                ));
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    return Some(format!(
+                        "cannot judge stated {label} files in {}: {error}; \
+                         fix it or move it aside and retry",
+                        dir.display()
+                    ));
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if binding && name == expected_name {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            let cannot_bind = stems.iter().any(|stem| {
+                lower == *stem
+                    || lower.starts_with(&format!("{stem}."))
+                    || lower == format!("{stem}~")
+            });
+            if cannot_bind {
+                unknown.push(if binding && parent_is_ai {
+                    format!(".ai/{name}")
+                } else {
+                    name
+                });
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return None;
+    }
+    unknown.sort();
+    let shown = unknown
+        .iter()
+        .take(8)
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if unknown.len() > 8 {
+        format!(" and {} more", unknown.len() - 8)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{label} file(s) that cannot bind {shown}{more}; {advice}"
+    ))
+}
+
+/// The stated emergency stop that cannot bind, if any
+/// (ADR-426): refusing by name before any driver call is
+/// the halt the operator stated, with the file named
+/// instead of a batch that runs beside it.
+fn misplaced_stop_error(stop_file: &Path) -> Option<String> {
+    misplaced_stated_file_error(
+        stop_file,
+        "computer_use_stop",
+        &["computer_use_stop", "computer-use-stop"],
+        "emergency-stop",
+        "the stop file is `.ai/computer_use_stop`; rename the stated file \
+         there to halt, or remove it",
+    )
+}
+
 /// Run one live batch through the same runner/policy gates as
 /// dry-run, behind the explicit enable. See the module docs for
 /// the gate order; every refusal is zero-execution.
@@ -277,6 +409,19 @@ pub fn run_live_batch(
             "live computer-use needs a non-empty app allowlist (CLI: --allow-app <app>; MCP: allowed_apps); no app is implicitly allowed"
                 .to_string(),
         ));
+    }
+    // ADR-426: a stated emergency stop that cannot bind
+    // where it sits refuses by name before any driver
+    // call, beside an absent canonical stop and beside a
+    // present one alike: zero execution, zero
+    // screenshots, and the stated file named instead of
+    // a batch that injects input beside the operator's
+    // stop.
+    if let Some(stop_file) = &enable.stop_file {
+        if let Some(error) = misplaced_stop_error(stop_file) {
+            aborted.store(true, Ordering::SeqCst);
+            return Err(ComputerUseError::PolicyDenied(error));
+        }
     }
     let actual = driver.active_target();
     let bounds = driver.screen_bounds();
@@ -412,14 +557,21 @@ pub fn run_live_batch(
     indicator.armed = true;
 
     // Emergency stop: poll the stop file and trip the runner's
-    // kill-switch between actions.
+    // kill-switch between actions. ADR-426: a stated stop
+    // created mid-batch under a name that cannot bind trips
+    // the same switch on a slower scan cadence, so the halt
+    // the operator stated binds even when its name does not.
     let watcher_done = AtomicBool::new(false);
     let batch = std::thread::scope(|scope| {
         if let Some(stop_file) = &enable.stop_file {
             let done = &watcher_done;
             scope.spawn(move || {
+                let mut polls = 0usize;
                 while !done.load(Ordering::SeqCst) {
-                    if stop_file.exists() {
+                    polls += 1;
+                    if stop_file.exists()
+                        || (polls % 10 == 0 && misplaced_stop_error(stop_file).is_some())
+                    {
                         aborted.store(true, Ordering::SeqCst);
                         break;
                     }
@@ -461,12 +613,22 @@ pub fn run_live_batch(
         Some("needs_approval") => "needs_approval",
         _ => "allowed",
     };
+    // ADR-426: a stated stop that appeared mid-batch
+    // under a name that cannot bind is named in the
+    // report, never left as an unexplained abort or a
+    // silent no-stop beside a finished batch.
+    let mut reasons = Vec::new();
+    if let Some(stop_file) = &enable.stop_file {
+        if let Some(error) = misplaced_stop_error(stop_file) {
+            reasons.push(error);
+        }
+    }
     Ok(LiveReport {
         batch,
         actual_target: actual,
         bounds,
         verdict: verdict.to_string(),
-        reasons: Vec::new(),
+        reasons,
     })
 }
 
@@ -2497,6 +2659,124 @@ mod tests {
         assert_eq!(report.batch.stopped_reason.as_deref(), Some("aborted"));
         assert_eq!(report.batch.executed, 0);
         assert!(driver.executed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_misplaced_stop_file_refuses_instead_of_no_stop() {
+        // ADR-426: a stated emergency stop outside the
+        // canonical `.ai/computer_use_stop` path used to
+        // read as no stop at all, so a live batch injected
+        // input while the operator's stop sat at the root
+        // or under a hyphen, case-variant, suffixed, or
+        // backup name, and no surface named it.
+        let dir = std::env::temp_dir().join(format!(
+            "va-cu-stop-misplaced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".ai")).unwrap();
+        let mut enable = enable(&["notepad"]);
+        enable.stop_file = Some(dir.join(".ai").join("computer_use_stop"));
+        std::fs::write(dir.join("notes.txt"), "stray").unwrap();
+        std::fs::write(dir.join(".ai").join("notes.txt"), "stray").unwrap();
+        for stated in [
+            "computer_use_stop",
+            "computer-use-stop.txt",
+            ".ai/computer-use-stop",
+            ".ai/Computer_Use_Stop",
+            ".ai/computer_use_stop.txt",
+            ".ai/computer_use_stop.bak",
+        ] {
+            std::fs::write(dir.join(stated), "stop").unwrap();
+            let mut driver = DryRunDriver::new(target("notepad", "notes"));
+            let aborted = AtomicBool::new(false);
+            let err = run_live_batch(
+                &mut driver,
+                &enable,
+                &target("notepad", "notes"),
+                &click(),
+                &aborted,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("`{stated}`")),
+                "{stated} -> {err}"
+            );
+            assert!(
+                driver.executed.is_empty() && driver.captures == 0,
+                "{stated}: zero execution, zero screenshots"
+            );
+            std::fs::remove_file(dir.join(stated)).unwrap();
+        }
+        // Beside the canonical stop the stated copy is
+        // still named instead of silently riding the
+        // canonical abort.
+        std::fs::write(dir.join(".ai").join("computer_use_stop"), "stop").unwrap();
+        std::fs::write(dir.join("computer_use_stop"), "stop").unwrap();
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        let aborted = AtomicBool::new(false);
+        let err = run_live_batch(
+            &mut driver,
+            &enable,
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("`computer_use_stop`"), "{err}");
+        assert!(driver.executed.is_empty() && driver.captures == 0);
+        std::fs::remove_file(dir.join("computer_use_stop")).unwrap();
+        // The canonical stop alone still trips the
+        // kill-switch with zero execution.
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        let aborted = AtomicBool::new(false);
+        let report = run_live_batch(
+            &mut driver,
+            &enable,
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.batch.stopped_reason.as_deref(), Some("aborted"));
+        assert_eq!(report.batch.executed, 0);
+        std::fs::remove_file(dir.join(".ai").join("computer_use_stop")).unwrap();
+        // A folder wearing a misplaced name states a stop
+        // too, and a custom stated stop path keeps its
+        // exact-path reading with no guessed variants.
+        std::fs::create_dir(dir.join(".ai").join("computer-use-stop")).unwrap();
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        let aborted = AtomicBool::new(false);
+        let err = run_live_batch(
+            &mut driver,
+            &enable,
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("`.ai/computer-use-stop`"),
+            "{err}"
+        );
+        assert!(driver.executed.is_empty() && driver.captures == 0);
+        let mut custom = enable.clone();
+        custom.stop_file = Some(dir.join("STOP"));
+        let mut driver = DryRunDriver::new(target("notepad", "notes"));
+        let aborted = AtomicBool::new(false);
+        let report = run_live_batch(
+            &mut driver,
+            &custom,
+            &target("notepad", "notes"),
+            &click(),
+            &aborted,
+        )
+        .unwrap();
+        assert_eq!(report.batch.executed, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
