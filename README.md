@@ -48,11 +48,31 @@ as measured Boss bytes + measured coder bytes; tokens at bytes/4),
 never presented as measured usage; runs without recorded usage are
 excluded and counted. If a coder seat runs the exact Boss model,
 doctor and the summary warn that saving is minimal for that seat.
-Deterministic offline A/B (same task/workspace, Boss plan head + lean
-inventory vs direct-Boss task + full source contents, 8-file fixture):
-Boss prompt 2,550 B vs direct baseline 18,498 B measured bytes. That
-is a prompt-shape measurement on one fixture shape, not a claim about
-any real subscription bill.
+Deterministic offline A/B (ADR-437; same task and workspace per
+shape, measured bytes, pinned by test so this table cannot go stale
+silently). Assembly side: the exact first Boss planning round (Boss
+system prompt + assembled user prompt with plan head, lean inventory,
+rendered repomap, and session context) plus a canonical Boss plan
+reply. Direct side: the expensive seat doing the task itself in one
+turn (same system prompt, the task, and every source file's full
+contents framed by path) plus a canonical direct patch reply.
+Coder-seat bytes are excluded (the cheap seat; the savings meter
+reports them separately) and one planning round is measured, not a
+whole run:
+
+| Fixture shape | Boss prompt | Boss reply | Direct prompt | Direct reply |
+|---|---:|---:|---:|---:|
+| small: 3 files, 30 lines each | 3,826 B | 212 B | 2,656 B | 428 B |
+| medium: 8 files, 120 lines each | 4,295 B | 212 B | 19,441 B | 428 B |
+| large: 24 files, 50-290 lines | 5,796 B | 212 B | 76,373 B | 428 B |
+
+Honestly: on the tiny fixture Assembly's fixed Boss overhead loses
+(4,038 B vs 3,084 B expensive-seat total); at medium shape the
+expensive seat pays 4,507 B instead of 19,869 B, and at large shape
+6,008 B instead of 76,801 B. That is a prompt-shape measurement on
+synthetic fixtures, not a claim about any real subscription bill.
+Reproduce: `cargo test -p va-harness --lib
+boss_prompt_vs_direct_baseline_ab_measured -- --nocapture`.
 
 ### Execution modes
 
@@ -1155,7 +1175,7 @@ store that cannot state itself coherently (a duplicate signature or
 field, a stated line inside an entry that no reader binds, an
 impossible date) refuses by name on load, list, record, and prior-art
 instead of dropping stated lines or letting a repeated field win
-(ADR-434).
+(ADR-437).
 
 **Archive-as-baseline (ADR-429).** The archive is the eval baseline:
 `archive-baseline` fingerprints the five archive sources plus the

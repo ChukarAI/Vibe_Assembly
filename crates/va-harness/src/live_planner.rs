@@ -4845,11 +4845,8 @@ impl LiveRouterPlanner {
         } else {
             "Keep BLAST RADIUS must-consider files in one step when the cap allows; follow its ATOMIC SUGGESTION when present; never guess an ambiguous target.\n"
         };
-        let prompt = format!(
-            "{}\n{}{}{}{}{}WORKSPACE FILES (path, bytes, lines; no contents)\n{}\n\n\
-             REPOSITORY MAP (kind name block_hash lines)\n{}\n\n{}{}\
-             SESSION CONTEXT\n{}\n\n{}\n",
-            boss_plan_head(
+        let prompt = boss_plan_prompt(&BossPlanPromptParts {
+            head: boss_plan_head(
                 &self.task_text(),
                 max_targets,
                 max_files,
@@ -4857,20 +4854,20 @@ impl LiveRouterPlanner {
                 atomic_max_targets,
                 atomic_max_files,
             ),
-            completion_missing_section,
-            atomic_failure_section,
-            checkpoint_restore_section,
-            experience_section,
-            meter_section,
+            completion_missing_section: &completion_missing_section,
+            atomic_failure_section: &atomic_failure_section,
+            checkpoint_restore_section: &checkpoint_restore_section,
+            experience_section: &experience_section,
+            meter_section: &meter_section,
             // Lean inventory, no file heads (ADR-059).
-            self.workspace_inventory(session, InventoryEvidence::Lean),
-            self.repomap_rendered.as_deref().unwrap_or(""),
-            edge_section,
+            inventory: &self.workspace_inventory(session, InventoryEvidence::Lean),
+            repomap: self.repomap_rendered.as_deref().unwrap_or(""),
+            edge_section: &edge_section,
             blast_rule,
             // ADR-053: write prompts omit recorded abort thoughts.
-            surface.render_for_write_prompt(&working_set),
-            catalog_section,
-        );
+            session_context: &surface.render_for_write_prompt(&working_set),
+            catalog_section: &catalog_section,
+        });
 
         // ADR-058: the plan reply goes through the same
         // `complete_json` repair path as code/debug (and the
@@ -15620,6 +15617,45 @@ fn malformed_read_detail(value: &Value) -> String {
             Some(_) => "the read request's \"file\" was whitespace only".to_string(),
         },
     }
+}
+
+/// The assembled Boss plan user prompt (ADR-437): one
+/// assembly point, so the token A/B measurement renders the
+/// exact prompt a planning round sends instead of a
+/// re-typed approximation that can drift from it.
+struct BossPlanPromptParts<'a> {
+    head: String,
+    completion_missing_section: &'a str,
+    atomic_failure_section: &'a str,
+    checkpoint_restore_section: &'a str,
+    experience_section: &'a str,
+    meter_section: &'a str,
+    inventory: &'a str,
+    repomap: &'a str,
+    edge_section: &'a str,
+    blast_rule: &'a str,
+    session_context: &'a str,
+    catalog_section: &'a str,
+}
+
+fn boss_plan_prompt(parts: &BossPlanPromptParts<'_>) -> String {
+    format!(
+        "{}\n{}{}{}{}{}WORKSPACE FILES (path, bytes, lines; no contents)\n{}\n\n\
+         REPOSITORY MAP (kind name block_hash lines)\n{}\n\n{}{}\
+         SESSION CONTEXT\n{}\n\n{}\n",
+        parts.head,
+        parts.completion_missing_section,
+        parts.atomic_failure_section,
+        parts.checkpoint_restore_section,
+        parts.experience_section,
+        parts.meter_section,
+        parts.inventory,
+        parts.repomap,
+        parts.edge_section,
+        parts.blast_rule,
+        parts.session_context,
+        parts.catalog_section,
+    )
 }
 
 /// ADR-159: the Boss plan prompt's stable head — TASK, schema
@@ -27679,40 +27715,131 @@ mod tests {
 
     #[test]
     fn boss_prompt_vs_direct_baseline_ab_measured() {
-        // ADR-193 deterministic offline A/B, same task and
-        // workspace: Assembly Boss bytes (plan head + lean
-        // inventory) vs a direct-Boss baseline that must carry
-        // the task plus every source file's full contents to
-        // edit safely. Measured bytes, printed for the launch
-        // claim; the ratio bound is the regression pin.
-        let root = temp_root("boss-ab");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(root.join(".ai")).unwrap();
-        std::fs::write(root.join(".ai/active_task.md"), "add retry to fetch").unwrap();
-        let mut direct_bytes = "add retry to fetch".len();
-        for i in 0..8 {
-            let body = format!(
-                "pub fn module_{i}() -> u32 {{\n{}\n}}\n",
-                "    let value = 1;\n".repeat(120)
+        // ADR-437 deterministic offline A/B, same task and
+        // workspace per shape. Assembly side: the exact first
+        // Boss planning round a run sends — Boss system prompt
+        // plus the assembled user prompt (plan head, lean
+        // inventory, rendered repomap, session context,
+        // catalog) — plus a canonical Boss plan reply. Direct
+        // side: the expensive seat doing the task itself in
+        // one turn — the same system prompt, the task, and
+        // every source file's full contents framed by path —
+        // plus a canonical direct patch reply. Coder-seat
+        // bytes are excluded on the Assembly side (the cheap
+        // seat; the savings meter reports them separately),
+        // and one planning round is measured, not a whole
+        // run. Exact numbers are pinned and the README table
+        // must state them verbatim, so the launch claim
+        // cannot go stale silently the way the ADR-193
+        // head+inventory figure did (README said 2,550 B
+        // while the test printed 2,199 B, and both omitted
+        // the system prompt, repomap, and session context).
+        // Reproduce: cargo test -p va-harness --lib
+        // boss_prompt_vs_direct_baseline_ab_measured --
+        // --nocapture
+        let boss_reply = "{\"targets\":[{\"file\":\"src/module_0.rs\",\"block_hash\":\"0000\",\"instruction\":\"add bounded retry with backoff to fetch\"}],\"verify\":null,\"atomic\":null,\"parallel\":false,\"spec\":{\"success\":\"cargo test\",\"retry\":\"standard\"}}";
+        let direct_reply = "--- a/src/module_0.rs\n+++ b/src/module_0.rs\n@@\n pub fn module_0() -> u32 {\n-    let value = 1;\n+    let mut attempt = 0;\n+    loop {\n+        match fetch_once() {\n+            Ok(value) => return value,\n+            Err(_) if attempt < 3 => {\n+                attempt += 1;\n+                std::thread::sleep(std::time::Duration::from_millis(50 * attempt));\n+            }\n+            Err(_) => return 0,\n+        }\n+    }\n }\n";
+        // (shape, file line counts, pinned boss prompt,
+        // pinned direct prompt); completion pins below.
+        let shapes: &[(&str, &[usize], usize, usize)] = &[
+            ("small-3", &[30, 30, 30], 3_826, 2_656),
+            ("medium-8", &[120; 8], 4_295, 19_441),
+            (
+                "large-24",
+                &[
+                    50, 87, 124, 161, 198, 235, 272, 59, 96, 133, 170, 207, 244, 281, 68, 105, 142,
+                    179, 216, 253, 290, 77, 114, 151,
+                ],
+                5_796,
+                76_373,
+            ),
+        ];
+        let readme = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
+        )
+        .unwrap();
+        let commas = |n: usize| {
+            let digits = n.to_string();
+            let mut out = String::new();
+            for (i, ch) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i) % 3 == 0 {
+                    out.push(',');
+                }
+                out.push(ch);
+            }
+            out
+        };
+        for (shape, line_counts, pinned_boss, pinned_direct) in shapes {
+            let root = temp_root(&format!("boss-ab-{shape}"));
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::create_dir_all(root.join(".ai")).unwrap();
+            std::fs::write(root.join(".ai/active_task.md"), "add retry to fetch").unwrap();
+            let mut direct_user = String::from("TASK\nadd retry to fetch\n\n");
+            for (i, lines) in line_counts.iter().enumerate() {
+                let body = format!(
+                    "pub fn module_{i}() -> u32 {{\n{}}}\n",
+                    "    let value = 1;\n".repeat(*lines)
+                );
+                direct_user.push_str(&format!("FILE src/module_{i}.rs\n{body}\n"));
+                std::fs::write(root.join(format!("src/module_{i}.rs")), body).unwrap();
+            }
+            let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+            let session = Session::new();
+            planner.ensure_repomap();
+            let (surface, _) = session
+                .context_surface_with_budget(&planner.config.context)
+                .unwrap();
+            let working_set = planner.working_set(&session);
+            let edge_section = planner.boss_edge_section(&session);
+            let blast_rule = if edge_section.is_empty() {
+                ""
+            } else {
+                "Keep BLAST RADIUS must-consider files in one step when the cap allows; follow its ATOMIC SUGGESTION when present; never guess an ambiguous target.\n"
+            };
+            let catalog_section = render_catalog(&discover_recipes(&root).unwrap());
+            let experience_section = planner.run_experience_section();
+            let meter_section = planner.boss_meter_section(&session);
+            let inventory = planner.workspace_inventory(&session, InventoryEvidence::Lean);
+            let session_context = surface.render_for_write_prompt(&working_set);
+            let boss_user = boss_plan_prompt(&BossPlanPromptParts {
+                head: boss_plan_head("add retry to fetch", 3, 1, StrengthTier::Weak, 8, 4),
+                completion_missing_section: "",
+                atomic_failure_section: "",
+                checkpoint_restore_section: "",
+                experience_section: &experience_section,
+                meter_section: &meter_section,
+                inventory: &inventory,
+                repomap: planner.repomap_rendered.as_deref().unwrap_or(""),
+                edge_section: &edge_section,
+                blast_rule,
+                session_context: &session_context,
+                catalog_section: &catalog_section,
+            });
+            let system = planner.system_prompt("boss");
+            let boss_prompt = system.len() + boss_user.len();
+            let direct_prompt = system.len() + direct_user.len();
+            eprintln!(
+                "ADR-437 A/B {shape}: boss_prompt={boss_prompt} (system {} + user {}) boss_completion={} direct_prompt={direct_prompt} direct_completion={}",
+                system.len(),
+                boss_user.len(),
+                boss_reply.len(),
+                direct_reply.len()
             );
-            direct_bytes += body.len();
-            std::fs::write(root.join(format!("src/module_{i}.rs")), body).unwrap();
+            assert_eq!(boss_prompt, *pinned_boss, "{shape} boss prompt pin");
+            assert_eq!(direct_prompt, *pinned_direct, "{shape} direct prompt pin");
+            for stated in [
+                commas(boss_prompt),
+                commas(boss_reply.len()),
+                commas(direct_prompt),
+                commas(direct_reply.len()),
+            ] {
+                assert!(
+                    readme.contains(&stated),
+                    "README A/B table must state measured {stated} B for {shape}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&root);
         }
-        let planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
-        let session = Session::new();
-        let inventory = planner.workspace_inventory(&session, InventoryEvidence::Lean);
-        let head = boss_plan_head("add retry to fetch", 3, 1, StrengthTier::Weak, 8, 4);
-        let boss_bytes = head.len() + inventory.len();
-        eprintln!(
-            "ADR-193 A/B: boss_bytes={boss_bytes} (head {} + inventory {}) direct_baseline_bytes={direct_bytes}",
-            head.len(),
-            inventory.len()
-        );
-        assert!(
-            boss_bytes * 2 < direct_bytes,
-            "boss {boss_bytes} B must stay under half the direct baseline {direct_bytes} B"
-        );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
