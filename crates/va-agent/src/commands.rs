@@ -5628,7 +5628,11 @@ mod tests {
                 Path::new("/work/a"),
                 "vibe-assembly-agent doctor --json"
             ),
-            "cd \"../b/demo\" && vibe-assembly-agent doctor --json"
+            if cfg!(windows) {
+                "cd \"..\\b\\demo\" && vibe-assembly-agent doctor --json"
+            } else {
+                "cd \"../b/demo\" && vibe-assembly-agent doctor --json"
+            }
         );
         assert_eq!(
             init_next_command_from(
@@ -5637,7 +5641,11 @@ mod tests {
                 Path::new("/work/a"),
                 "vibe-assembly-agent doctor --json"
             ),
-            "cd \"../c\" && vibe-assembly-agent doctor --json"
+            if cfg!(windows) {
+                "cd \"..\\c\" && vibe-assembly-agent doctor --json"
+            } else {
+                "cd \"../c\" && vibe-assembly-agent doctor --json"
+            }
         );
         assert_eq!(
             up_next_action(true, false, false, false, false, false, false, false).0,
