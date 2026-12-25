@@ -619,12 +619,20 @@ pub fn run_agent_task_with_sink(
         }
         _ => new_run_id(&req.task),
     };
+    // ADR-478: until the run record exists (step 3), a
+    // generated id binds nothing, so a pre-record refusal
+    // must not state it: `agent status <generated id>`
+    // called the refused run unknown. A caller-stated id
+    // echoes, as the invalid-id and duplicate-id refusals
+    // above already do; the empty-task refusal states no
+    // id either.
+    let pre_record_id: &str = if req.run_id.is_some() { &run_id } else { "" };
 
     // 1. Role map (file) + per-call overrides + limit overrides.
     let roles = match merge_roles(root, &req) {
         Ok(r) => r,
         Err(e) => {
-            let mut r = AgentRunResult::refused_err(mode.as_str(), &run_id, e);
+            let mut r = AgentRunResult::refused_err(mode.as_str(), pre_record_id, e);
             r.duration_ms = started.elapsed().as_millis() as u64;
             return r;
         }
@@ -638,7 +646,7 @@ pub fn run_agent_task_with_sink(
         Err(e) => {
             let mut r = AgentRunResult::refused_err(
                 mode.as_str(),
-                &run_id,
+                pre_record_id,
                 AgentError::new(
                     "depth_exceeded",
                     e,
@@ -655,7 +663,7 @@ pub fn run_agent_task_with_sink(
     if let Err(e) = crate::edit_format::validate_edit_format_env() {
         let mut r = AgentRunResult::refused_err(
             mode.as_str(),
-            &run_id,
+            pre_record_id,
             AgentError::new(
                 "invalid_configuration",
                 e,
@@ -677,7 +685,7 @@ pub fn run_agent_task_with_sink(
     if req.wait_ms > 3_600_000 {
         let mut r = AgentRunResult::refused_err(
             mode.as_str(),
-            &run_id,
+            pre_record_id,
             AgentError::new(
                 "invalid_limit",
                 "wait_ms must be 0..=3600000",
@@ -690,7 +698,7 @@ pub fn run_agent_task_with_sink(
     let lock_guard = match acquire_run_lock(root, &run_id, req.wait_ms) {
         Ok(g) => g,
         Err(e) => {
-            let mut r = AgentRunResult::refused_err(mode.as_str(), &run_id, e);
+            let mut r = AgentRunResult::refused_err(mode.as_str(), pre_record_id, e);
             r.duration_ms = started.elapsed().as_millis() as u64;
             return r;
         }
@@ -707,7 +715,7 @@ pub fn run_agent_task_with_sink(
     if let Err(e) = save_record(root, &record) {
         let mut r = AgentRunResult::refused_err(
             mode.as_str(),
-            &run_id,
+            pre_record_id,
             AgentError::new(
                 "run_record_unreadable",
                 format!("cannot write run record: {e}"),

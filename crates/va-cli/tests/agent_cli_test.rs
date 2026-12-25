@@ -2393,3 +2393,71 @@ fn agent_stated_input_files_refuse_secret_and_ai_state_paths() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn pre_record_run_refusal_states_no_invented_run_id() {
+    // ADR-478: a run refused before its record exists (an
+    // out-of-range stated limit, an over-long wait budget)
+    // answered with a freshly generated run_id that bound
+    // nothing: `agent status <that id>` called it unknown,
+    // because the record is only created after pre-flight.
+    // A generated id must not be stated until the run
+    // exists; a caller-stated id still echoes, as the
+    // invalid-id and duplicate-id refusals already do.
+    let (base, root) = fresh_workspace("pre-record-refusal");
+
+    for args in [
+        vec!["agent", "run", "--task", "x", "--max-steps", "0", "--json"],
+        vec![
+            "agent",
+            "run",
+            "--task",
+            "x",
+            "--wait-ms",
+            "99999999",
+            "--json",
+        ],
+    ] {
+        let (ok, stdout, stderr) = run_cli(&root, &args);
+        assert!(!ok, "{args:?}: {stdout} {stderr}");
+        let doc = json_of(&stdout);
+        assert_eq!(doc["status"], "refused", "{args:?}: {doc}");
+        assert_eq!(doc["error_kind"], "invalid_limit", "{args:?}: {doc}");
+        assert_eq!(
+            doc["run_id"], "",
+            "{args:?} must not invent a run id: {doc}"
+        );
+    }
+
+    // A caller-stated id echoes on the same refusal, so the
+    // caller can correlate it with what they asked for.
+    let (ok, stdout, stderr) = run_cli(
+        &root,
+        &[
+            "agent",
+            "run",
+            "--task",
+            "x",
+            "--max-steps",
+            "0",
+            "--run-id",
+            "run-stated1",
+            "--json",
+        ],
+    );
+    assert!(!ok, "{stdout} {stderr}");
+    let doc = json_of(&stdout);
+    assert_eq!(doc["run_id"], "run-stated1", "{doc}");
+
+    // No run record was created by any refusal above.
+    let runs_dir = root.join(".ai").join("agent_runs");
+    let records: Vec<_> = std::fs::read_dir(&runs_dir)
+        .map(|entries| entries.flatten().collect())
+        .unwrap_or_default();
+    assert!(
+        records.is_empty(),
+        "pre-record refusals created records: {records:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
