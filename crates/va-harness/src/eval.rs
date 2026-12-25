@@ -2356,6 +2356,9 @@ mod tests {
             ("greet-fn/fixture.JSON", "fixture.JSON"),
             ("greet-fn/fixture.json.bak", "fixture.json.bak"),
         ] {
+            if cfg!(windows) && rel == "greet-fn/fixture.JSON" {
+                continue;
+            }
             std::fs::write(root.join(rel), "{}\n").unwrap();
             let err = load_fixtures(&root).unwrap_err();
             assert!(err.contains(needle), "{rel}: {err}");
