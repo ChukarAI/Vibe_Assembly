@@ -2360,6 +2360,16 @@ mod tests {
             (".ai/Agent_Roles.JSON", "`.ai/Agent_Roles.JSON`"),
             (".ai/agent_roles.json.bak", "`.ai/agent_roles.json.bak`"),
         ] {
+            // On a case-insensitive filesystem a case-variant
+            // name inside .ai/ is the canonical file itself.
+            if cfg!(windows)
+                && stated.to_ascii_lowercase().starts_with(".ai/")
+                && stated != stated.to_ascii_lowercase()
+                && !stated.contains('-')
+                && !stated.contains(".bak")
+            {
+                continue;
+            }
             std::fs::write(dir.join(stated), valid_doc()).unwrap();
             let err = load_agent_roles(&dir).unwrap_err();
             assert!(err.contains(shown), "{stated} -> {err}");

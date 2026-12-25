@@ -1384,6 +1384,16 @@ mod tests {
             ".ai/Local_Node.JSON",
             ".ai/local_node.json.bak",
         ] {
+            // On a case-insensitive filesystem a case-variant
+            // name inside .ai/ is the canonical file itself.
+            if cfg!(windows)
+                && stated.to_ascii_lowercase().starts_with(".ai/")
+                && stated != stated.to_ascii_lowercase()
+                && !stated.contains('-')
+                && !stated.contains(".bak")
+            {
+                continue;
+            }
             std::fs::write(
                 dir.join(stated),
                 r#"{"version":1,"state":"accepted","host":"127.0.0.1","port":20129}"#,

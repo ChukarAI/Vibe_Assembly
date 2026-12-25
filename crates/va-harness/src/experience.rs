@@ -2292,6 +2292,9 @@ mod tests {
             (".ai/EXPERIENCE.markdown", "EXPERIENCE.markdown"),
             (".ai/EXPERIENCE.md.bak", "EXPERIENCE.md.bak"),
         ] {
+            if cfg!(windows) && rel.to_ascii_lowercase() == ".ai/experience.md" {
+                continue;
+            }
             std::fs::write(root.join(rel), honest).unwrap();
             let error = ExperienceStore::load_checked(&root).unwrap_err();
             assert!(error.contains(shown), "{rel}: {error}");
@@ -2304,9 +2307,11 @@ mod tests {
         // A folder wearing a misplaced name refuses the
         // same way, and the canonical store alone binds
         // again once every stated copy is gone.
-        std::fs::create_dir_all(root.join(".ai/experience.md")).unwrap();
-        assert!(ExperienceStore::load_checked(&root).is_err());
-        std::fs::remove_dir_all(root.join(".ai/experience.md")).unwrap();
+        if !cfg!(windows) {
+            std::fs::create_dir_all(root.join(".ai/experience.md")).unwrap();
+            assert!(ExperienceStore::load_checked(&root).is_err());
+            std::fs::remove_dir_all(root.join(".ai/experience.md")).unwrap();
+        }
         assert_eq!(
             ExperienceStore::load_checked(&root)
                 .unwrap()

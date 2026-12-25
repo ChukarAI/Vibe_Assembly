@@ -1639,6 +1639,16 @@ mod tests {
                 "`.ai/model_knowledge.json.bak`",
             ),
         ] {
+            // On a case-insensitive filesystem a case-variant
+            // name inside .ai/ is the canonical file itself.
+            if cfg!(windows)
+                && stated.to_ascii_lowercase().starts_with(".ai/")
+                && stated != stated.to_ascii_lowercase()
+                && !stated.contains('-')
+                && !stated.contains(".bak")
+            {
+                continue;
+            }
             fs::write(dir.join(stated), "stated").unwrap();
             let checks = model_file_checks(&dir);
             let check = checks
@@ -1699,6 +1709,16 @@ mod tests {
             ".ai/models/boss.txt",
             ".ai/models/notes.txt",
         ] {
+            // On a case-insensitive filesystem a case-variant
+            // name inside .ai/ is the canonical file itself.
+            if cfg!(windows)
+                && stated.to_ascii_lowercase().starts_with(".ai/")
+                && stated != stated.to_ascii_lowercase()
+                && !stated.contains('-')
+                && !stated.contains(".bak")
+            {
+                continue;
+            }
             fs::write(dir.join(stated), "other-model\n").unwrap();
             let errors = per_mode_model_errors(&dir);
             assert!(

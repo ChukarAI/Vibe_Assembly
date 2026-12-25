@@ -2724,6 +2724,16 @@ mod tests {
             ".ai/computer_use_stop.txt",
             ".ai/computer_use_stop.bak",
         ] {
+            // On a case-insensitive filesystem a case-variant
+            // name inside .ai/ is the canonical file itself.
+            if cfg!(windows)
+                && stated.to_ascii_lowercase().starts_with(".ai/")
+                && stated != stated.to_ascii_lowercase()
+                && !stated.contains('-')
+                && !stated.contains(".bak")
+            {
+                continue;
+            }
             std::fs::write(dir.join(stated), "stop").unwrap();
             let mut driver = DryRunDriver::new(target("notepad", "notes"));
             let aborted = AtomicBool::new(false);
@@ -2849,6 +2859,16 @@ mod tests {
             ".ai/Computer_Use_Audit.JSONL",
             ".ai/computer_use_audit.jsonl.bak",
         ] {
+            // On a case-insensitive filesystem a case-variant
+            // name inside .ai/ is the canonical file itself.
+            if cfg!(windows)
+                && stated.to_ascii_lowercase().starts_with(".ai/")
+                && stated != stated.to_ascii_lowercase()
+                && !stated.contains('-')
+                && !stated.contains(".bak")
+            {
+                continue;
+            }
             std::fs::write(dir.join(stated), "{\"state\":\"live\"}").unwrap();
             let mut driver = DryRunDriver::new(target("notepad", "notes"));
             let aborted = AtomicBool::new(false);

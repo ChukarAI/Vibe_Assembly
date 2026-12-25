@@ -1606,6 +1606,9 @@ mod tests {
             format!(".ai/agent_runs/{}.plan.json.bak", plan.plan_id),
             format!(".ai/agent_runs/{}.PLAN.JSON", plan.plan_id.to_uppercase()),
         ] {
+            if cfg!(windows) && stated.ends_with(".PLAN.JSON") {
+                continue;
+            }
             std::fs::copy(&canonical, root.join(&stated)).unwrap();
             let error = load_plan(&root, &plan.plan_id).unwrap_err();
             assert_eq!(error.code, "plan_misplaced", "{stated}");

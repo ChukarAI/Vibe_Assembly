@@ -516,6 +516,16 @@ mod discover_tests {
             (".ai/known-bugs.md", "known_bugs.md"),
             ("session_context.md~", "session_context.md"),
         ] {
+            // On a case-insensitive filesystem a case-variant
+            // name inside .ai/ is the canonical file itself.
+            if cfg!(windows)
+                && stated.to_ascii_lowercase().starts_with(".ai/")
+                && stated != stated.to_ascii_lowercase()
+                && !stated.contains('-')
+                && !stated.contains(".bak")
+            {
+                continue;
+            }
             std::fs::write(root.join(stated), "# stated\n").unwrap();
             let errors = misplaced_core_contract_files(&root);
             assert_eq!(errors.len(), 1, "{stated} -> {errors:?}");
