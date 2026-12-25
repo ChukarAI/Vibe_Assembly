@@ -166,8 +166,12 @@ pub struct FinderCandidate {
 }
 
 /// The deterministic sweep's result. `capped` states when a
-/// bound stopped the sweep early, so neither the finder nor the
-/// Boss mistakes partial coverage for absence.
+/// bound stopped the sweep early or a stated file could not
+/// be judged whole (past the size bound, non-UTF-8 text, a
+/// symlink never followed, an unreadable entry), so neither
+/// the finder nor the Boss mistakes partial coverage for
+/// absence (ADR-443). A binary file is a deliberate
+/// exclusion, not partial coverage, at any size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinderSweep {
     pub candidates: Vec<FinderCandidate>,
@@ -211,6 +215,7 @@ fn collect_sweep_files(
     depth: usize,
     out: &mut Vec<PathBuf>,
     capped: &mut bool,
+    partial: &mut bool,
 ) {
     if depth > MAX_SWEEP_DEPTH {
         *capped = true;
@@ -219,7 +224,12 @@ fn collect_sweep_files(
     if *capped {
         return;
     }
+    // ADR-443: a directory the sweep cannot list is
+    // partial coverage stated through `partial`, which
+    // never stops the rest of the walk the way the
+    // file-count and depth bounds in `capped` do.
     let Ok(entries) = std::fs::read_dir(current) else {
+        *partial = true;
         return;
     };
     let mut entries: Vec<_> = entries.flatten().collect();
@@ -231,11 +241,25 @@ fn collect_sweep_files(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         let Ok(file_type) = entry.file_type() else {
+            *partial = true;
             continue;
         };
-        if file_type.is_dir() {
+        if file_type.is_symlink() {
+            // ADR-443: the sweep never follows a symlink,
+            // so a stated link is coverage it did not
+            // judge, stated instead of reading as absence.
+            // A secret-named link stays a deliberate
+            // exclusion, like the secret file itself.
+            if let Ok(rel) = path.strip_prefix(root) {
+                if !is_secret_path(rel) {
+                    *partial = true;
+                }
+            } else {
+                *partial = true;
+            }
+        } else if file_type.is_dir() {
             if !sweep_skips_dir(&name) {
-                collect_sweep_files(root, &path, depth + 1, out, capped);
+                collect_sweep_files(root, &path, depth + 1, out, capped, partial);
             }
         } else if file_type.is_file() {
             if out.len() >= MAX_SWEEP_FILES {
@@ -251,6 +275,28 @@ fn collect_sweep_files(
     }
 }
 
+/// Whether an over-bound file is binary, judged on a
+/// bounded prefix through the confined workspace
+/// boundary (ADR-443): a binary file is a deliberate
+/// exclusion at any size, while an over-bound text file
+/// is partial coverage. An unreadable prefix states
+/// partial coverage, never a silent exclusion.
+fn over_bound_file_is_binary(root: &Path, rel: &Path) -> bool {
+    use std::io::Read as _;
+    const PREFIX_BYTES: u64 = 8_192;
+    let Ok(canonical) = va_core::router::resolve_workspace_file(root, rel) else {
+        return false;
+    };
+    let Ok(file) = std::fs::File::open(&canonical) else {
+        return false;
+    };
+    let mut prefix = Vec::new();
+    if file.take(PREFIX_BYTES).read_to_end(&mut prefix).is_err() {
+        return false;
+    }
+    prefix.contains(&0)
+}
+
 /// The deterministic textual sweep: bounded, sorted, and ranked
 /// so files matching more distinct terms surface first. Ranking
 /// is total and deterministic (distinct terms, then match count,
@@ -261,27 +307,41 @@ pub fn sweep_candidates(root: &Path, terms: &[String]) -> FinderSweep {
     let terms_lower: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
     let mut files = Vec::new();
     let mut capped = false;
-    collect_sweep_files(root, root, 0, &mut files, &mut capped);
+    let mut partial = false;
+    collect_sweep_files(root, root, 0, &mut files, &mut capped, &mut partial);
+    capped = capped || partial;
     files.sort();
     let mut files_scanned = 0usize;
     // (distinct terms in file, matches in file, candidate)
     let mut found: Vec<(usize, usize, FinderCandidate)> = Vec::new();
     for rel in &files {
         let path = root.join(rel);
+        // ADR-443: every stated file the sweep cannot
+        // judge whole states partial coverage through
+        // `capped`, so no candidates never reads as
+        // absence proved. Binary content alone stays a
+        // deliberate exclusion: not a location the Boss
+        // can plan on, at any size.
         let Ok(meta) = std::fs::metadata(&path) else {
+            capped = true;
             continue;
         };
         if meta.len() > MAX_SWEEP_FILE_BYTES {
+            if !over_bound_file_is_binary(root, rel) {
+                capped = true;
+            }
             continue;
         }
         let Ok(bytes) = va_core::router::read_workspace_bytes(root, rel, MAX_SWEEP_FILE_BYTES)
         else {
+            capped = true;
             continue;
         };
         if bytes.contains(&0) {
             continue; // binary: not a location the Boss can plan on
         }
         let Ok(content) = String::from_utf8(bytes) else {
+            capped = true;
             continue;
         };
         files_scanned += 1;
@@ -690,6 +750,84 @@ mod tests {
         assert_eq!(sweep.candidates[0].file, PathBuf::from("src/retry.rs"));
         assert_eq!(sweep.candidates[1].file, PathBuf::from("src/retry.rs"));
         assert_eq!(sweep.candidates[2].file, PathBuf::from("src/decoy.rs"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sweep_states_partial_coverage_instead_of_absence() {
+        // ADR-443: `capped` stated the file-count, depth,
+        // and candidate bounds, but a file skipped for the
+        // size bound, a non-UTF-8 text file, and a symlink
+        // the sweep never follows were dropped with capped
+        // still false, so a term living only in one of
+        // them answered no candidates with complete
+        // coverage claimed and the Boss planned from
+        // absence the sweep never proved. Partial coverage
+        // now states itself; a binary file is still a
+        // deliberate exclusion, not partial coverage, at
+        // any size.
+        let terms = vec!["retry_budget".to_string()];
+
+        // The only match lives past the size bound.
+        let root = scratch("sweep-partial-large");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/small.rs"), "let other = 1;\n").unwrap();
+        let mut large = "filler line\n".repeat(50_000);
+        large.push_str("fn retry_budget() {}\n");
+        assert!(large.len() as u64 > MAX_SWEEP_FILE_BYTES);
+        fs::write(root.join("src/large.rs"), &large).unwrap();
+        let sweep = sweep_candidates(&root, &terms);
+        assert!(sweep.candidates.is_empty(), "{sweep:?}");
+        assert_eq!(sweep.files_scanned, 1, "{sweep:?}");
+        assert!(sweep.capped, "{sweep:?}");
+        let _ = fs::remove_dir_all(&root);
+
+        // The only match lives in a non-UTF-8 text file
+        // (Latin-1 byte, no NUL: text, not binary).
+        let root = scratch("sweep-partial-utf8");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/small.rs"), "let other = 1;\n").unwrap();
+        fs::write(
+            root.join("src/latin.rs"),
+            b"// caf\xe9\nfn retry_budget() {}\n",
+        )
+        .unwrap();
+        let sweep = sweep_candidates(&root, &terms);
+        assert!(sweep.candidates.is_empty(), "{sweep:?}");
+        assert_eq!(sweep.files_scanned, 1, "{sweep:?}");
+        assert!(sweep.capped, "{sweep:?}");
+        let _ = fs::remove_dir_all(&root);
+
+        // The only match sits behind a symlink the sweep
+        // never follows, into a skipped directory.
+        #[cfg(unix)]
+        {
+            let root = scratch("sweep-partial-symlink");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(root.join("target")).unwrap();
+            fs::write(root.join("src/small.rs"), "let other = 1;\n").unwrap();
+            fs::write(root.join("target/real.rs"), "fn retry_budget() {}\n").unwrap();
+            std::os::unix::fs::symlink(root.join("target/real.rs"), root.join("src/linked.rs"))
+                .unwrap();
+            let sweep = sweep_candidates(&root, &terms);
+            assert!(sweep.candidates.is_empty(), "{sweep:?}");
+            assert_eq!(sweep.files_scanned, 1, "{sweep:?}");
+            assert!(sweep.capped, "{sweep:?}");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // A large binary file stays a deliberate
+        // exclusion: no candidates, coverage not partial.
+        let root = scratch("sweep-partial-binary");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/small.rs"), "let other = 1;\n").unwrap();
+        let mut blob = vec![0u8; (MAX_SWEEP_FILE_BYTES + 1) as usize];
+        blob[16..28].copy_from_slice(b"retry_budget");
+        fs::write(root.join("src/blob.bin"), &blob).unwrap();
+        let sweep = sweep_candidates(&root, &terms);
+        assert!(sweep.candidates.is_empty(), "{sweep:?}");
+        assert_eq!(sweep.files_scanned, 1, "{sweep:?}");
+        assert!(!sweep.capped, "{sweep:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

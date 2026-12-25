@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1616 tests in the workspace (1614 passing locally; the 2
+**Current status:** 1617 tests in the workspace (1615 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -905,7 +905,10 @@ chat read-only, finder read-only (search-only: the Boss may dispatch it —
 at most once per planning round, three dispatches per run — when the graph
 cannot answer where something lives; a deterministic sweep finds candidates,
 the finder model ranks them, and only workspace-verified `file:line`
-locations reach the Boss). A role that tries to exceed its scope fails closed with a
+locations reach the Boss; a sweep that could not judge a stated
+file whole, past its size bound, non-UTF-8, unreadable, or behind
+a symlink it never follows, states partial coverage instead of
+certifying absence, ADR-443). A role that tries to exceed its scope fails closed with a
 `scope_denied` event.
 
 **Discover models.** The outer agent searches the internet and checks the
@@ -1339,7 +1342,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1616 tests (1614 passing locally; 2 pre-existing sandbox
+Current workspace: **1617 tests (1615 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

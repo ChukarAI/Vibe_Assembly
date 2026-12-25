@@ -1410,7 +1410,9 @@ mod tests {
             let doc = prior_art(&root, "quantum telescope scheduling").unwrap();
             assert_eq!(doc.status, "precedent_found", "{doc:?}");
             assert!(
-                doc.matches[0].excerpt.contains("quantum telescope scheduling"),
+                doc.matches[0]
+                    .excerpt
+                    .contains("quantum telescope scheduling"),
                 "{doc:?}"
             );
         }
