@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1648 tests in the workspace (1646 passing locally; the 2
+**Current status:** 1649 tests in the workspace (1647 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -458,7 +458,10 @@ dry-run remains available everywhere. The MCP surface mirrors this as
 `vibe_assembly_computer_use_live` (`enable_live: true` plus
 `allowed_apps` required).
 
-A plan is either a bare array of actions, or an object with `target`,
+A stated plan file that is secret-looking or inside `.ai/` refuses with
+`fix_arguments` before any read on dry-run and live alike, symlink alias
+included (ADR-475). A plan is either a bare array of actions, or an object
+with `target`,
 `actions`, `approved`, `scale`, `bounds`, and optional `policy` overrides
 (`allowed_apps`, `allowed_domains`, `app_modes`):
 
@@ -544,7 +547,7 @@ Chat / Architect remains a hard read-only boundary.
 | `blocks` | List block hashes in a file (a secret-looking or `.ai/` state file refuses with `fix_arguments`, symlink included, so no first line ever prints; ADR-472) |
 | `harness inspect` | Show the six harness surfaces, per-task overlays, and EXPERIENCE.md lessons; an overlay or experience file that cannot bind (wrong name, suffix, or folder) refuses instead of reporting pristine or zero lessons |
 | `computer-use policy` | Print the default Computer Use safety policy (dry-run core) |
-| `computer-use dry-run <plan.json>` | Validate and simulate a Computer Use action batch against the safety policy without touching the OS |
+| `computer-use dry-run <plan.json>` | Validate and simulate a Computer Use action batch against the safety policy without touching the OS (a secret-looking or `.ai/` state plan file refuses with `fix_arguments`, symlink included, on dry-run and live alike; ADR-475) |
 
 `--root <path>` is a global option. Commands that support machine-readable
 output list `--json` in their `--help` (for example `up`, `repomap`, `diagnose`,
@@ -1395,7 +1398,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1648 tests (1646 passing locally; 2 pre-existing sandbox
+Current workspace: **1649 tests (1647 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

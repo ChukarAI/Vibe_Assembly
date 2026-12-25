@@ -412,3 +412,104 @@ fn computer_use_refusals_bind_the_promised_json_document() {
     let _ = std::fs::remove_file(scale);
     let _ = std::fs::remove_file(broken);
 }
+
+#[test]
+fn computer_use_plan_refuses_secret_and_ai_state_paths() {
+    // ADR-475: the computer-use plan file was read straight
+    // through on both surfaces. A plan under a secret name, a
+    // symlink alias to one, or a plan inside `.ai/` answered
+    // a plan parse error (or simulated and executed as a
+    // valid plan) with next_action inspect, instead of
+    // refusing the secret/state path as fix_arguments before
+    // any read, the way blocks/patch (ADR-472), sync
+    // (ADR-473), and agent inputs (ADR-474) already do.
+    let root = std::env::temp_dir().join(format!("va-cu-plan-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".ai")).unwrap();
+    let plan = serde_json::json!({
+        "target": target(),
+        "policy": { "allowed_apps": ["TestApp"] },
+        "actions": [{ "type": "screenshot" }]
+    })
+    .to_string();
+    std::fs::write(root.join(".env"), &plan).unwrap();
+    std::fs::write(root.join(".ai/plan.json"), &plan).unwrap();
+    std::fs::write(root.join("plan.json"), &plan).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".env", root.join("alias.json")).unwrap();
+
+    let run_in_root = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .expect("run vibe-assembly");
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    };
+    let refuse = |args: &[&str]| {
+        let (code, stdout, stderr) = run_in_root(args);
+        assert_eq!(code, Some(2), "{args:?}: {stdout} {stderr}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{args:?} stdout not JSON ({e}): {stdout} {stderr}"));
+        assert_eq!(doc["status"], "error", "{args:?}: {doc}");
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {doc}");
+        assert!(
+            doc.get("verdict").is_none() && doc.get("executed").is_none(),
+            "{args:?}: {doc}"
+        );
+        assert!(stderr.is_empty(), "{args:?}: {stderr}");
+        doc
+    };
+
+    // Dry-run: secret name, .ai/ state path, symlink alias,
+    // and a missing secret-looking path all refuse before
+    // any read, so the refusal is no existence oracle.
+    for stated in [".env", ".ai/plan.json", "missing/.env"] {
+        refuse(&["computer-use", "dry-run", stated, "--json"]);
+    }
+    #[cfg(unix)]
+    refuse(&["computer-use", "dry-run", "alias.json", "--json"]);
+
+    // Live: the same shapes refuse before any read or driver
+    // construction, so no live indicator or audit file is
+    // created for a refused plan.
+    for stated in [".env", ".ai/plan.json", "missing/.env"] {
+        refuse(&[
+            "computer-use",
+            "live",
+            stated,
+            "--enable-live",
+            "--allow-app",
+            "TestApp",
+            "--json",
+        ]);
+    }
+    #[cfg(unix)]
+    refuse(&[
+        "computer-use",
+        "live",
+        "alias.json",
+        "--enable-live",
+        "--allow-app",
+        "TestApp",
+        "--json",
+    ]);
+    assert!(
+        !root.join(".ai/computer_use_live.json").exists()
+            && !root.join(".ai/computer_use_audit.jsonl").exists(),
+        "a refused live plan constructed a driver or started a batch"
+    );
+
+    // The ordinary plan still binds on dry-run.
+    let (code, stdout, stderr) = run_in_root(&["computer-use", "dry-run", "plan.json", "--json"]);
+    assert_eq!(code, Some(0), "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["verdict"], "allowed", "{doc}");
+    assert_eq!(doc["executed"], 1, "{doc}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -708,7 +708,7 @@ enum ComputerUseCommand {
     /// "width": 1920, "height": 1080}, "policy": {"allowed_apps": [...],
     /// "allowed_domains": [...], "app_modes": {...}}}
     DryRun {
-        /// Path to the plan JSON file
+        /// Path to the plan JSON file (never a secret-looking or .ai/ state file, symlink included)
         plan: PathBuf,
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -732,7 +732,7 @@ enum ComputerUseCommand {
     /// `scale`/`bounds`/`policy` in the plan are refused here (the
     /// live flags and the real screen govern).
     Live {
-        /// Path to the plan JSON file
+        /// Path to the plan JSON file (never a secret-looking or .ai/ state file, symlink included)
         plan: PathBuf,
         /// Explicit per-session enable for real OS input
         #[arg(long)]
@@ -5356,7 +5356,7 @@ fn run_computer_use(
             // the root's plan; the cwd decoy used to be
             // simulated here and executed by the live twin.
             let plan = resolve_under_root(stated_root, plan);
-            run_computer_use_dry_run(&plan, global_json || *json)
+            run_computer_use_dry_run(root, &plan, global_json || *json)
         }
         ComputerUseCommand::Live {
             plan,
@@ -5383,6 +5383,113 @@ fn run_computer_use(
             )
         }
     }
+}
+
+/// ADR-475: judge the stated computer-use plan file before
+/// any read, at the one plan-read boundary dry-run and live
+/// share. Both surfaces handed the caller-named plan straight
+/// to the reader: a plan under a secret name, a symlink alias
+/// to one, or a plan inside `.ai/` simulated (and on live,
+/// executed) as an ordinary plan, or answered a plan parse
+/// error with next_action inspect, while blocks/patch
+/// (ADR-472), sync (ADR-473), and agent inputs (ADR-474)
+/// already refused those shapes as fix_arguments. The
+/// judgement mirrors the agent stated-input boundary: the
+/// canonical target judged root-relative inside the
+/// workspace, so an innocent-named symlink alias to a secret
+/// or state file refuses as the file it resolves to, and by
+/// its final name outside it; a missing secret-looking path
+/// refuses the same way, so the refusal is no existence
+/// oracle. `None` means an ordinary plan, which reads as
+/// before.
+fn computer_use_plan_file_error(root: &Path, plan: &Path) -> Option<String> {
+    fn inside_ai_tree(path: &Path) -> bool {
+        path.components().any(|component| {
+            let lowered = component.as_os_str().to_string_lossy().to_lowercase();
+            let base = lowered.split(':').next().unwrap_or("");
+            base.trim_end_matches(['.', ' ']) == ".ai"
+        })
+    }
+    let canonical_destination = plan.canonicalize().ok().or_else(|| {
+        let parent = plan
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())?;
+        let name = plan.file_name()?;
+        parent.canonicalize().ok().map(|parent| parent.join(name))
+    });
+    let (secret, state) = match &canonical_destination {
+        Some(destination) => match root.canonicalize() {
+            Ok(canonical_root) => match destination.strip_prefix(&canonical_root) {
+                Ok(relative) => (
+                    va_harness::is_secret_path(relative),
+                    relative
+                        .components()
+                        .next()
+                        .is_some_and(|component| component.as_os_str().eq_ignore_ascii_case(".ai")),
+                ),
+                Err(_) => (
+                    destination
+                        .file_name()
+                        .is_some_and(|name| va_harness::is_secret_path(Path::new(name)))
+                        || (plan.is_relative() && va_harness::is_secret_path(plan)),
+                    inside_ai_tree(destination) || (plan.is_relative() && inside_ai_tree(plan)),
+                ),
+            },
+            Err(_) => (
+                destination
+                    .file_name()
+                    .is_some_and(|name| va_harness::is_secret_path(Path::new(name))),
+                inside_ai_tree(destination),
+            ),
+        },
+        // Nothing canonical to judge (a missing path under a
+        // missing parent): the stated spelling binds.
+        None => {
+            if plan.is_relative() {
+                (va_harness::is_secret_path(plan), inside_ai_tree(plan))
+            } else {
+                (
+                    plan.file_name()
+                        .is_some_and(|name| va_harness::is_secret_path(Path::new(name))),
+                    inside_ai_tree(plan),
+                )
+            }
+        }
+    };
+    if state {
+        return Some(format!(
+            "plan file {} is inside .ai/, the workspace agent-state tree; refusing to read state files as a plan file, choose an ordinary plan file outside .ai/",
+            plan.display()
+        ));
+    }
+    if secret {
+        return Some(format!(
+            "plan file {} matches the ADR-042 secret denylist and is never read as a plan file; choose an ordinary plan file outside secret-looking locations",
+            plan.display()
+        ));
+    }
+    None
+}
+
+/// Read the stated plan through the shared boundary
+/// (ADR-475): the secret/state judgement binds before any
+/// read, so a refused plan is never opened and no driver is
+/// constructed for it on either surface. The error carries
+/// its exit code: 2 (fix_arguments) for a stated path the
+/// caller can correct, 1 (inspect) for a read failure.
+fn read_computer_use_plan(root: &Path, plan_path: &Path) -> Result<String, (u8, String)> {
+    if let Some(error) = computer_use_plan_file_error(root, plan_path) {
+        return Err((2, error));
+    }
+    // ADR-185: a plan is a small JSON document; refuse an
+    // unbounded read (a multi-GB file used to be slurped
+    // whole before parsing). ADR-214: growth-capped
+    // regular-file read; the old metadata check followed
+    // symlinks and a FIFO reported length 0, then the plain
+    // read hung.
+    const MAX_PLAN_BYTES: u64 = 1024 * 1024;
+    va_core::router::read_operator_text(plan_path, MAX_PLAN_BYTES)
+        .map_err(|e| (1, format!("Cannot read plan {}: {e}", plan_path.display())))
 }
 
 /// Live computer-use (ADR-200): explicit enable + allowlist or
@@ -5429,18 +5536,10 @@ fn run_computer_use_live(
             "--allow-app/--allow-domain must not be blank; name each app/domain explicitly, or use `computer-use dry-run` to simulate without touching the OS.",
         );
     }
-    const MAX_PLAN_BYTES: u64 = 1024 * 1024;
-    // ADR-214: growth-capped regular-file read; the old
-    // metadata check followed symlinks and a FIFO reported
-    // length 0, then the plain read hung.
-    let text = match va_core::router::read_operator_text(plan_path, MAX_PLAN_BYTES) {
+    let text = match read_computer_use_plan(root, plan_path) {
         Ok(t) => t,
-        Err(e) => {
-            return refuse(
-                json,
-                1,
-                &format!("Cannot read plan {}: {e}", plan_path.display()),
-            );
+        Err((code, error)) => {
+            return refuse(json, code, &error);
         }
     };
     // Live plans state target + actions only; scale/bounds/policy
@@ -5654,21 +5753,11 @@ fn parse_cu_plan(text: &str) -> Result<CuPlan, String> {
     Ok(plan)
 }
 
-fn run_computer_use_dry_run(plan_path: &Path, json: bool) -> ExitCode {
-    // ADR-185: a plan is a small JSON document; refuse an unbounded
-    // read (a multi-GB file used to be slurped whole before parsing).
-    const MAX_PLAN_BYTES: u64 = 1024 * 1024;
-    // ADR-214: growth-capped regular-file read; the old
-    // metadata check followed symlinks and a FIFO reported
-    // length 0, then the plain read hung.
-    let text = match va_core::router::read_operator_text(plan_path, MAX_PLAN_BYTES) {
+fn run_computer_use_dry_run(root: &Path, plan_path: &Path, json: bool) -> ExitCode {
+    let text = match read_computer_use_plan(root, plan_path) {
         Ok(t) => t,
-        Err(e) => {
-            return refuse(
-                json,
-                1,
-                &format!("Cannot read plan {}: {e}", plan_path.display()),
-            );
+        Err((code, error)) => {
+            return refuse(json, code, &error);
         }
     };
     let plan = match parse_cu_plan(&text) {
