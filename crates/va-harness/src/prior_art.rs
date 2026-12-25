@@ -153,6 +153,11 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
     // here too (ADR-430), instead of an empty archive or
     // the canonical store read as the whole.
     crate::incident::refuse_misplaced_incident_files(root)?;
+    // A stated decisions, changelog, or known-bugs record
+    // that cannot bind refuses here too (ADR-432), instead
+    // of an absent source or the canonical archive read as
+    // the whole.
+    refuse_misplaced_archive_source_files(root)?;
 
     let mut docs: Vec<ArchiveDoc> = Vec::new();
     let mut sources_searched: Vec<String> = Vec::new();
@@ -379,6 +384,10 @@ fn archive_sources(root: &Path) -> Result<std::collections::BTreeMap<String, Str
     // store that cannot bind would record a baseline the
     // archive never stated (ADR-430).
     crate::incident::refuse_misplaced_incident_files(root)?;
+    // Fingerprinting a source as absent beside a stated
+    // record that cannot bind would record a baseline the
+    // archive never stated (ADR-432).
+    refuse_misplaced_archive_source_files(root)?;
     let mut sources = std::collections::BTreeMap::new();
     for (source, name) in ARCHIVE_SOURCES {
         let raw = va_core::router::read_ai_text(root, name, va_core::router::AI_STATE_MAX_BYTES)?;
@@ -496,6 +505,128 @@ fn refuse_misplaced_archive_baseline_files(root: &Path) -> Result<(), String> {
         "archive baseline file(s) that cannot bind {shown}{more}; the recorded \
          baseline lives in .ai/archive-baseline.json; move the stated file \
          there, or remove it, nothing was judged or recorded"
+    ))
+}
+
+/// Refuse a stated archive source that cannot bind where
+/// it sits (ADR-432): a decisions, changelog, or known
+/// bugs record inside `.ai/` under a case-variant, hyphen,
+/// or backup markdown name, or a known-bugs record at the
+/// workspace root under either spelling. The archive
+/// readers judged only the canonical `.ai/` names, so a
+/// stated record read as an absent source: prior-art
+/// answered `empty_archive` or `no_precedent` beside the
+/// very precedent it exists to find, and the baseline
+/// fingerprinted the source as absent and recorded
+/// success beside a stated copy that still could not
+/// bind. Experience and incidents keep their own guards
+/// (ADR-416, ADR-430). Generic root documents
+/// (`decisions.md`, `CHANGELOG.md`) state no archive
+/// source and stay unjudged (ADR-419); the distinctive
+/// known-bugs name binds at the root as it does for the
+/// core contract. The scan covers the two flat shapes
+/// only, bounded per directory like the baseline scan
+/// (ADR-431); a nested document and an unrelated stray
+/// state no archive source. A missing directory states
+/// nothing, and a `.ai` wearing a plain-file or symlink
+/// shape keeps the canonical read refusal that owns it.
+fn refuse_misplaced_archive_source_files(root: &Path) -> Result<(), String> {
+    const SOURCE_DIR_MAX_ENTRIES: usize = 8_192;
+    // Canonical archive source, the spellings a cold agent
+    // guesses first, and whether the name is distinctive
+    // enough to bind at the workspace root too.
+    const SOURCES: &[(&str, &[&str], bool)] = &[
+        ("decisions.md", &["decisions.md"], false),
+        ("changelog.md", &["changelog.md"], false),
+        ("known_bugs.md", &["known_bugs.md", "known-bugs.md"], true),
+    ];
+    fn cannot_bind(name: &str, in_ai: bool, canonical: &str, spellings: &[&str], at_root: bool) -> bool {
+        if in_ai && name == canonical {
+            return false;
+        }
+        // On a case-insensitive filesystem a case-variant
+        // name inside `.ai/` is the canonical file itself,
+        // so it binds instead of refusing a file the
+        // canonical read would open.
+        if in_ai && cfg!(windows) && name.eq_ignore_ascii_case(canonical) {
+            return false;
+        }
+        if !in_ai && !at_root {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        spellings.iter().any(|stem| {
+            lower == *stem
+                || lower.starts_with(&format!("{stem}."))
+                || lower == format!("{stem}~")
+        })
+    }
+    let mut unknown: Vec<String> = Vec::new();
+    for (dir, in_ai) in [(root.to_path_buf(), false), (root.join(".ai"), true)] {
+        if in_ai {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                _ => continue,
+            }
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if !in_ai && error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot judge stated archive source files in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                ));
+            }
+        };
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > SOURCE_DIR_MAX_ENTRIES {
+                return Err(format!(
+                    "{} holds more than {SOURCE_DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as archive source state",
+                    dir.display()
+                ));
+            }
+            let entry = entry.map_err(|error| {
+                format!(
+                    "cannot judge stated archive source files in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                )
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if SOURCES.iter().any(|(canonical, spellings, at_root)| {
+                cannot_bind(&name, in_ai, canonical, spellings, *at_root)
+            }) {
+                unknown.push(if in_ai { format!(".ai/{name}") } else { name });
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort();
+    let shown = unknown
+        .iter()
+        .take(8)
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if unknown.len() > 8 {
+        format!(" and {} more", unknown.len() - 8)
+    } else {
+        String::new()
+    };
+    Err(format!(
+        "archive source file(s) that cannot bind {shown}{more}; the archive \
+         lives in .ai/decisions.md, .ai/changelog.md, and \
+         .ai/known_bugs.md; move the stated file there, or remove it, \
+         nothing was judged or recorded"
     ))
 }
 
@@ -783,6 +914,69 @@ mod tests {
         assert!(archive_baseline(&root, true)
             .unwrap_err()
             .contains(".ai/archive_baseline.json"));
+        assert!(!root.join(".ai/archive-baseline.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn misplaced_archive_source_refuses_instead_of_empty_archive() {
+        // ADR-432: a stated decisions, changelog, or known
+        // bugs record inside `.ai/` under a case-variant,
+        // hyphen, or backup name, or a known-bugs record at
+        // the root, refuses by name on prior-art and on the
+        // baseline check and record, beside a coherent
+        // canonical archive and beside none alike, instead
+        // of reading as an absent source, an empty archive,
+        // or an absent fingerprint. A generic root
+        // decisions or changelog document states no archive
+        // source and stays unjudged, as does an unrelated
+        // stray inside `.ai/`.
+        let root = temp_root("source-misplaced");
+        std::fs::write(root.join(".ai/decisions.md"), "# Decisions\n").unwrap();
+        assert_eq!(archive_baseline(&root, true).unwrap().status, "recorded");
+        for stated in [
+            ".ai/Decisions.md",
+            ".ai/decisions.md.bak",
+            ".ai/CHANGELOG.md",
+            ".ai/changelog.md~",
+            ".ai/known-bugs.md",
+            ".ai/Known_Bugs.md.bak",
+            "known_bugs.md",
+            "known-bugs.md",
+        ] {
+            if cfg!(windows) && stated.eq_ignore_ascii_case(".ai/decisions.md") {
+                continue;
+            }
+            let path = root.join(stated);
+            std::fs::write(&path, "## frobnicator widget\n").unwrap();
+            let err = prior_art(&root, "frobnicator widget").unwrap_err();
+            assert!(err.contains(stated), "{stated}: {err}");
+            assert!(archive_baseline(&root, false).unwrap_err().contains(stated));
+            assert!(archive_baseline(&root, true).unwrap_err().contains(stated));
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(archive_baseline(&root, false).unwrap().status, "no_drift");
+        }
+        // Generic root documents and unrelated strays bind
+        // or stay unjudged as before.
+        std::fs::write(root.join("CHANGELOG.md"), "# Changelog\n").unwrap();
+        std::fs::write(root.join("decisions.md"), "# Decisions\n").unwrap();
+        std::fs::write(root.join(".ai/notes.md"), "hello\n").unwrap();
+        assert_eq!(archive_baseline(&root, false).unwrap().status, "no_drift");
+        assert!(prior_art(&root, "frobnicator widget").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Beside no canonical archive the stated copy is
+        // named instead of empty_archive, and record
+        // creates no baseline beside it.
+        let root = temp_root("source-misplaced-none");
+        std::fs::write(root.join(".ai/Decisions.md"), "## frobnicator\n").unwrap();
+        assert!(prior_art(&root, "frobnicator widget")
+            .unwrap_err()
+            .contains(".ai/Decisions.md"));
+        assert!(archive_baseline(&root, true)
+            .unwrap_err()
+            .contains(".ai/Decisions.md"));
         assert!(!root.join(".ai/archive-baseline.json").exists());
         let _ = std::fs::remove_dir_all(&root);
     }

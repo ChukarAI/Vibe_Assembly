@@ -1897,7 +1897,11 @@ pub enum AgentCommand {
     /// or wave, search the archive (experience, decisions,
     /// changelog, known bugs, incidents) for what was already
     /// tried. Read-only; switch on next_action:
-    /// read_precedent | proceed | seed_archive.
+    /// read_precedent | proceed | seed_archive. A stated
+    /// decisions, changelog, or known-bugs record inside
+    /// `.ai/` under a case-variant, hyphen, or backup name,
+    /// or a known-bugs record at the root, refuses by name
+    /// instead of reading as an absent source (ADR-432).
     PriorArt {
         /// The idea or wave to check (non-empty, at most 4096
         /// bytes; name its own words)
@@ -1942,7 +1946,8 @@ pub enum AgentCommand {
     /// plus environment; a canary is owed only on drift.
     /// --record writes the baseline; without it, read-only.
     /// A stated baseline at the root or under an underscore
-    /// or backup name refuses by name (ADR-431).
+    /// or backup name refuses by name (ADR-431), as does a
+    /// stated archive source that cannot bind (ADR-432).
     ArchiveBaseline {
         /// Record the current archive as the baseline
         #[arg(long)]
