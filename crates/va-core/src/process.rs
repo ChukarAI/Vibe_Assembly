@@ -564,6 +564,76 @@ pub fn display_json(rendered: &str, is_version: bool) -> String {
     .to_string()
 }
 
+/// The refusal for a stated argument after a help or version
+/// display flag (ADR-455): clap answers `--help` and
+/// `--version` the moment it reaches them and never validates
+/// what follows, so `--help roles` printed the top-level help
+/// at exit 0 with the stated subcommand dropped and `-hV`
+/// dropped the `V`, a false success the cold caller had to
+/// guess at. Called only from the display branch of each
+/// binary's parse, where clap has already validated every
+/// token before the display flag and the flag bound as a flag
+/// (never as a value, and the `help <subcommand>` path states
+/// no display flag, so it returns `None` and clap validates
+/// that path whole). One stated `--json` beside the display
+/// flag still binds (ADR-451); anything else after it, a
+/// second `--json`, or extra letters in the same short token
+/// would be dropped and refuses by name.
+pub fn display_trailing_refusal(argv: &[OsString]) -> Option<String> {
+    let args: Vec<&OsString> = argv.iter().skip(1).collect();
+    let mut json_before = false;
+    for (index, arg) in args.iter().enumerate() {
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        if text == "--" {
+            return None;
+        }
+        if text == "--json" {
+            json_before = true;
+            continue;
+        }
+        let display = match text {
+            "--help" | "-h" => Some("--help"),
+            "--version" | "-V" => Some("--version"),
+            _ => None,
+        };
+        if let Some(flag) = display {
+            let trailing = &args[index + 1..];
+            let binds = trailing.is_empty()
+                || (!json_before && trailing.len() == 1 && trailing[0].to_str() == Some("--json"));
+            if binds {
+                return None;
+            }
+            let dropped = trailing
+                .iter()
+                .find(|token| token.to_str() != Some("--json") || json_before)
+                .unwrap_or(&trailing[0]);
+            return Some(format!(
+                "error: stated argument {dropped:?} after `{flag}` would be dropped: {flag} displays and exits, so drop the trailing argument(s), or state {flag} last (for one subcommand, `<subcommand> --help` or `help <subcommand>`); nothing was executed"
+            ));
+        }
+        // A short cluster opening with the display letter
+        // (`-hV`, `-hx`, `-h=x`) displays and drops the rest
+        // of the token. A cluster opening with another letter
+        // is that flag's business (`-th` states a template),
+        // and clap has already judged it before any display.
+        if let Some(rest) = text.strip_prefix("-h").or_else(|| text.strip_prefix("-V")) {
+            if !rest.is_empty() {
+                let flag = if text.starts_with("-h") {
+                    "--help"
+                } else {
+                    "--version"
+                };
+                return Some(format!(
+                    "error: stated argument {text:?} would be dropped past `{flag}`: {flag} displays and exits, so state {flag} on its own and last; nothing was executed"
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Fold a recorded stderr failure into a binary's exit
 /// code: success becomes 1, failure codes pass through.
 pub fn exit_code_after_stderr_failure(code: ExitCode) -> ExitCode {

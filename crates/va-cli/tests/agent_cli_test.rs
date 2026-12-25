@@ -1108,3 +1108,113 @@ fn stated_argument_refusals_name_fix_arguments_not_inspect() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn help_and_version_refuse_stated_trailing_arguments_instead_of_dropping_them() {
+    // ADR-455: clap answers --help and --version the moment it
+    // reaches them and never validates what follows, so
+    // `--help roles` printed the top-level help at exit 0 with
+    // the stated subcommand dropped, `--version --root nope`
+    // printed the version, and `-hV` dropped the V. The cold
+    // agent that stated one token too many got a false success
+    // and had to guess whether its argument bound. A stated
+    // argument after a display flag now refuses by name at
+    // exit 2 (a JSON usage document when --json was stated);
+    // the display forms that bind still answer.
+    let base = std::env::temp_dir().join(format!("va-display-trailing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for args in [
+        vec!["--help", "roles"],
+        vec!["--help", "bogus"],
+        vec!["--version", "bogus"],
+        vec!["--version", "--root", "nope"],
+        vec!["-V", "--root", "."],
+        vec!["-hV"],
+        vec!["-Vh"],
+        vec!["-hx"],
+        vec!["status", "--help", "bogus"],
+        vec!["status", "--help", "--root", "."],
+        vec!["agent", "--help", "roles"],
+        vec!["agent", "roles", "--help", "bogus"],
+        vec!["--help", "--version"],
+        vec!["--version", "--help"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&base)
+            .output()
+            .expect("run vibe-assembly");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(
+            stderr.contains("would be dropped") && stderr.contains("nothing was executed"),
+            "{args:?}: {stderr}"
+        );
+    }
+    // With --json stated the refusal is the usage document the
+    // machine caller switches on, naming fix_arguments.
+    for args in [
+        vec!["--json", "--help", "bogus"],
+        vec!["--help", "--json", "bogus"],
+        vec!["--json", "--version", "bogus"],
+        vec!["status", "--help", "--json", "bogus"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&base)
+            .output()
+            .expect("run vibe-assembly");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let doc = json_of(&stdout);
+        assert_eq!(doc["kind"], "usage_error", "{args:?}: {stdout}");
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("would be dropped")),
+            "{args:?}: {stdout}"
+        );
+    }
+    // Survivors: the display flag last, one stated --json on
+    // either side of it, valid flags before it, and the help
+    // subcommand path clap validates whole.
+    for args in [
+        vec!["--help"],
+        vec!["--version"],
+        vec!["--json", "--help"],
+        vec!["--help", "--json"],
+        vec!["--json", "--version"],
+        vec!["--version", "--json"],
+        vec!["--root", ".", "--help"],
+        vec!["status", "--json", "--help"],
+        vec!["status", "--help", "--json"],
+        vec!["help", "status"],
+        vec!["agent", "roles", "--help"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&base)
+            .output()
+            .expect("run vibe-assembly");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    // The help subcommand path still refuses a stated extra
+    // through clap, never a silent display.
+    let (ok, _out, err) = run_cli(&base, &["help", "status", "bogus"]);
+    assert!(!ok && err.contains("unrecognized subcommand"), "{err}");
+    let _ = std::fs::remove_dir_all(&base);
+}

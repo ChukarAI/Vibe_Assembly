@@ -195,8 +195,21 @@ fn parse_desktop_args(
                 None => option_value(args, flag),
             };
         match flag {
-            "-V" | "--version" => return Ok(DesktopAction::Version),
-            "-h" | "--help" => return Ok(DesktopAction::Help),
+            // ADR-455: a stated argument after a display flag
+            // refuses instead of dropping behind the display,
+            // as in the CLI and agent binaries.
+            "-V" | "--version" | "-h" | "--help" => {
+                if let Some(trailing) = args.next() {
+                    return Err(format!(
+                        "stated argument {trailing:?} after `{flag}` would be dropped: {flag} displays and exits, so drop the trailing argument(s), or state {flag} last; nothing was executed"
+                    ));
+                }
+                return Ok(if matches!(flag, "-V" | "--version") {
+                    DesktopAction::Version
+                } else {
+                    DesktopAction::Help
+                });
+            }
             "--" => positional_only = true,
             "--design-preview"
             | "--design-preview-friendly"
@@ -591,6 +604,10 @@ mod tests {
                 parse_desktop_args(args(&[flag])),
                 Ok(DesktopAction::Version)
             ));
+            // ADR-455: a stated argument after the display
+            // flag refuses instead of dropping behind it.
+            let err = parse_desktop_args(args(&[flag, "--mode", "bogus"])).unwrap_err();
+            assert!(err.contains("would be dropped"), "{err}");
         }
     }
 
@@ -601,6 +618,10 @@ mod tests {
                 parse_desktop_args(args(&[flag])),
                 Ok(DesktopAction::Help)
             ));
+            // ADR-455: a stated argument after the display
+            // flag refuses instead of dropping behind it.
+            let err = parse_desktop_args(args(&[flag, "bogus"])).unwrap_err();
+            assert!(err.contains("would be dropped"), "{err}");
         }
         for option in [
             "--design-preview",

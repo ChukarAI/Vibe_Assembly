@@ -131,6 +131,20 @@ fn parse_cli() -> Cli {
             // not prose at exit 0 it must parse by eye. Without
             // --json the human rendering below is unchanged.
             let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            // ADR-455: clap never validates what follows a
+            // display flag, so a stated trailing argument
+            // dropped behind the help or version at exit 0.
+            // Refuse it by name at exit 2, as the JSON usage
+            // document when --json was stated.
+            if let Some(message) = va_core::process::display_trailing_refusal(&argv) {
+                if va_core::process::argv_requests_json(&argv) {
+                    let doc = va_core::process::usage_error_json(&message);
+                    va_core::process::print_stdout(format_args!("{doc}"), true);
+                } else {
+                    va_core::process::print_stderr(format_args!("{message}"), true);
+                }
+                std::process::exit(2);
+            }
             if va_core::process::argv_requests_json(&argv) {
                 let is_version = error.kind() == clap::error::ErrorKind::DisplayVersion;
                 let doc = va_core::process::display_json(&rendered.to_string(), is_version);

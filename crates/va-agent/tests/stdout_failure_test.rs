@@ -120,6 +120,35 @@ fn clap_and_stderr_failures_keep_exact_codes() {
         .unwrap();
     assert_eq!(output.status.signal(), Some(13));
 
+    // ADR-455: a stated argument after --help or --version
+    // refuses at exit 2 instead of dropping silently behind
+    // the display; one stated --json beside it still answers
+    // the display document.
+    for args in [
+        vec!["--help", "roles"],
+        vec!["--version", "bogus"],
+        vec!["-hV"],
+        vec!["roles", "--help", "bogus"],
+    ] {
+        let output = command(&cwd, &args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            stderr_of(&output).contains("would be dropped"),
+            "{args:?}: {}",
+            stderr_of(&output)
+        );
+    }
+    let output = command(&cwd, &["--help", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+
     // A usage error keeps clap's exit 2 even when stderr
     // cannot take the diagnostic; never the old panic 101.
     let output = command(&cwd, &["--no-such-flag"])
