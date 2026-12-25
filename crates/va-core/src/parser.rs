@@ -1519,10 +1519,7 @@ fn parse_queue_rows(section: &str) -> (Vec<QueueRow>, Vec<String>) {
         // and states no row, fail-closed, never a dropped
         // cell (ADR-274) and never a dropped row (ADR-446).
         if cells.len() != 6 {
-            note_unbound(
-                line,
-                format!("it states {} cells, expected 6", cells.len()),
-            );
+            note_unbound(line, format!("it states {} cells, expected 6", cells.len()));
             continue;
         }
         let cell = |column: usize| cells[map[column]].as_str();

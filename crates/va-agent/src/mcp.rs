@@ -1689,10 +1689,7 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
             Ok((tool_name, args)) => execute_tool(&tool_name, &args, start),
             Err(error) => Err(error),
         },
-        other => Err(json!({
-            "code": -32601,
-            "message": format!("Method not found: {other}")
-        })),
+        other => Err(unknown_method_error(other)),
     };
 
     let resp = match result {
@@ -2258,6 +2255,106 @@ fn structured_error(kind: &str, message: String, fix: Option<&str>) -> Value {
         data["fix"] = json!(fix);
     }
     json!({ "code": -32602, "message": message, "data": data })
+}
+
+/// ADR-447: the closest known spellings to a stated name
+/// that binds nothing, by edit distance. A suggestion is
+/// offered only when it is plausibly the intended spelling
+/// (distance at most a quarter of the longer name, at least
+/// 2); a name with no close neighbour suggests nothing
+/// rather than guessing.
+fn closest_names<'a>(stated: &str, known: &[&'a str]) -> Vec<&'a str> {
+    fn edit_distance(a: &str, b: &str) -> usize {
+        let a: Vec<char> = a.chars().collect();
+        let b: Vec<char> = b.chars().collect();
+        let mut previous: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.iter().enumerate() {
+            let mut current = vec![i + 1];
+            for (j, cb) in b.iter().enumerate() {
+                let substitution = previous[j] + usize::from(ca != cb);
+                current.push(substitution.min(previous[j + 1] + 1).min(current[j] + 1));
+            }
+            previous = current;
+        }
+        previous[b.len()]
+    }
+    let mut scored: Vec<(usize, &str)> = known
+        .iter()
+        .map(|name| (edit_distance(stated, name), *name))
+        .filter(|(distance, name)| {
+            *distance <= (stated.chars().count().max(name.chars().count()) / 4).max(2)
+        })
+        .collect();
+    scored.sort();
+    scored.truncate(3);
+    scored.into_iter().map(|(_, name)| name).collect()
+}
+
+/// ADR-447: an unknown tool name at the tools/call dispatch
+/// refuses with the closest known spelling, the valid set,
+/// and a `list_tools` next_action, the same evidence
+/// vibe_assembly_tool_detail already gave for an unknown
+/// name (ADR-166) instead of a bare not-found a cold agent
+/// must guess past.
+fn unknown_tool_error(unknown: &str) -> Value {
+    let catalog = tool_catalog();
+    let entries = catalog.as_array().cloned().unwrap_or_default();
+    let valid: Vec<&str> = entries.iter().filter_map(|e| e["name"].as_str()).collect();
+    let suggestions = closest_names(unknown, &valid);
+    let message = if suggestions.is_empty() {
+        format!("Unknown tool: {unknown}")
+    } else {
+        format!(
+            "Unknown tool: {unknown}; did you mean {}?",
+            suggestions.join(", ")
+        )
+    };
+    json!({
+        "code": -32601,
+        "message": message,
+        "data": {
+            "kind": "unknown_tool",
+            "message": message,
+            "suggestions": suggestions,
+            "fix": format!(
+                "valid names: {}; copy one exactly from tools/list",
+                valid.join(", ")
+            ),
+            "next_action": "list_tools",
+            "next_action_detail": "call tools/list for the catalog, or vibe_assembly_tool_detail with a valid name for its full description; nothing executed",
+        }
+    })
+}
+
+/// ADR-447: an unknown method refuses with the closest
+/// known method and the valid set instead of a bare
+/// not-found.
+fn unknown_method_error(unknown: &str) -> Value {
+    let known = ["initialize", "ping", "tools/list", "tools/call"];
+    let suggestions = closest_names(unknown, &known);
+    let message = if suggestions.is_empty() {
+        format!("Method not found: {unknown}")
+    } else {
+        format!(
+            "Method not found: {unknown}; did you mean {}?",
+            suggestions.join(", ")
+        )
+    };
+    json!({
+        "code": -32601,
+        "message": message,
+        "data": {
+            "kind": "unknown_method",
+            "message": message,
+            "suggestions": suggestions,
+            "fix": format!(
+                "valid methods: {}; notifications carry no id and execute nothing",
+                known.join(", ")
+            ),
+            "next_action": "call_known_method",
+            "next_action_detail": "retry with a valid method name copied exactly; nothing executed",
+        }
+    })
 }
 
 /// A sync failure as a structured MCP error: `data` is exactly
@@ -5021,10 +5118,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 &serde_json::to_value(&doc).unwrap_or(Value::Null),
             ))
         }
-        unknown => Err(json!({
-            "code": -32601,
-            "message": format!("Unknown tool: {unknown}")
-        })),
+        unknown => Err(unknown_tool_error(unknown)),
     }
 }
 
@@ -5749,6 +5843,75 @@ mod tests {
         .to_string();
         let resp_str = handle_mcp_request(&req, root).expect("response");
         serde_json::from_str(&resp_str).unwrap()
+    }
+
+    #[test]
+    fn mcp_unknown_tool_and_method_name_the_closest_known_instead_of_a_bare_not_found() {
+        // ADR-447: vibe_assembly_tool_detail already refused an
+        // unknown name with the valid set (ADR-166), and an
+        // unknown argument already lists the known arguments,
+        // but tools/call with a typo'd tool name and a typo'd
+        // method each answered a bare -32601 naming nothing the
+        // caller could switch on, so a cold agent had to guess
+        // the spelling or re-list and diff by eye. Both now
+        // name the closest known spelling, carry the structured
+        // kind/next_action data, and state the valid set.
+        let root = mcp_temp_root("unknown-tool-method");
+
+        let resp = call_tool(&root, "vibe_assembly_orientt", json!({ "query": "x" }));
+        assert_eq!(resp["error"]["code"], -32601, "{resp}");
+        assert_eq!(resp["error"]["data"]["kind"], "unknown_tool", "{resp}");
+        assert_eq!(resp["error"]["data"]["next_action"], "list_tools", "{resp}");
+        assert_eq!(
+            resp["error"]["data"]["suggestions"],
+            json!(["vibe_assembly_orient"]),
+            "{resp}"
+        );
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("vibe_assembly_orient"),
+            "{resp}"
+        );
+
+        // A name with no close neighbour still states the
+        // valid set instead of guessing a suggestion.
+        let resp = call_tool(&root, "totally_unrelated", json!({}));
+        assert_eq!(resp["error"]["data"]["kind"], "unknown_tool", "{resp}");
+        assert_eq!(resp["error"]["data"]["suggestions"], json!([]), "{resp}");
+        assert!(
+            resp["error"]["data"]["fix"]
+                .as_str()
+                .unwrap()
+                .contains("vibe_assembly_run_task"),
+            "{resp}"
+        );
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/lst",
+            "params": {}
+        })
+        .to_string();
+        let resp: Value =
+            serde_json::from_str(&handle_mcp_request(&req, &root).expect("response")).unwrap();
+        assert_eq!(resp["error"]["code"], -32601, "{resp}");
+        assert_eq!(resp["error"]["data"]["kind"], "unknown_method", "{resp}");
+        assert_eq!(
+            resp["error"]["data"]["suggestions"],
+            json!(["tools/list"]),
+            "{resp}"
+        );
+        assert!(
+            resp["error"]["data"]["fix"]
+                .as_str()
+                .unwrap()
+                .contains("tools/call"),
+            "{resp}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
