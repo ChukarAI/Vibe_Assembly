@@ -50,7 +50,10 @@ pub struct PriorArtMatch {
 /// The prior-art document every surface returns (ADR-425).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PriorArtDoc {
-    /// `precedent_found` | `no_precedent` | `empty_archive`.
+    /// `precedent_found` | `no_precedent` | `empty_archive`
+    /// | `truncated_archive` (no match in the searched
+    /// prefix of a source past the document cap, so no
+    /// precedent verdict can be claimed either way).
     pub status: String,
     pub query: String,
     /// Archive documents judged, per source stated in basis.
@@ -59,9 +62,14 @@ pub struct PriorArtDoc {
     /// Sources absent from this workspace, stated, never
     /// silently skipped.
     pub sources_absent: Vec<String>,
+    /// Sources stating more documents than the per-source
+    /// cap judged, so only a prefix was searched; stated,
+    /// never silently searched as the whole (ADR-441).
+    pub sources_truncated: Vec<String>,
     pub matches: Vec<PriorArtMatch>,
     pub matches_omitted: usize,
-    /// `read_precedent` | `proceed` | `seed_archive`.
+    /// `read_precedent` | `proceed` | `seed_archive`
+    /// | `search_truncated_sources`.
     pub next_action: String,
     pub next_action_detail: String,
 }
@@ -169,6 +177,7 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
     let mut docs: Vec<ArchiveDoc> = Vec::new();
     let mut sources_searched: Vec<String> = Vec::new();
     let mut sources_absent: Vec<String> = Vec::new();
+    let mut sources_truncated: Vec<String> = Vec::new();
 
     // Experience lessons through the checked load: a stated
     // lesson file that cannot bind refuses here too.
@@ -184,6 +193,9 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
         sources_absent.push("experience".to_string());
     } else {
         sources_searched.push("experience".to_string());
+        if store.entries().len() > PRIOR_ART_MAX_DOCS_PER_SOURCE {
+            sources_truncated.push("experience".to_string());
+        }
         for entry in store.entries().iter().take(PRIOR_ART_MAX_DOCS_PER_SOURCE) {
             docs.push(ArchiveDoc {
                 source: "experience",
@@ -213,9 +225,19 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
         };
         sources_searched.push(source.to_string());
         if source == "changelog" {
-            for line in raw.lines().take(PRIOR_ART_MAX_DOCS_PER_SOURCE) {
+            // The cap judges documents, not raw lines, so
+            // blank and short lines never spend it, and a
+            // document past the cap states the source as
+            // truncated instead of dropping silently
+            // (ADR-441).
+            let mut stated = 0usize;
+            for line in raw.lines() {
                 let line = line.trim();
                 if line.len() < 8 {
+                    continue;
+                }
+                stated += 1;
+                if stated > PRIOR_ART_MAX_DOCS_PER_SOURCE {
                     continue;
                 }
                 docs.push(ArchiveDoc {
@@ -225,11 +247,15 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
                     text: line.to_string(),
                 });
             }
+            if stated > PRIOR_ART_MAX_DOCS_PER_SOURCE {
+                sources_truncated.push(source.to_string());
+            }
         } else {
-            for (title, body) in split_sections(&raw)
-                .into_iter()
-                .take(PRIOR_ART_MAX_DOCS_PER_SOURCE)
-            {
+            let sections = split_sections(&raw);
+            if sections.len() > PRIOR_ART_MAX_DOCS_PER_SOURCE {
+                sources_truncated.push(source.to_string());
+            }
+            for (title, body) in sections.into_iter().take(PRIOR_ART_MAX_DOCS_PER_SOURCE) {
                 docs.push(ArchiveDoc {
                     source,
                     file,
@@ -298,6 +324,20 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
             "the archive holds no documents to judge (absent sources stated above), so no precedent can be claimed either way; proceed, and record the outcome as experience or an incident so the next check has something to find"
                 .to_string(),
         )
+    } else if matches.is_empty() && !sources_truncated.is_empty() {
+        // A no-match prefix is not proof of no precedent:
+        // the precedent may be stated past the cap, so
+        // the gate states the truncation and the exact
+        // search still owed instead of certifying proceed
+        // over documents it never judged (ADR-441).
+        (
+            "truncated_archive",
+            "search_truncated_sources",
+            format!(
+                "no record in the {total} archive documents searched matched the query tokens, but {} state more documents than the {PRIOR_ART_MAX_DOCS_PER_SOURCE} per-source cap judged, so only a prefix was searched and no precedent verdict can be claimed; search the truncated source file(s) directly for the query tokens before implementing, and record the outcome so the next check finds it",
+                sources_truncated.join(", ")
+            ),
+        )
     } else if matches.is_empty() {
         (
             "no_precedent",
@@ -307,11 +347,19 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
             ),
         )
     } else {
+        let truncated_note = if sources_truncated.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} truncated past the {PRIOR_ART_MAX_DOCS_PER_SOURCE} per-source cap, so further precedent may be stated past the searched prefix",
+                sources_truncated.join(", ")
+            )
+        };
         (
             "precedent_found",
             "read_precedent",
             format!(
-                "{} archive records matched ({} omitted past the cap); read the closest precedent before implementing, and state in the wave record how this attempt differs or why it repeats",
+                "{} archive records matched ({} omitted past the cap); read the closest precedent before implementing, and state in the wave record how this attempt differs or why it repeats{truncated_note}",
                 matches.len() + matches_omitted,
                 matches_omitted
             ),
@@ -324,6 +372,7 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
         documents_searched: total,
         sources_searched,
         sources_absent,
+        sources_truncated,
         matches,
         matches_omitted,
         next_action: next_action.to_string(),
@@ -335,12 +384,13 @@ pub fn prior_art(root: &Path, query: &str) -> Result<PriorArtDoc, String> {
 pub fn render_prior_art_text(doc: &PriorArtDoc) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "prior-art for {:?}: {} ({} documents searched, sources {}, absent {})\n",
+        "prior-art for {:?}: {} ({} documents searched, sources {}, absent {}, truncated {})\n",
         doc.query,
         doc.status,
         doc.documents_searched,
         doc.sources_searched.join(","),
-        doc.sources_absent.join(",")
+        doc.sources_absent.join(","),
+        doc.sources_truncated.join(",")
     ));
     for m in &doc.matches {
         out.push_str(&format!(
@@ -1193,7 +1243,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-
     #[test]
     fn incoherent_archive_source_refuses_instead_of_baseline_no_drift() {
         // ADR-440: the baseline fingerprint judged the raw
@@ -1245,6 +1294,58 @@ mod tests {
         );
         std::fs::remove_file(root.join(".ai/EXPERIENCE.md")).unwrap();
         assert_eq!(archive_baseline(&root, false).unwrap().status, "no_drift");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncated_archive_source_states_itself_instead_of_no_precedent() {
+        // ADR-441: the per-source document cap searched a
+        // prefix as the whole, so a precedent stated past
+        // the cap answered no_precedent with proceed, the
+        // exact false proof the gate exists to prevent.
+        // A truncated source now states itself, a
+        // no-match prefix never certifies proceed, a
+        // matched prefix still states precedent, and an
+        // archive exactly at the cap still binds whole.
+        let root = temp_root("truncated");
+        let mut lines: Vec<String> = (0..PRIOR_ART_MAX_DOCS_PER_SOURCE)
+            .map(|i| format!("- filler record {i} about unrelated work"))
+            .collect();
+        lines.push("- quantum telescope scheduling precedent decided".to_string());
+        std::fs::write(root.join(".ai/changelog.md"), lines.join("\n") + "\n").unwrap();
+
+        let doc = prior_art(&root, "quantum telescope scheduling").unwrap();
+        assert_eq!(doc.status, "truncated_archive", "{doc:?}");
+        assert_eq!(doc.next_action, "search_truncated_sources", "{doc:?}");
+        assert_eq!(doc.sources_truncated, vec!["changelog".to_string()]);
+        assert_eq!(doc.documents_searched, PRIOR_ART_MAX_DOCS_PER_SOURCE);
+        assert!(doc.matches.is_empty(), "{doc:?}");
+        assert!(
+            doc.next_action_detail.contains("changelog"),
+            "{}",
+            doc.next_action_detail
+        );
+
+        // Precedent inside the searched prefix still binds,
+        // with the truncation stated beside it.
+        let doc = prior_art(&root, "filler record unrelated").unwrap();
+        assert_eq!(doc.status, "precedent_found", "{doc:?}");
+        assert_eq!(doc.next_action, "read_precedent", "{doc:?}");
+        assert_eq!(doc.sources_truncated, vec!["changelog".to_string()]);
+        assert!(
+            doc.next_action_detail.contains("truncated"),
+            "{}",
+            doc.next_action_detail
+        );
+
+        // Exactly at the cap the archive binds whole: no
+        // truncation, and no match honestly proceeds.
+        lines.pop();
+        std::fs::write(root.join(".ai/changelog.md"), lines.join("\n") + "\n").unwrap();
+        let doc = prior_art(&root, "quantum telescope scheduling").unwrap();
+        assert_eq!(doc.status, "no_precedent", "{doc:?}");
+        assert_eq!(doc.next_action, "proceed", "{doc:?}");
+        assert!(doc.sources_truncated.is_empty(), "{doc:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

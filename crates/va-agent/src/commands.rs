@@ -1900,7 +1900,11 @@ pub enum AgentCommand {
     /// or wave, search the archive (experience, decisions,
     /// changelog, known bugs, incidents) for what was already
     /// tried. Read-only; switch on next_action:
-    /// read_precedent | proceed | seed_archive. A stated
+    /// read_precedent | proceed | seed_archive |
+    /// search_truncated_sources (a source past the
+    /// per-source document cap states itself in
+    /// sources_truncated, and a no-match searched prefix
+    /// never certifies proceed, ADR-441). A stated
     /// decisions, changelog, or known-bugs record inside
     /// `.ai/` under a case-variant, hyphen, or backup name,
     /// or a known-bugs record at the root, refuses by name

@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1614 tests in the workspace (1612 passing locally; the 2
+**Current status:** 1615 tests in the workspace (1613 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1153,10 +1153,16 @@ vibe-assembly-agent orient --query "how does routing work" --budget-bytes 20000 
 the workspace archive — experience lessons, decisions, changelog,
 known bugs, and incidents — for what was already tried. The document
 states `status` (`precedent_found` | `no_precedent` |
-`empty_archive`), ranked matches with source, matched tokens,
-strength, and a bounded excerpt, the documents and sources searched
-(absent sources stated, never silently skipped), and one exact
-`next_action` (`read_precedent` | `proceed` | `seed_archive`).
+`empty_archive` | `truncated_archive`), ranked matches with
+source, matched tokens, strength, and a bounded excerpt, the
+documents and sources searched (absent sources stated, never
+silently skipped), and one exact `next_action`
+(`read_precedent` | `proceed` | `seed_archive` |
+`search_truncated_sources`). A source stating more documents
+than the per-source cap judged states itself in
+`sources_truncated`, and a no-match searched prefix answers
+`truncated_archive` instead of certifying `proceed` over
+documents never judged (ADR-441).
 Question stopwords never seed; an empty or stopword-only query
 refuses naming `query`. An archive file that exists but cannot be
 read refuses naming the file instead of answering as an empty
@@ -1230,7 +1236,7 @@ produces them:
 | plan create/run/step/status/cancel | `run_plan`, `wait`, `submit_step`, `inspect`, `none` |
 | `init --json` | `doctor`, `inspect` |
 | `orient` | `expand`, `cut_slice`, `budget_exhausted` |
-| `prior-art` | `read_precedent`, `proceed`, `seed_archive` |
+| `prior-art` | `read_precedent`, `proceed`, `seed_archive`, `search_truncated_sources` |
 
 Every failure on the agent surface reports a structured error
 `{"error": {"code", "message", "fix", "suggestions", "alternatives"}}`,
@@ -1329,7 +1335,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1614 tests (1612 passing locally; 2 pre-existing sandbox
+Current workspace: **1615 tests (1613 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
