@@ -2107,3 +2107,107 @@ fn comma_list_empty_entries_refuse_instead_of_clearing_stored_config() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn eval_out_refuses_to_destroy_a_stated_destination() {
+    // ADR-471: `agent eval --out` overwrote whatever file the
+    // caller named, first as the per-attempt checkpoint and
+    // again as the final report: an ordinary existing file, a
+    // `.env` secret, and a path inside `.ai/` all became the
+    // eval report at exit 0, after the attempts had already
+    // burned. The destination judgement ADR-470 shared for
+    // diagram export never reached this writer. A previous
+    // eval report still rewrites in place, checkpoint shape
+    // included.
+    let (base, root) = fresh_workspace("eval-out");
+    let fixture = root.join("fix/already/seed");
+    std::fs::create_dir_all(&fixture).unwrap();
+    std::fs::write(fixture.join("hello.txt"), "hello\n").unwrap();
+    std::fs::write(
+        root.join("fix/already/fixture.json"),
+        r#"{"kind":"create","task":"Ensure hello.txt contains hello.","check":{"command":"cat hello.txt","stdout_exact":"hello"}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("script.json"), r#"["{\"done\":true}"]"#).unwrap();
+    let run_eval = |fixtures: &str, out: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args([
+                "agent",
+                "eval",
+                "--fixtures",
+                fixtures,
+                "--offline-script",
+                "script.json",
+                "--out",
+                out,
+                "--json",
+            ])
+            .current_dir(&root)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run agent eval");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    };
+
+    // The destination refuses before fixtures load or any
+    // attempt runs: even a missing fixtures dir reports the
+    // stated --out first, and the file stays byte-identical.
+    std::fs::write(root.join("report.json"), "ORIGINAL\n").unwrap();
+    let (code, stdout, stderr) = run_eval("no-such-fixtures", "report.json");
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("\"next_action\":\"fix_arguments\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("not an eval report"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("report.json")).unwrap(),
+        "ORIGINAL\n"
+    );
+
+    // A secret-named destination refuses by name, stated or
+    // reached through an innocent symlink.
+    std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    let (code, stdout, stderr) = run_eval("fix", ".env");
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("secret"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(root.join(".env")).unwrap(),
+        "SECRET=1\n"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join(".env"), root.join("link.json")).unwrap();
+        let (code, stdout, stderr) = run_eval("fix", "link.json");
+        assert_eq!(code, 1, "{stdout} {stderr}");
+        assert_eq!(
+            std::fs::read_to_string(root.join(".env")).unwrap(),
+            "SECRET=1\n"
+        );
+    }
+
+    // The workspace state tree is never a report destination.
+    let (code, stdout, stderr) = run_eval("fix", ".ai/report.json");
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains(".ai/"), "{stdout}");
+    assert!(!root.join(".ai/report.json").exists());
+
+    // Survivors: a new ordinary path writes the report, and
+    // rerunning over the previous report still binds.
+    std::fs::remove_file(root.join("report.json")).unwrap();
+    let (code, stdout, stderr) = run_eval("fix", "report.json");
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let report = std::fs::read_to_string(root.join("report.json")).unwrap();
+    assert!(report.contains("\"run_count\": 1"), "{report}");
+    let (code, stdout, stderr) = run_eval("fix", "report.json");
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(std::fs::read_to_string(root.join("report.json"))
+        .unwrap()
+        .contains("\"run_count\": 1"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

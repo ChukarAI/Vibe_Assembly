@@ -1917,7 +1917,7 @@ pub enum AgentCommand {
         /// Keep attempt workspaces on disk for inspection
         #[arg(long)]
         keep_workspaces: bool,
-        /// Also write the full JSON report to this file
+        /// Also write the full JSON report to this file (a previous eval report rewrites in place; any other existing file, a secret path, and a path inside .ai/ refuse before any attempt runs)
         #[arg(long)]
         out: Option<PathBuf>,
         /// Emit machine-readable JSON
@@ -2191,6 +2191,49 @@ fn run_eval_command(
     let roles_file = resolve_stated_opt(stated_root, roles_file);
     let offline_script_file = resolve_stated_opt(stated_root, offline_script_file);
     let out = resolve_stated_opt(stated_root, out);
+    // ADR-471: the stated report destination binds before
+    // fixtures load or any attempt runs. `--out` used to
+    // overwrite whatever file the caller named, first as
+    // the per-attempt checkpoint and again as the final
+    // report, a `.env` secret and a path inside `.ai/`
+    // included, after the attempts had already burned; the
+    // destination judgement ADR-470 shared for diagram
+    // export never reached this writer. An existing file
+    // rewrites only when it is a previous eval report,
+    // checkpoint shape included; anything else at the path
+    // is the caller's data.
+    if let Some(out_path) = out.as_deref() {
+        if let Some(error) = va_harness::operator_out_destination_error(
+            root,
+            out_path,
+            "eval report",
+            "eval-report.json",
+        ) {
+            return agent_refuse_arguments(&error, json);
+        }
+        if out_path.symlink_metadata().is_ok() {
+            let previous_report =
+                va_core::router::read_operator_text(out_path, va_core::router::SOURCE_MAX_BYTES)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .is_some_and(|doc| {
+                        doc.get("fixtures").is_some_and(|v| v.is_array())
+                            && doc.get("fixture_count").is_some_and(|v| v.is_u64())
+                            && doc.get("run_count").is_some_and(|v| v.is_u64())
+                            && doc.get("passes").is_some_and(|v| v.is_u64())
+                            && doc.get("pass_rate").is_some_and(|v| v.is_number())
+                    });
+            if !previous_report {
+                return agent_refuse_arguments(
+                    &format!(
+                        "--out {} already exists and is not an eval report; refusing to overwrite it, choose a new path for the eval report or remove the file first",
+                        out_path.display()
+                    ),
+                    json,
+                );
+            }
+        }
+    }
     let mut fixtures = match load_fixtures(&fixtures_dir) {
         Ok(fixtures) => fixtures,
         Err(e) => {
