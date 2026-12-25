@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1611 tests in the workspace (1609 passing locally; the 2
+**Current status:** 1613 tests in the workspace (1611 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1114,8 +1114,11 @@ written, the receipt in the document is the record, and stated spend is
 validated for coherence, not server-verified: a stated spend below
 the seen entries' own reveal cost refuses by name as an incoherent
 receipt instead of revealing past the stated budget while the
-receipt certifies cumulative spend inside it (ADR-435). An empty repo
-answers `status: empty` with a detail saying no slice exists.
+receipt certifies cumulative spend inside it (ADR-435). The `.ai/`
+contract blocks never spend the orientation budget (the archive
+surfaces own them); they enter only when the query names their path
+(ADR-438). An empty repo answers `status: empty` with a detail
+saying no slice exists.
 
 **Matcher (ADR-423).** Question stopwords (`how`, `does`, `work`, ...)
 never seed matching; each entry states `match_strength`, the inverse
@@ -1315,7 +1318,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1611 tests (1609 passing locally; 2 pre-existing sandbox
+Current workspace: **1613 tests (1611 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

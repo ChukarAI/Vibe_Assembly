@@ -1024,6 +1024,18 @@ pub struct OrientDoc {
     pub next_action_detail: String,
 }
 
+/// Round to 6 decimals for the orient document, normalising
+/// negative zero: a cold agent switching on the JSON must
+/// never read `-0.0` as a distinct strength or score.
+fn rounded6(value: f64) -> f64 {
+    let rounded = (value * 1_000_000.0).round() / 1_000_000.0;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
 /// Word segments of a symbol name or path for query matching:
 /// split on non-alphanumerics and camelCase transitions,
 /// lowercased. Segment equality (never substring) keeps a
@@ -1194,6 +1206,16 @@ impl RepoMap {
                 .cloned()
                 .collect();
             let path_match = !path_tokens.is_empty();
+            // ADR-438: the `.ai/` contract is owned by the
+            // archive surfaces (prior-art, incidents,
+            // baseline); orientation reveals the file/symbol
+            // map for cutting a slice, so contract blocks
+            // enter only when the query names their path,
+            // never as graph-rank padding spending the budget
+            // a cold agent stated for source.
+            if display.starts_with(".ai/") && !path_match {
+                continue;
+            }
             if file.symbols.is_empty() {
                 for block in &file.blocks {
                     let symbol = format!("block_{:04X}", (block.hash >> 48) as u16);
@@ -1306,7 +1328,7 @@ impl RepoMap {
                     (1.0 + total_entries as f64 / df).ln()
                 })
                 .sum();
-            item.entry.match_strength = (strength * 1_000_000.0).round() / 1_000_000.0;
+            item.entry.match_strength = rounded6(strength);
         }
         let rarest_df = token_df.values().copied().min().unwrap_or(0);
         let narrow_cap = (total_entries / 20).max(10);
@@ -1353,7 +1375,7 @@ impl RepoMap {
                     .get(&(item.file_path.clone(), item.entry.symbol.clone()))
                     .copied()
                     .unwrap_or(0.0);
-                item.entry.score = (score * 1_000_000.0).round() / 1_000_000.0;
+                item.entry.score = rounded6(score);
             }
         }
         ranked.sort_by(|a, b| {
@@ -6006,6 +6028,52 @@ mod edge_tests {
         }
         // Measured after numbers, pinned exactly.
         assert_eq!((tp, fp, fn_), (9, 1, 0));
+    }
+
+    #[test]
+    fn orient_never_spends_budget_on_ai_contract_blocks() {
+        // ADR-438 cold-agent rehearsal: in a fresh workspace
+        // the first orient call spent 3,893 of a 4,000-byte
+        // budget revealing 16 `.ai/*.md` contract blocks and
+        // no source, ending budget_exhausted. The archive
+        // surfaces own `.ai/`; orientation is the file/symbol
+        // map for cutting a slice, so contract blocks enter
+        // only when the query names their path.
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(
+            Path::new(".ai/active_task.md"),
+            "# Active task\n\nShip the thing.\n\n## Notes\n\nMore contract text here.\n",
+        );
+        map.add_file(
+            Path::new(".ai/current_state.md"),
+            "# Current state\n\nWave notes and decisions live here.\n",
+        );
+        map.add_file(
+            Path::new("src/router.rs"),
+            "pub fn route_request() { dispatch_model(); }\npub fn dispatch_model() {}\n",
+        );
+        // Vague query: graph-rank padding must reveal source,
+        // never contract blocks.
+        let doc = map.orient(&orient_request("hello", 4_000)).unwrap();
+        assert!(
+            doc.files_revealed.iter().all(|f| !f.starts_with(".ai/")),
+            "contract blocks spent the budget: {:?}",
+            doc.files_revealed
+        );
+        assert!(doc.files_revealed.contains(&"src/router.rs".to_string()), "{doc:?}");
+        assert!(
+            !serde_json::to_string(&doc).unwrap().contains("-0.0"),
+            "negative zero in orient document: {doc:?}"
+        );
+        // A query naming the contract path still finds it.
+        let doc = map
+            .orient(&orient_request("active task contract", 4_000))
+            .unwrap();
+        assert!(
+            doc.files_revealed.contains(&".ai/active_task.md".to_string()),
+            "named contract file must bind: {:?}",
+            doc.files_revealed
+        );
     }
 
     #[test]
