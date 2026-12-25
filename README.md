@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1645 tests in the workspace (1643 passing locally; the 2
+**Current status:** 1646 tests in the workspace (1644 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -539,8 +539,8 @@ Chat / Architect remains a hard read-only boundary.
 | `session` | Inspect or mutate the transactional session DAG |
 | `mcp` | Start the Model Context Protocol server over stdio |
 | `agent` | Agent-facing surface: per-role model map, Router model discovery, structured runs (all with `--json`) |
-| `patch` | Apply a hash-anchored patch by block hash |
-| `blocks` | List block hashes in a file |
+| `patch` | Apply a hash-anchored patch by block hash (a secret-looking or `.ai/` state file refuses with `fix_arguments`, symlink included; ADR-472) |
+| `blocks` | List block hashes in a file (a secret-looking or `.ai/` state file refuses with `fix_arguments`, symlink included, so no first line ever prints; ADR-472) |
 | `harness inspect` | Show the six harness surfaces, per-task overlays, and EXPERIENCE.md lessons; an overlay or experience file that cannot bind (wrong name, suffix, or folder) refuses instead of reporting pristine or zero lessons |
 | `computer-use policy` | Print the default Computer Use safety policy (dry-run core) |
 | `computer-use dry-run <plan.json>` | Validate and simulate a Computer Use action batch against the safety policy without touching the OS |
@@ -1391,7 +1391,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1645 tests (1643 passing locally; 2 pre-existing sandbox
+Current workspace: **1646 tests (1644 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

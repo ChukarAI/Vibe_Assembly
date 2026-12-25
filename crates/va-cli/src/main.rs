@@ -653,8 +653,9 @@ enum Command {
     /// Start the Model Context Protocol (MCP) server over piped stdio (a terminal stdin refuses by name instead of waiting silently)
     Mcp,
     /// Apply a hash-anchored patch, addressing the target by block hash
+    /// (a secret-looking or .ai/ state file refuses, symlink included)
     Patch {
-        /// File to patch
+        /// File to patch (never a secret-looking or .ai/ state file)
         file: PathBuf,
         /// Target block hash, e.g. 3A7F or the full 64-bit value
         /// (required to patch; refused beside --list)
@@ -670,8 +671,9 @@ enum Command {
         json: bool,
     },
     /// List the block hashes in a file
+    /// (a secret-looking or .ai/ state file refuses, symlink included)
     Blocks {
-        /// File to inspect
+        /// File to inspect (never a secret-looking or .ai/ state file)
         file: PathBuf,
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -2819,9 +2821,50 @@ fn run_summary(root: &Path) -> ExitCode {
 
 // ---- harness-backed commands ------------------------------------------------
 
+/// ADR-472: judge the caller-named blocks/patch file before
+/// any read. A block signature is the full trimmed first
+/// line, so listing a secret file printed its first line in
+/// text and JSON, and patching rewrote secret or `.ai/`
+/// state files, bypassing the ADR-042 denylist the MCP
+/// twins enforce. The judgement binds the stated spelling
+/// and the canonical target, so an innocent-named symlink
+/// to either shape refuses as the file it resolves to. A
+/// missing secret-looking path refuses the same way, so the
+/// refusal is no existence oracle. `None` means an ordinary
+/// file, which lists and patches as before.
+fn blocks_patch_file_error(file: &Path) -> Option<String> {
+    fn inside_ai_tree(path: &Path) -> bool {
+        path.components().any(|component| {
+            let lowered = component.as_os_str().to_string_lossy().to_lowercase();
+            let base = lowered.split(':').next().unwrap_or("");
+            base.trim_end_matches(['.', ' ']) == ".ai"
+        })
+    }
+    let canonical = file.canonicalize().ok();
+    let judged = std::iter::once(file).chain(canonical.as_deref());
+    for path in judged {
+        if inside_ai_tree(path) {
+            return Some(format!(
+                "file {} is inside .ai/, the workspace agent-state tree; refusing to list or patch state files, choose an ordinary source file outside .ai/",
+                file.display()
+            ));
+        }
+        if va_harness::is_secret_path(path) {
+            return Some(format!(
+                "file {} matches the ADR-042 secret denylist and is never listed or patched; choose an ordinary source file outside secret-looking locations",
+                file.display()
+            ));
+        }
+    }
+    None
+}
+
 /// Print every block in a file with its hash and line range - the discovery
 /// step an agent performs before patching.
 fn run_blocks(file: &Path, json: bool) -> ExitCode {
+    if let Some(message) = blocks_patch_file_error(file) {
+        return refuse(json, 2, &message);
+    }
     let source = match va_core::router::read_operator_text(file, va_core::router::SOURCE_MAX_BYTES)
     {
         Ok(s) => s,
@@ -2883,6 +2926,11 @@ fn run_patch(
     list: bool,
     json: bool,
 ) -> ExitCode {
+    // ADR-472: the same file judgement as blocks, before
+    // --list, the target check, or any read or write.
+    if let Some(message) = blocks_patch_file_error(file) {
+        return refuse(json, 2, &message);
+    }
     if list {
         // ADR-341: --list only shows hashes; a --target or
         // replacement beside it used to drop silently at exit 0

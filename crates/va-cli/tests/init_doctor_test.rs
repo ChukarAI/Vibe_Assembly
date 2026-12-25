@@ -3084,3 +3084,112 @@ fn empty_chat_persists_no_conversation_and_never_wipes_the_session() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn blocks_and_patch_refuse_secret_and_ai_state_files() {
+    // ADR-472: `blocks` and `patch` handed the caller-named
+    // file straight to the reader, so a block signature (the
+    // full trimmed first line) printed a secret file's first
+    // line in text and JSON, and `patch` rewrote secret or
+    // `.ai/` state files, bypassing the ADR-042 denylist the
+    // MCP twins enforce. Fixture contents are harmless
+    // placeholders; only the path shapes matter.
+    let base = std::env::temp_dir().join(format!("va-blocks-patch-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join(".ai")).unwrap();
+    std::fs::write(base.join(".env"), "placeholder-first-line\nsecond\n").unwrap();
+    std::fs::write(base.join(".ai/state.txt"), "placeholder-state-line\nsecond\n").unwrap();
+    std::fs::write(base.join("code.rs"), "fn main() {}\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(base.join(".env"), base.join("alias.rs")).unwrap();
+        std::os::unix::fs::symlink(base.join(".ai/state.txt"), base.join("state-alias.rs"))
+            .unwrap();
+    }
+
+    // Secret and state shapes refuse on every surface, in
+    // JSON with fix_arguments, and print no file content.
+    let mut refused: Vec<Vec<&str>> = vec![
+        vec!["blocks", ".env", "--json"],
+        vec!["blocks", ".env"],
+        vec!["blocks", ".ai/state.txt", "--json"],
+        vec!["patch", ".env", "--list", "--json"],
+        vec!["patch", ".ai/state.txt", "--list", "--json"],
+        vec!["patch", ".env", "--target", "0000", "replacement", "--json"],
+        vec![
+            "patch",
+            ".ai/state.txt",
+            "--target",
+            "0000",
+            "replacement",
+            "--json",
+        ],
+    ];
+    #[cfg(unix)]
+    {
+        refused.push(vec!["blocks", "alias.rs", "--json"]);
+        refused.push(vec!["blocks", "state-alias.rs", "--json"]);
+        refused.push(vec![
+            "patch",
+            "alias.rs",
+            "--target",
+            "0000",
+            "replacement",
+            "--json",
+        ]);
+        refused.push(vec![
+            "patch",
+            "state-alias.rs",
+            "--target",
+            "0000",
+            "replacement",
+            "--json",
+        ]);
+    }
+    for args in &refused {
+        let (code, stdout, stderr) = run_cli_full(&base, args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        assert!(
+            !stdout.contains("placeholder") && !stderr.contains("placeholder"),
+            "{args:?} printed file content: {stdout} {stderr}"
+        );
+        if args.contains(&"--json") {
+            assert!(
+                stdout.contains("\"next_action\":\"fix_arguments\""),
+                "{args:?}: {stdout}"
+            );
+        }
+        assert!(
+            stdout.contains("secret") || stdout.contains(".ai/") || stderr.contains("secret") || stderr.contains(".ai/"),
+            "{args:?} must name the refusal: {stdout} {stderr}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(base.join(".env")).unwrap(),
+        "placeholder-first-line\nsecond\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base.join(".ai/state.txt")).unwrap(),
+        "placeholder-state-line\nsecond\n"
+    );
+
+    // Survivors: an ordinary file lists and patches as before.
+    let (code, stdout, stderr) = run_cli_full(&base, &["blocks", "code.rs", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("fn main"), "{stdout}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let hash = doc["blocks"][0]["full_hash"].as_str().unwrap().to_string();
+    let (code, stdout, stderr) = run_cli_full(&base, &["patch", "code.rs", "--list", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &["patch", "code.rs", "--target", &hash, "fn main() { let _x = 1; }\n", "--json"],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(base.join("code.rs")).unwrap(),
+        "fn main() { let _x = 1; }\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
