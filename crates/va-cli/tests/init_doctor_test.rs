@@ -2962,10 +2962,126 @@ fn unknown_chat_slash_commands_refuse_locally_instead_of_sending_to_the_model() 
     // Survivors: the exact /status and /handoff commands
     // still bind after the refusals, and /exit still exits.
     assert!(stdout.contains("model="), "{stdout}");
-    assert!(stdout.contains("saved"), "{stdout}");
-    // No refused line persisted as a user turn.
+    // ADR-468: refused lines alone persist no conversation
+    // at all, so nothing claims a save and no zero-turn
+    // thread is listed.
+    assert!(stdout.contains("nothing was saved"), "{stdout}");
     let (code, stdout, stderr) = run_cli_full(&base, &["chat", "list", "--json"]);
     assert_eq!(code, 0, "{stdout} {stderr}");
-    assert!(stdout.contains("\"user_turns\": 0"), "{stdout}");
+    assert_eq!(stdout.trim(), "[]", "{stdout}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn empty_chat_persists_no_conversation_and_never_wipes_the_session() {
+    // ADR-468: interactive chat created and persisted an
+    // empty "New chat" conversation before the first line
+    // was read, and on exit overwrote .ai/session.jsonl
+    // with its own empty session. A stranger who opened
+    // chat and left (EOF, /exit, only refused slash
+    // commands, or a non-UTF-8 line) polluted `chat list`
+    // with a zero-turn thread and wiped the recorded
+    // session trajectory, in a mode the banner calls
+    // read-only. Nothing persists until a real question is
+    // asked; a continued conversation with no new question
+    // is left byte-identical too.
+    let base = std::env::temp_dir().join(format!("va-empty-chat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    let session_seed = "{\"id\":1,\"parents\":[],\"label\":\"prompt\",\"content_hash\":0,\"state_hash\":0}\n{\"id\":2,\"parents\":[1],\"label\":\"thought\",\"content_hash\":0,\"state_hash\":0}\n";
+    std::fs::write(base.join(".ai/session.jsonl"), session_seed).unwrap();
+
+    let run_chat_stdin = |args: &[&str], stdin_bytes: &[u8]| -> (i32, String, String) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(args)
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn vibe-assembly chat");
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .expect("chat stdin")
+                .write_all(stdin_bytes)
+                .expect("write chat stdin");
+        }
+        let output = child.wait_with_output().expect("wait for chat");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    };
+    let assert_nothing_persisted = |stdout: &str| {
+        assert_eq!(
+            std::fs::read_to_string(base.join(".ai/session.jsonl")).unwrap(),
+            session_seed,
+            "empty chat must not wipe the session trajectory: {stdout}"
+        );
+        let chats = base.join(".ai/chats");
+        let persisted: Vec<_> = if chats.is_dir() {
+            std::fs::read_dir(&chats).unwrap().collect()
+        } else {
+            Vec::new()
+        };
+        assert!(
+            persisted.is_empty(),
+            "empty chat must persist no conversation file: {stdout}"
+        );
+    };
+
+    for (stdin_bytes, want_code) in [
+        (&b""[..], 0),
+        (&b"/bogus\n/status\n/handoff\n/exit\n"[..], 0),
+        (&b"\xff\xfe\n"[..], 1),
+    ] {
+        let (code, stdout, stderr) = run_chat_stdin(&["chat"], stdin_bytes);
+        assert_eq!(code, want_code, "{stdout} {stderr}");
+        assert_nothing_persisted(&stdout);
+        if want_code == 0 {
+            assert!(
+                stdout.contains("nothing was saved"),
+                "empty chat states nothing was saved: {stdout}"
+            );
+            assert!(
+                !stdout.contains(" saved ·"),
+                "empty chat never claims a save: {stdout}"
+            );
+        }
+    }
+    let (code, stdout, stderr) = run_cli_full(&base, &["chat", "list", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(stdout.trim(), "[]", "no zero-turn thread listed: {stdout}");
+
+    // Survivor: continuing a persisted conversation and
+    // asking nothing leaves both files byte-identical and
+    // states the conversation is unchanged, not saved.
+    std::fs::create_dir_all(base.join(".ai/chats")).unwrap();
+    let conversation_seed =
+        "{\"type\":\"conversation\",\"id\":\"chat-seeded\",\"title\":\"Seeded\",\"created_ms\":1}\n";
+    std::fs::write(base.join(".ai/chats/chat-seeded.jsonl"), conversation_seed).unwrap();
+    let (code, stdout, stderr) =
+        run_chat_stdin(&["chat", "--continue", "chat-seeded"], b"/exit\n");
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("unchanged"),
+        "continued empty chat states unchanged: {stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base.join(".ai/chats/chat-seeded.jsonl")).unwrap(),
+        conversation_seed
+    );
+    assert_eq!(
+        std::fs::read_to_string(base.join(".ai/session.jsonl")).unwrap(),
+        session_seed
+    );
+
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -4337,13 +4337,15 @@ fn run_chat(
             None,
         ),
     };
+    // ADR-468: a new conversation persists only when the
+    // first real question is asked. Creating it here, before
+    // the first line is read, persisted an empty "New chat"
+    // thread for a stranger who opened chat and left, and
+    // the exit path then overwrote .ai/session.jsonl with
+    // this chat's empty session, wiping the recorded
+    // trajectory in a mode the banner calls read-only.
     let mut persisted = continue_id.is_some();
-    if !persisted {
-        match create_conversation(root, &conversation) {
-            Ok(_) => persisted = true,
-            Err(e) => eprintln!(" {}⚠ conversation not persisted: {e}{}", p.red, p.reset),
-        }
-    }
+    let mut asked_question = false;
 
     println!();
     println!(
@@ -4404,6 +4406,17 @@ fn run_chat(
             continue;
         }
 
+        if !asked_question {
+            asked_question = true;
+            if !persisted {
+                match create_conversation(root, &conversation) {
+                    Ok(_) => persisted = true,
+                    Err(e) => {
+                        eprintln!(" {}⚠ conversation not persisted: {e}{}", p.red, p.reset)
+                    }
+                }
+            }
+        }
         session.push(NodeKind::Prompt {
             role: "user".to_string(),
             text: question.to_string(),
@@ -4508,6 +4521,23 @@ fn run_chat(
         }
     }
 
+    // ADR-468: with no question asked there is nothing to
+    // persist, and persisting the empty (or merely reseeded)
+    // session would overwrite the recorded trajectory.
+    if !asked_question {
+        if continue_id.is_some() {
+            println!(
+                " {}conversation {} unchanged · no new turns; read-only mode never wrote project files{}",
+                p.dim, conversation.id, p.reset
+            );
+        } else {
+            println!(
+                " {}no question asked, so nothing was saved; read-only mode never wrote project files{}",
+                p.dim, p.reset
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
     persist_session(root, &session);
     // Claim only what persisted (ADR-182): a failed create
     // or append used to end with "saved" anyway.

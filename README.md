@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1641 tests in the workspace (1639 passing locally; the 2
+**Current status:** 1642 tests in the workspace (1640 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -293,7 +293,9 @@ and prompt bytes when a model call produced it. **Turn into task** hands
 the conversation to Agent mode as a bounded summary prefilled in the
 composer for review — nothing runs until you send it. The CLI mirrors the
 store: `chat list`, `chat show <id>`, `chat handoff <id>`, and
-`chat --continue <id>`. Chat mode stays labelled beta until its Windows
+`chat --continue <id>`; a CLI chat that asks nothing persists no
+conversation and never overwrites the recorded session trajectory
+(ADR-468). Chat mode stays labelled beta until its Windows
 visual verdict lands.
 
 **Sync bundle (beta).** `sync export <file>` writes one portable JSONL
@@ -1383,7 +1385,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1641 tests (1639 passing locally; 2 pre-existing sandbox
+Current workspace: **1642 tests (1640 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
