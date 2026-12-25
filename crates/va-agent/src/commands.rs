@@ -108,6 +108,31 @@ pub fn scope_label(scope: RoleScope) -> String {
     }
 }
 
+/// Split one stated comma list (ADR-469). An empty value
+/// states no entries (the documented clear for
+/// --fallbacks/--tools/--gate-exclude-packages), but an
+/// empty entry inside a stated list (`x,,y`, `,x`, `x,`,
+/// and above all the separator-only `,,`) refuses by name
+/// instead of dropping silently: `,,` used to clear the
+/// stored fallback chain, tool scope, and gate exclusion
+/// at exit 0, although only an empty value states a clear.
+fn comma_list_entries<'a>(flag: &str, value: &'a str) -> Result<Vec<&'a str>, String> {
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for part in value.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            return Err(format!(
+                "{flag} states an empty entry in `{value}`; separate entries with single commas and name every entry"
+            ));
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
 /// Parse a `--fallbacks` flag: comma list of model ids. An empty value
 /// clears the chain. Each id must be one usable model token
 /// (ADR-386: no whitespace or invisible/direction characters);
@@ -115,11 +140,7 @@ pub fn scope_label(scope: RoleScope) -> String {
 /// against the primary on the round-trip before anything lands on disk).
 pub fn parse_fallbacks_flag(s: &str) -> Result<Vec<String>, String> {
     let mut list = Vec::new();
-    for part in s.split(',') {
-        let id = part.trim();
-        if id.is_empty() {
-            continue;
-        }
+    for id in comma_list_entries("--fallbacks", s)? {
         if !va_core::allocator::usable_model_id(id) {
             return Err(format!(
                 "fallback model `{id}` contains whitespace or invisible/direction characters in --fallbacks"
@@ -142,9 +163,8 @@ pub fn parse_tools_flag(s: &str) -> Result<RoleScope, String> {
     let mut patch = false;
     let mut verify = false;
     let mut none = false;
-    for part in s.split(',') {
-        match part.trim() {
-            "" => {}
+    for part in comma_list_entries("--tools", s)? {
+        match part {
             "none" => none = true,
             "patch" => patch = true,
             "verify" => verify = true,
@@ -162,6 +182,17 @@ pub fn parse_tools_flag(s: &str) -> Result<RoleScope, String> {
         );
     }
     Ok(RoleScope::new(patch, verify))
+}
+
+/// Parse a `--gate-exclude-packages` flag: comma list of
+/// cargo package names. An empty value clears the list;
+/// names are validated fail-closed by the strict
+/// round-trip parse in roles-set (ADR-154).
+pub fn parse_gate_exclude_flag(s: &str) -> Result<Vec<String>, String> {
+    Ok(comma_list_entries("--gate-exclude-packages", s)?
+        .into_iter()
+        .map(str::to_string)
+        .collect())
 }
 
 /// An unknown role, with the closest known role suggested.
@@ -2137,14 +2168,19 @@ fn run_eval_command(
     // ADR-350: a stated --only naming no fixture filtered
     // to zero and died naming the fixtures dir; refuse the
     // empty flag itself, before loading anything.
-    if let Some(only) = only {
-        if only.split(',').all(|name| name.trim().is_empty()) {
-            return agent_refuse_arguments(
-                "--only is empty; name at least one fixture, or drop --only to run all fixtures",
-                json,
-            );
-        }
-    }
+    let only_names: Vec<String> = match only {
+        Some(only) => match comma_list_entries("--only", only) {
+            Ok(names) if names.is_empty() => {
+                return agent_refuse_arguments(
+                    "--only is empty; name at least one fixture, or drop --only to run all fixtures",
+                    json,
+                );
+            }
+            Ok(names) => names.into_iter().map(str::to_string).collect(),
+            Err(e) => return agent_refuse_arguments(&e, json),
+        },
+        None => Vec::new(),
+    };
     // ADR-349: beside a stated --root the fixtures bind to
     // that root even when a cwd copy exists; the cwd-first
     // fallback is only for the rootless invocation.
@@ -2166,12 +2202,8 @@ fn run_eval_command(
             )
         }
     };
-    if let Some(only) = only {
-        let wanted: Vec<&str> = only
-            .split(',')
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .collect();
+    if only.is_some() {
+        let wanted: Vec<&str> = only_names.iter().map(String::as_str).collect();
         for name in &wanted {
             if !fixtures.iter().any(|f| f.name == *name) {
                 return agent_refuse_arguments(
@@ -2517,11 +2549,10 @@ pub fn run_agent(
             if let Some(list) = gate_exclude_packages {
                 // Names validated fail-closed by the strict
                 // round-trip parse below (ADR-154).
-                roles.limits.gate_exclude_packages = list
-                    .split(',')
-                    .map(|name| name.trim().to_string())
-                    .filter(|name| !name.is_empty())
-                    .collect();
+                roles.limits.gate_exclude_packages = match parse_gate_exclude_flag(list) {
+                    Ok(names) => names,
+                    Err(e) => return agent_refuse_arguments(&e, *json),
+                };
                 changed = true;
             }
             if let Some(cap) = role_cap_micros {
@@ -3126,27 +3157,23 @@ pub fn run_agent(
                     *json,
                 );
             }
-            if files_touched
-                .as_deref()
-                .is_some_and(|csv| csv.split(',').all(|f| f.trim().is_empty()))
-            {
-                return agent_refuse_arguments(
-                    "--files-touched is empty; list the files touched, or drop --files-touched",
-                    *json,
-                );
-            }
+            let touched_files: Vec<String> = match files_touched.as_deref() {
+                Some(csv) => match comma_list_entries("--files-touched", csv) {
+                    Ok(files) if files.is_empty() => {
+                        return agent_refuse_arguments(
+                            "--files-touched is empty; list the files touched, or drop --files-touched",
+                            *json,
+                        );
+                    }
+                    Ok(files) => files.into_iter().map(str::to_string).collect(),
+                    Err(e) => return agent_refuse_arguments(&e, *json),
+                },
+                None => Vec::new(),
+            };
             let outcome = PlanStepOutcome {
                 status: Some(status.clone()),
                 summary: summary.clone(),
-                files_touched: files_touched
-                    .as_deref()
-                    .map(|csv| {
-                        csv.split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                files_touched: touched_files,
                 cost_micros: *cost_micros,
             };
             match submit_plan_step_outcome(root, plan_id, outcome) {

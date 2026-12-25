@@ -1883,3 +1883,227 @@ fn invalid_plan_and_chat_ids_name_fix_arguments_not_inspect() {
     assert_eq!(json_of(&stdout)["next_action"], "inspect", "{stdout}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn comma_list_empty_entries_refuse_instead_of_clearing_stored_config() {
+    // ADR-469: a stated comma list dropped its empty
+    // entries silently, so a separator-only value cleared
+    // stored configuration at exit 0: `--fallbacks ,,`
+    // erased the fallback chain, `--tools ,,` reset a
+    // patch+verify role to read-only, and
+    // `--gate-exclude-packages ,,` erased the gate
+    // exclusion, although the documented clear is an empty
+    // value. The same drop hid a mistyped entry in
+    // `eval --only a,,b` and `plan-step --files-touched
+    // a.rs,,b.rs`. An empty entry now refuses by name
+    // before anything is written or looked up; an empty
+    // value still clears where the help states it.
+    let (base, root) = fresh_workspace("comma-list");
+    let (code, out, err) = run_cli_full(
+        &root,
+        &[
+            "agent",
+            "roles-set",
+            "--role",
+            "boss",
+            "--model",
+            "m1",
+            "--fallbacks",
+            "x",
+            "--tools",
+            "patch,verify",
+            "--gate-exclude-packages",
+            "va-desktop",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{out} {err}");
+    let roles_file = root.join(".ai/agent_roles.json");
+    let seeded = std::fs::read_to_string(&roles_file).unwrap();
+
+    for (args, flag) in [
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--role",
+                "boss",
+                "--fallbacks",
+                ",,",
+                "--json",
+            ],
+            "--fallbacks",
+        ),
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--role",
+                "boss",
+                "--fallbacks",
+                "x,,y",
+                "--json",
+            ],
+            "--fallbacks",
+        ),
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--role",
+                "boss",
+                "--fallbacks",
+                ",x",
+                "--json",
+            ],
+            "--fallbacks",
+        ),
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--role",
+                "boss",
+                "--fallbacks",
+                "x,",
+                "--json",
+            ],
+            "--fallbacks",
+        ),
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--role",
+                "boss",
+                "--tools",
+                ",,",
+                "--json",
+            ],
+            "--tools",
+        ),
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--role",
+                "boss",
+                "--tools",
+                "patch,,verify",
+                "--json",
+            ],
+            "--tools",
+        ),
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--gate-exclude-packages",
+                ",,",
+                "--json",
+            ],
+            "--gate-exclude-packages",
+        ),
+        (
+            vec![
+                "agent",
+                "roles-set",
+                "--gate-exclude-packages",
+                "va-desktop,,va-cli",
+                "--json",
+            ],
+            "--gate-exclude-packages",
+        ),
+        (vec!["agent", "eval", "--only", "a,,b", "--json"], "--only"),
+        (
+            vec![
+                "agent",
+                "plan-step",
+                "plan-x",
+                "--status",
+                "ok",
+                "--files-touched",
+                "a.rs,,b.rs",
+                "--json",
+            ],
+            "--files-touched",
+        ),
+    ] {
+        let (code, out, err) = run_cli_full(&root, &args);
+        assert_ne!(code, 0, "{args:?} must refuse: {out} {err}");
+        assert!(
+            out.contains(flag) && out.contains("empty entry"),
+            "{args:?} must name {flag} and the empty entry: {out} {err}"
+        );
+        assert!(
+            out.contains("fix_arguments"),
+            "{args:?} must name fix_arguments: {out} {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&roles_file).unwrap(),
+            seeded,
+            "{args:?} must write nothing"
+        );
+    }
+
+    // Survivors: the documented empty value still clears,
+    // and plain comma lists still bind as written.
+    for args in [
+        vec![
+            "agent",
+            "roles-set",
+            "--role",
+            "boss",
+            "--fallbacks",
+            "",
+            "--json",
+        ],
+        vec![
+            "agent",
+            "roles-set",
+            "--role",
+            "boss",
+            "--tools",
+            "",
+            "--json",
+        ],
+        vec![
+            "agent",
+            "roles-set",
+            "--gate-exclude-packages",
+            "",
+            "--json",
+        ],
+        vec![
+            "agent",
+            "roles-set",
+            "--role",
+            "boss",
+            "--fallbacks",
+            "x, y",
+            "--tools",
+            "patch,verify",
+            "--gate-exclude-packages",
+            "va-desktop, va-cli",
+            "--json",
+        ],
+    ] {
+        let (code, out, err) = run_cli_full(&root, &args);
+        assert_eq!(code, 0, "{args:?}: {out} {err}");
+    }
+    let (code, out, err) = run_cli_full(&root, &["agent", "roles", "--json"]);
+    assert_eq!(code, 0, "{out} {err}");
+    let doc = json_of(&out);
+    assert_eq!(
+        doc["roles"]["boss"]["fallbacks"],
+        serde_json::json!(["x", "y"])
+    );
+    assert_eq!(doc["roles"]["boss"]["tools"]["patch"], true);
+    assert_eq!(doc["roles"]["boss"]["tools"]["verify"], true);
+    assert_eq!(
+        doc["limits"]["gate_exclude_packages"],
+        serde_json::json!(["va-desktop", "va-cli"])
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

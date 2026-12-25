@@ -3067,8 +3067,7 @@ fn empty_chat_persists_no_conversation_and_never_wipes_the_session() {
     let conversation_seed =
         "{\"type\":\"conversation\",\"id\":\"chat-seeded\",\"title\":\"Seeded\",\"created_ms\":1}\n";
     std::fs::write(base.join(".ai/chats/chat-seeded.jsonl"), conversation_seed).unwrap();
-    let (code, stdout, stderr) =
-        run_chat_stdin(&["chat", "--continue", "chat-seeded"], b"/exit\n");
+    let (code, stdout, stderr) = run_chat_stdin(&["chat", "--continue", "chat-seeded"], b"/exit\n");
     assert_eq!(code, 0, "{stdout} {stderr}");
     assert!(
         stdout.contains("unchanged"),
