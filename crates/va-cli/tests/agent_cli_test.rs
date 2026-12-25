@@ -2211,3 +2211,185 @@ fn eval_out_refuses_to_destroy_a_stated_destination() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn agent_stated_input_files_refuse_secret_and_ai_state_paths() {
+    // ADR-474: the agent surface read every stated input
+    // file straight into the run. `agent run --file .env`
+    // took the secret file as the task text, persisted it in
+    // the run registry, session, and event log, and would
+    // send it to the Router model on a live run; a plan file,
+    // roles file, or offline script under a secret name, and
+    // a task file inside `.ai/`, bound the same way, while
+    // blocks, patch, and sync already refused those shapes.
+    let (base, root) = fresh_workspace("stated-input");
+    std::fs::write(root.join(".env"), "placeholder-task-line\n").unwrap();
+    std::fs::write(root.join(".ai/state.txt"), "placeholder-state-line\n").unwrap();
+    std::fs::write(root.join("task.txt"), "placeholder ordinary task\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".env", root.join("alias.txt")).unwrap();
+
+    let refuse = |args: &[&str]| {
+        let (code, stdout, stderr) = run_cli_full(&root, args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        let doc = json_of(&stdout);
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {doc}");
+        assert!(
+            !stdout.contains("placeholder-task-line") && !stdout.contains("placeholder-state-line"),
+            "{args:?}: {stdout}"
+        );
+        doc
+    };
+
+    // Task file: secret name, symlink alias, and .ai/ state
+    // all refuse before any run record is created.
+    for file in [".env", ".ai/state.txt"] {
+        refuse(&["agent", "run", "--file", file, "--offline-mock", "--json"]);
+    }
+    #[cfg(unix)]
+    refuse(&[
+        "agent",
+        "run",
+        "--file",
+        "alias.txt",
+        "--offline-mock",
+        "--json",
+    ]);
+    let runs = root.join(".ai/agent_runs");
+    assert!(
+        !runs.exists() || std::fs::read_dir(&runs).unwrap().next().is_none(),
+        "a refused task file created a run record"
+    );
+    // A missing secret-looking task file refuses the same
+    // way, so the refusal is no existence oracle.
+    refuse(&[
+        "agent",
+        "run",
+        "--file",
+        "missing/.env",
+        "--offline-mock",
+        "--json",
+    ]);
+    // The ordinary task file still runs.
+    let (code, stdout, stderr) = run_cli_full(
+        &root,
+        &[
+            "agent",
+            "run",
+            "--file",
+            "task.txt",
+            "--offline-mock",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // Plan file: a valid plan under a secret name refuses on
+    // preview and create; the ordinary plan previews.
+    std::fs::write(
+        root.join(".env"),
+        r#"{"steps":[{"role":"code","task":"placeholder plan task"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("plan.json"),
+        r#"{"steps":[{"role":"code","task":"placeholder plan task"}]}"#,
+    )
+    .unwrap();
+    refuse(&[
+        "agent",
+        "plan-preview",
+        "--file",
+        ".env",
+        "--offline-mock",
+        "--json",
+    ]);
+    refuse(&["agent", "plan-create", "--file", ".env", "--json"]);
+    let (code, stdout, stderr) = run_cli_full(
+        &root,
+        &[
+            "agent",
+            "plan-preview",
+            "--file",
+            "plan.json",
+            "--offline-mock",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // Eval inputs: offline script, roles file, and fixtures
+    // directory refuse secret and .ai/ shapes before any
+    // attempt runs; the ordinary eval still passes.
+    let fixture = root.join("fix/already/seed");
+    std::fs::create_dir_all(&fixture).unwrap();
+    std::fs::write(fixture.join("hello.txt"), "hello\n").unwrap();
+    std::fs::write(
+        root.join("fix/already/fixture.json"),
+        r#"{"kind":"create","task":"Ensure hello.txt contains hello.","check":{"command":"cat hello.txt","stdout_exact":"hello"}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("script.json"), r#"["{\"done\":true}"]"#).unwrap();
+    std::fs::write(root.join(".env"), r#"["{\"done\":true}"]"#).unwrap();
+    refuse(&[
+        "agent",
+        "eval",
+        "--fixtures",
+        "fix",
+        "--offline-script",
+        ".env",
+        "--json",
+    ]);
+    refuse(&[
+        "agent",
+        "eval",
+        "--fixtures",
+        "fix",
+        "--roles",
+        ".env",
+        "--offline-script",
+        "script.json",
+        "--json",
+    ]);
+    refuse(&[
+        "agent",
+        "eval",
+        "--fixtures",
+        ".ai",
+        "--offline-script",
+        "script.json",
+        "--json",
+    ]);
+    // The workspace default roles path stated by hand
+    // refuses with the drop-the-flag remedy named.
+    let doc = refuse(&[
+        "agent",
+        "eval",
+        "--fixtures",
+        "fix",
+        "--roles",
+        ".ai/agent_roles.json",
+        "--offline-script",
+        "script.json",
+        "--json",
+    ]);
+    assert!(
+        doc["error"].as_str().unwrap().contains("drop --roles"),
+        "{doc}"
+    );
+    let (code, stdout, stderr) = run_cli_full(
+        &root,
+        &[
+            "agent",
+            "eval",
+            "--fixtures",
+            "fix",
+            "--offline-script",
+            "script.json",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

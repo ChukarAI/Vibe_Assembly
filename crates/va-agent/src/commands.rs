@@ -497,15 +497,104 @@ fn print_plan_result(result: &va_harness::agent_plan::PlanRunResult, json: bool)
     }
 }
 
+/// ADR-474: judge a stated input file before any read. The
+/// agent surface handed every caller-named input straight to
+/// the reader: `run --file .env` took a secret file as the
+/// task text, persisted it in the run registry, session, and
+/// event log, and would send it to the Router model on a
+/// live run, and a plan file, roles file, offline script, or
+/// fixtures directory under a secret name or inside `.ai/`
+/// bound the same way, while blocks, patch, and sync already
+/// refused those shapes (ADR-472, ADR-473). The judgement
+/// mirrors the sync bundle reader: the canonical target
+/// judged root-relative inside the workspace, so an
+/// innocent-named symlink alias to a secret or state file
+/// refuses as the file it resolves to, and by its final name
+/// outside it; a missing secret-looking path refuses the
+/// same way, so the refusal is no existence oracle. `None`
+/// means an ordinary input, which reads as before.
+fn stated_input_file_error(root: &Path, file: &Path, what: &str) -> Option<String> {
+    fn inside_ai_tree(path: &Path) -> bool {
+        path.components().any(|component| {
+            let lowered = component.as_os_str().to_string_lossy().to_lowercase();
+            let base = lowered.split(':').next().unwrap_or("");
+            base.trim_end_matches(['.', ' ']) == ".ai"
+        })
+    }
+    let canonical_destination = file.canonicalize().ok().or_else(|| {
+        let parent = file
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())?;
+        let name = file.file_name()?;
+        parent.canonicalize().ok().map(|parent| parent.join(name))
+    });
+    let (secret, state) = match &canonical_destination {
+        Some(destination) => match root.canonicalize() {
+            Ok(canonical_root) => match destination.strip_prefix(&canonical_root) {
+                Ok(relative) => (
+                    va_harness::is_secret_path(relative),
+                    relative
+                        .components()
+                        .next()
+                        .is_some_and(|component| component.as_os_str().eq_ignore_ascii_case(".ai")),
+                ),
+                Err(_) => (
+                    destination
+                        .file_name()
+                        .is_some_and(|name| va_harness::is_secret_path(Path::new(name)))
+                        || (file.is_relative() && va_harness::is_secret_path(file)),
+                    inside_ai_tree(destination) || (file.is_relative() && inside_ai_tree(file)),
+                ),
+            },
+            Err(_) => (
+                destination
+                    .file_name()
+                    .is_some_and(|name| va_harness::is_secret_path(Path::new(name))),
+                inside_ai_tree(destination),
+            ),
+        },
+        // Nothing canonical to judge (a missing path under a
+        // missing parent): the stated spelling binds.
+        None => {
+            if file.is_relative() {
+                (va_harness::is_secret_path(file), inside_ai_tree(file))
+            } else {
+                (
+                    file.file_name()
+                        .is_some_and(|name| va_harness::is_secret_path(Path::new(name))),
+                    inside_ai_tree(file),
+                )
+            }
+        }
+    };
+    if state {
+        return Some(format!(
+            "{what} {} is inside .ai/, the workspace agent-state tree; refusing to read state files as a {what}, choose an ordinary {what} outside .ai/",
+            file.display()
+        ));
+    }
+    if secret {
+        return Some(format!(
+            "{what} {} matches the ADR-042 secret denylist and is never read as a {what}; choose an ordinary {what} outside secret-looking locations",
+            file.display()
+        ));
+    }
+    None
+}
+
 /// Read plan steps from `--file` or `--steps` (exactly one). A bare
 /// JSON array is accepted as shorthand for `{"steps": [...]}`.
 fn read_plan_input(
+    root: &Path,
     file: Option<&Path>,
     steps: Option<&str>,
     json: bool,
 ) -> Result<Vec<va_harness::agent_plan::PlanStepRecord>, ExitCode> {
     let (text, source) = match (file, steps) {
         (Some(f), None) => {
+            if let Some(error) = stated_input_file_error(root, f, "plan file") {
+                return Err(agent_refuse_arguments(&error, json));
+            }
             match va_core::router::read_operator_text(f, va_core::router::SOURCE_MAX_BYTES) {
                 Ok(text) => (text, format!("plan file {}", f.display())),
                 Err(e) => {
@@ -1528,7 +1617,7 @@ pub enum AgentCommand {
         /// Task text
         #[arg(long)]
         task: Option<String>,
-        /// Read the task text from a file
+        /// Read the task text from a file (never a secret-looking or .ai/ state file, symlink included)
         #[arg(long)]
         file: Option<PathBuf>,
         /// Execution mode: code | web | chat | debug
@@ -1604,7 +1693,7 @@ pub enum AgentCommand {
     /// drive one by one (`plan-run` executes them; steps for an
     /// external role pause the plan as needs-caller)
     PlanCreate {
-        /// Plan file: JSON `{"steps": [{"role": "code", "task": "..."}]}`
+        /// Plan file: JSON `{"steps": [{"role": "code", "task": "..."}]}` (never a secret-looking or .ai/ state file, symlink included)
         #[arg(long)]
         file: Option<PathBuf>,
         /// Inline plan steps as a JSON array (alternative to --file)
@@ -1617,7 +1706,7 @@ pub enum AgentCommand {
     /// Preview a plan's steps without creating or executing anything:
     /// per-step dry-run previews (external steps preview as needs-caller)
     PlanPreview {
-        /// Plan file: JSON `{"steps": [{"role": "code", "task": "..."}]}`
+        /// Plan file: JSON `{"steps": [{"role": "code", "task": "..."}]}` (never a secret-looking or .ai/ state file, symlink included)
         #[arg(long)]
         file: Option<PathBuf>,
         /// Inline plan steps as a JSON array (alternative to --file)
@@ -1895,7 +1984,7 @@ pub enum AgentCommand {
     /// rate, steps, model calls, prompt bytes, and stop reasons.
     /// Exit is nonzero when any attempt fails its check.
     Eval {
-        /// Fixtures directory (one subdirectory per fixture)
+        /// Fixtures directory (one subdirectory per fixture; never a secret-looking or .ai/ directory)
         #[arg(long, default_value = "eval/fixtures")]
         fixtures: PathBuf,
         /// Attempts per fixture
@@ -1904,14 +1993,17 @@ pub enum AgentCommand {
         /// Only run these fixtures (comma list of fixture names)
         #[arg(long)]
         only: Option<String>,
-        /// Role map file (agent_roles.json shape); defaults to the
-        /// workspace `.ai/agent_roles.json`, else built-in defaults
+        /// Role map file (agent_roles.json shape; never a
+        /// secret-looking or .ai/ state file, symlink included);
+        /// defaults to the workspace `.ai/agent_roles.json`,
+        /// else built-in defaults
         #[arg(long)]
         roles: Option<PathBuf>,
         /// Offline scripted replies: a JSON array of model reply
         /// contents served by a local fake Router, in order, fresh
-        /// per attempt. No network, no real model — verifies the
-        /// runner itself.
+        /// per attempt. No network, no real model; verifies the
+        /// runner itself. Never a secret-looking or .ai/ state
+        /// file, symlink included.
         #[arg(long)]
         offline_script: Option<PathBuf>,
         /// Keep attempt workspaces on disk for inspection
@@ -2231,6 +2323,27 @@ fn run_eval_command(
                     ),
                     json,
                 );
+            }
+        }
+    }
+    // ADR-474: stated eval inputs bind before fixtures load
+    // or any attempt runs, like the --out destination above.
+    for (input, what) in [
+        (Some(fixtures_dir.as_path()), "fixtures directory"),
+        (roles_file.as_deref(), "roles file"),
+        (offline_script_file.as_deref(), "offline script"),
+    ] {
+        if let Some(input) = input {
+            if let Some(error) = stated_input_file_error(root, input, what) {
+                // The workspace default roles file lives in
+                // .ai/ by design; naming it stated refuses,
+                // and the remedy is dropping the flag.
+                let error = if what == "roles file" && error.contains(".ai/") {
+                    format!("{error}, or drop --roles to use the workspace default")
+                } else {
+                    error
+                };
+                return agent_refuse_arguments(&error, json);
             }
         }
     }
@@ -2971,6 +3084,9 @@ pub fn run_agent(
             let task_text = match (task.as_deref(), file.as_deref()) {
                 (Some(t), None) => t.to_string(),
                 (None, Some(f)) => {
+                    if let Some(error) = stated_input_file_error(root, f, "task file") {
+                        return agent_refuse_arguments(&error, *json);
+                    }
                     match va_core::router::read_operator_text(f, va_core::router::SOURCE_MAX_BYTES)
                     {
                         Ok(t) => t,
@@ -3026,7 +3142,7 @@ pub fn run_agent(
         }
         AgentCommand::PlanCreate { file, steps, json } => {
             let file = resolve_stated_opt(stated_root, file.as_deref());
-            let steps = match read_plan_input(file.as_deref(), steps.as_deref(), *json) {
+            let steps = match read_plan_input(root, file.as_deref(), steps.as_deref(), *json) {
                 Ok(s) => s,
                 Err(code) => return code,
             };
@@ -3051,7 +3167,7 @@ pub fn run_agent(
             json,
         } => {
             let file = resolve_stated_opt(stated_root, file.as_deref());
-            let steps = match read_plan_input(file.as_deref(), steps.as_deref(), *json) {
+            let steps = match read_plan_input(root, file.as_deref(), steps.as_deref(), *json) {
                 Ok(s) => s,
                 Err(code) => return code,
             };
@@ -6029,11 +6145,12 @@ mod tests {
             r#"[{"role":"code","task":"safe","t\u0061sk":"swapped"}]"#,
         ] {
             assert!(
-                read_plan_input(None, Some(dup), true).is_err(),
+                read_plan_input(Path::new("."), None, Some(dup), true).is_err(),
                 "duplicate plan parsed: {dup}"
             );
         }
         let ok = read_plan_input(
+            Path::new("."),
             None,
             Some(r#"{"steps":[{"role":"code","task":"safe"}]}"#),
             true,

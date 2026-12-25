@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1647 tests in the workspace (1645 passing locally; the 2
+**Current status:** 1648 tests in the workspace (1646 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -972,7 +972,10 @@ streams JSONL events as it works (`--stream-jsonl`); the record, event log,
 checkpoint, and cancel marker live directly in `.ai/agent_runs/` as
 `<id>.json`, `<id>.events.jsonl`, `<id>.session.jsonl`, and `<id>.cancel`
 (a stated run file in any other shape is named as misplaced, never dropped),
-so a run that died mid-flight resumes from its last checkpoint instead of restarting:
+so a run that died mid-flight resumes from its last checkpoint instead of restarting.
+A stated input file (`run --file`, `plan-create`/`plan-preview --file`,
+eval `--roles`/`--offline-script`/`--fixtures`) that is secret-looking or
+inside `.ai/` refuses before any read, symlink alias included:
 
 ```bash
 vibe-assembly-agent run --task "Add a health endpoint." --mode code --stream-jsonl --json
@@ -1392,7 +1395,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1647 tests (1645 passing locally; 2 pre-existing sandbox
+Current workspace: **1648 tests (1646 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
