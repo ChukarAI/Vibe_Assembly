@@ -386,7 +386,34 @@ impl Write for StdoutWriter {
     }
 }
 
+/// The terminal-stdin refusal (ADR-453): a bare
+/// `vibe-assembly-agent` (the MCP client launch shape), an
+/// `agent mcp`, or a `vibe-assembly mcp` typed in a terminal
+/// waited silently for JSON-RPC frames a human cannot type,
+/// no banner and no exit, so the stranger first-touch probe
+/// hung on a guess and only Ctrl-C answered. A terminal stdin
+/// means no MCP client is attached, so the server refuses by
+/// name before reading a frame; a piped stdin serves as
+/// before. The message names the first-touch probes a human
+/// or cold agent actually wants.
+fn mcp_terminal_refusal(stdin_is_terminal: bool) -> Option<String> {
+    if !stdin_is_terminal {
+        return None;
+    }
+    Some(
+        "stdin is a terminal, so no MCP client is attached: this server speaks          JSON-RPC 2.0 over piped stdio and would wait silently for frames.          Launch it from your MCP client, or run the same binary with          `up --json` for the first-touch readiness probe or `--help` for          the command surface; nothing was executed"
+            .to_string(),
+    )
+}
+
 pub fn run_mcp_server(start: &Path) -> std::io::Result<()> {
+    if let Some(refusal) = mcp_terminal_refusal(std::io::IsTerminal::is_terminal(&std::io::stdin()))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            refusal,
+        ));
+    }
     let stdin = std::io::stdin();
     let mut stdout = StdoutWriter;
     let mut handle = stdin.lock();
@@ -5227,6 +5254,22 @@ mod tests {
     // refused spuriously as "nested". (Same guard as va-harness; shared
     // via the crate root so the commands tests use the same lock.)
     use crate::TEST_RUN_GUARD as RUN_GUARD;
+
+    /// ADR-453: a bare `vibe-assembly-agent`, `agent mcp`, or
+    /// `vibe-assembly mcp` in a terminal waited silently for
+    /// JSON-RPC frames a human cannot type, with no banner and
+    /// no exit, so the stranger first-touch probe hung on a
+    /// guess. A terminal stdin refuses by name; a piped stdin
+    /// (the MCP client launch) serves as before.
+    #[test]
+    fn mcp_server_refuses_a_terminal_stdin_instead_of_hanging_silently() {
+        let refusal = mcp_terminal_refusal(true).expect("terminal stdin refuses");
+        assert!(refusal.contains("terminal"), "{refusal}");
+        assert!(refusal.contains("JSON-RPC"), "{refusal}");
+        assert!(refusal.contains("up --json"), "{refusal}");
+        assert!(refusal.contains("--help"), "{refusal}");
+        assert!(mcp_terminal_refusal(false).is_none());
+    }
 
     /// ADR-219: an oversize frame and a non-UTF-8 frame each
     /// earn one error response with a null id, neither kills

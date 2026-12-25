@@ -487,10 +487,16 @@ fn read_plan_input(
         }
         (None, Some(s)) => (s.to_string(), "--steps".to_string()),
         (Some(_), Some(_)) => {
-            return Err(agent_refuse_arguments("pass exactly one of --file or --steps", json));
+            return Err(agent_refuse_arguments(
+                "pass exactly one of --file or --steps",
+                json,
+            ));
         }
         (None, None) => {
-            return Err(agent_refuse_arguments("pass --file <path> or --steps '<json>'", json));
+            return Err(agent_refuse_arguments(
+                "pass --file <path> or --steps '<json>'",
+                json,
+            ));
         }
     };
     let value: serde_json::Value = match serde_json::from_str(&text) {
@@ -2413,7 +2419,10 @@ pub fn run_agent(
             };
             let mut changed = false;
             if *external && model.is_some() {
-                return agent_refuse_arguments("--external and --model are mutually exclusive", *json);
+                return agent_refuse_arguments(
+                    "--external and --model are mutually exclusive",
+                    *json,
+                );
             }
             // Only a model (or the external marker) assigns the role:
             // a bare --role with --fallbacks / --tools / --role-cap-micros
@@ -2445,7 +2454,10 @@ pub fn run_agent(
                     roles.set_role(parsed, va_core::agent_roles::EXTERNAL_MODEL, wanted);
                 } else {
                     let Some(model_id) = model.as_deref() else {
-                        return agent_refuse_arguments("--model is required together with --role", *json);
+                        return agent_refuse_arguments(
+                            "--model is required together with --role",
+                            *json,
+                        );
                     };
                     roles.set_role(parsed, model_id.trim(), wanted);
                 }
@@ -2453,7 +2465,10 @@ pub fn run_agent(
             }
             if let Some(fallbacks) = fallbacks {
                 let Some(role_name) = role.as_deref() else {
-                    return agent_refuse_arguments("--role is required together with --fallbacks", *json);
+                    return agent_refuse_arguments(
+                        "--role is required together with --fallbacks",
+                        *json,
+                    );
                 };
                 let Some(parsed) = Role::parse(role_name) else {
                     return agent_refuse_arguments(&unknown_role_message(role_name), *json);
@@ -2530,7 +2545,10 @@ pub fn run_agent(
             }
             if let Some(n) = max_tokens {
                 let Some(role_name) = role.as_deref() else {
-                    return agent_refuse_arguments("--role is required together with --max-tokens", *json);
+                    return agent_refuse_arguments(
+                        "--role is required together with --max-tokens",
+                        *json,
+                    );
                 };
                 let Some(parsed) = Role::parse(role_name) else {
                     return agent_refuse_arguments(&unknown_role_message(role_name), *json);
@@ -2571,7 +2589,10 @@ pub fn run_agent(
             }
             if let Some(tools) = tools {
                 let Some(role_name) = role.as_deref() else {
-                    return agent_refuse_arguments("--role is required together with --tools", *json);
+                    return agent_refuse_arguments(
+                        "--role is required together with --tools",
+                        *json,
+                    );
                 };
                 let Some(parsed) = Role::parse(role_name) else {
                     return agent_refuse_arguments(&unknown_role_message(role_name), *json);
@@ -2590,7 +2611,10 @@ pub fn run_agent(
                 changed = true;
             }
             if !changed {
-                return agent_refuse_arguments("nothing to set: pass --role/--model or a limit flag", *json);
+                return agent_refuse_arguments(
+                    "nothing to set: pass --role/--model or a limit flag",
+                    *json,
+                );
             }
             // Round-trip through the strict parser: the file that lands on
             // disk is guaranteed valid by construction.
@@ -2884,7 +2908,9 @@ pub fn run_agent(
                 (Some(_), Some(_)) => {
                     return agent_refuse_arguments("pass exactly one of --task or --file", *json);
                 }
-                (None, None) => return agent_refuse_arguments("pass --task <text> or --file <path>", *json),
+                (None, None) => {
+                    return agent_refuse_arguments("pass --task <text> or --file <path>", *json)
+                }
             };
             let mode = match mode.parse::<ExecutionMode>() {
                 Ok(m) => m,

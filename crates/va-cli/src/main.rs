@@ -639,7 +639,7 @@ enum Command {
         #[command(subcommand)]
         action: SessionCommand,
     },
-    /// Start the Model Context Protocol (MCP) server over stdio
+    /// Start the Model Context Protocol (MCP) server over piped stdio (a terminal stdin refuses by name instead of waiting silently)
     Mcp,
     /// Apply a hash-anchored patch, addressing the target by block hash
     Patch {

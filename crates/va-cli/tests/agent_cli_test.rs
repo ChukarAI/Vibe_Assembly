@@ -898,7 +898,11 @@ fn json_error_documents_carry_next_action_instead_of_bare_prose() {
             1,
             "inspect",
         ),
-        (vec!["agent", "recommend", "bos", "--json"], 1, "fix_arguments"),
+        (
+            vec!["agent", "recommend", "bos", "--json"],
+            1,
+            "fix_arguments",
+        ),
         (vec!["agent", "plan-status", "nope", "--json"], 1, "inspect"),
         (
             vec!["--json", "sync", "inspect", "/nonexistent-va-450.zip"],
@@ -1014,7 +1018,15 @@ fn stated_argument_refusals_name_fix_arguments_not_inspect() {
     let fix_cases: Vec<(Vec<&str>, &std::path::Path)> = vec![
         (vec!["agent", "recommend", "bos", "--json"], &root),
         (
-            vec!["agent", "roles-set", "--role", "bos", "--model", "x", "--json"],
+            vec![
+                "agent",
+                "roles-set",
+                "--role",
+                "bos",
+                "--model",
+                "x",
+                "--json",
+            ],
             &root,
         ),
         (vec!["agent", "roles-set", "--json"], &root),
@@ -1055,8 +1067,14 @@ fn stated_argument_refusals_name_fix_arguments_not_inspect() {
             "{args:?}: {stdout}"
         );
     }
-    assert!(!base.join("con").exists(), "refused init created a directory");
-    assert!(!base.join("newx").exists(), "refused init created a directory");
+    assert!(
+        !base.join("con").exists(),
+        "refused init created a directory"
+    );
+    assert!(
+        !base.join("newx").exists(),
+        "refused init created a directory"
+    );
     // Runtime state failures stay inspect, never mislabelled as
     // an argument refusal: a missing plan and a missing file.
     for args in [
@@ -1071,7 +1089,11 @@ fn stated_argument_refusals_name_fix_arguments_not_inspect() {
             .expect("run vibe-assembly");
         assert!(!output.status.success(), "{args:?}");
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        assert_eq!(json_of(&stdout)["next_action"], "inspect", "{args:?}: {stdout}");
+        assert_eq!(
+            json_of(&stdout)["next_action"],
+            "inspect",
+            "{args:?}: {stdout}"
+        );
     }
     let _ = std::fs::remove_dir_all(&base);
 }

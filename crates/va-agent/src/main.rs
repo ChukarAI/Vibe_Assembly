@@ -25,7 +25,7 @@ use va_core::va_eprintln as eprintln;
 #[command(
     name = "vibe-assembly-agent",
     version,
-    about = "Vibe Assembly agent version — MCP server and agent commands for external agents"
+    about = "Vibe Assembly agent version: MCP server and agent commands for external agents (no arguments starts the MCP server on piped stdio; in a terminal it refuses by name instead of waiting silently)"
 )]
 struct Cli {
     /// Workspace root (defaults to searching upward from the current directory)
@@ -67,7 +67,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Start the Model Context Protocol (MCP) server over stdio
+    /// Start the Model Context Protocol (MCP) server over piped stdio (a terminal stdin refuses by name instead of waiting silently)
     Mcp,
 }
 

@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1626 tests in the workspace (1624 passing locally; the 2
+**Current status:** 1627 tests in the workspace (1625 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -170,6 +170,12 @@ covering every asset. First run on any platform:
 states the next step for every check that is not green, including when
 no Router and no local node exist yet; a local model is optional and is
 offered, never silently added.
+
+A bare `vibe-assembly-agent` (or either binary's `mcp` subcommand) starts
+the MCP server on piped stdio, the way MCP clients launch it; typed in a
+terminal it refuses by name instead of waiting silently for JSON-RPC
+frames a human cannot type, and names `up --json` and `--help` as the
+first-touch probes (ADR-453).
 
 Both CLIs support `--version` and `--help` without starting an interactive
 runtime; beside a stated `--json` they answer a JSON document instead
@@ -1351,7 +1357,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1626 tests (1624 passing locally; 2 pre-existing sandbox
+Current workspace: **1627 tests (1625 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
