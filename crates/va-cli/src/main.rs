@@ -1002,8 +1002,13 @@ fn command_wants_json(cli: &Cli) -> bool {
 /// exact fix instead of running in prose.
 fn global_flag_refusal(cli: &Cli) -> Option<ExitCode> {
     if cli.summary && (cli.json || cli.command.is_some()) {
+        // ADR-460: the refusal honours a machine shape stated
+        // on the leaf (`--summary status --json`), where every
+        // bound command teaches --json, not only the top-level
+        // placement; the leaf shape used to drop and the
+        // refusal answered prose on stderr.
         return Some(refuse(
-            cli.json,
+            command_wants_json(cli),
             2,
             "--summary is the wave report on its own; drop the subcommand and --json, or drop --summary",
         ));

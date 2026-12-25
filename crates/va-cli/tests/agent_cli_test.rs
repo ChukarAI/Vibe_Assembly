@@ -1481,3 +1481,48 @@ fn leaf_json_on_a_command_with_no_json_shape_names_the_shape_that_binds() {
     assert_ne!(code, 2, "{stdout} {stderr}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn summary_refusal_honours_a_leaf_json_instead_of_answering_prose() {
+    // ADR-460: --summary beside a subcommand refuses (ADR-338),
+    // and beside a top-level --json the refusal is the JSON
+    // error document, but a --json stated on the leaf, where
+    // every bound command teaches it, answered prose on
+    // stderr: `--summary status --json` and its agent, chat,
+    // sync, session, harness, and computer-use twins dropped
+    // the stated machine shape by placement, so the cold
+    // agent parsing stdout got nothing and had to guess
+    // whether the flag or the placement was wrong. The
+    // refusal now honours any stated machine shape.
+    let (base, root) = fresh_workspace("summary-leaf-json");
+    for args in [
+        vec!["--summary", "status", "--json"],
+        vec!["--summary", "agent", "roles", "--json"],
+        vec!["--summary", "chat", "list", "--json"],
+        vec!["--summary", "sync", "inspect", "bundle.zip", "--json"],
+        vec!["--summary", "session", "status", "--json"],
+        vec!["--summary", "harness", "inspect", "--json"],
+        vec!["--summary", "computer-use", "policy", "--json"],
+        vec!["--summary", "--json", "status"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&root, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        let doc = json_of(&stdout);
+        assert_eq!(doc["status"], "error", "{args:?}: {stdout}");
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+        assert!(
+            doc["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("--summary is the wave report on its own")),
+            "{args:?}: {stdout}"
+        );
+    }
+    // Survivors: no stated machine shape keeps the prose
+    // refusal, and --summary alone still answers the report.
+    let (code, stdout, stderr) = run_cli_full(&root, &["--summary", "status"]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stderr.contains("--summary is the wave report"), "{stderr}");
+    let (code, stdout, stderr) = run_cli_full(&root, &["--summary"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let _ = std::fs::remove_dir_all(&base);
+}
