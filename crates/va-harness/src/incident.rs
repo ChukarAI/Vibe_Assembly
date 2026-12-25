@@ -351,11 +351,10 @@ pub fn load_incidents(root: &Path) -> Result<Vec<IncidentEntry>, String> {
 pub fn record_incident(root: &Path, entry: IncidentEntry) -> Result<IncidentEntry, String> {
     validate_incident_shape(&entry)?;
     let mut entries = load_incidents(root)?;
-    if let Some(existing) = entries.iter().find(|existing| {
-        existing
-            .signature
-            .eq_ignore_ascii_case(&entry.signature)
-    }) {
+    if let Some(existing) = entries
+        .iter()
+        .find(|existing| existing.signature.eq_ignore_ascii_case(&entry.signature))
+    {
         return Err(format!(
             "incident `{}` is already recorded ({}); read it through prior-art instead of recording or debugging it twice",
             entry.signature, existing.date

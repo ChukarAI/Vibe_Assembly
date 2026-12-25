@@ -1876,7 +1876,10 @@ pub enum AgentCommand {
         /// Expansion step (0..=1000, default 0)
         #[arg(long, default_value_t = 0)]
         step: usize,
-        /// Previous receipt cumulative_bytes (default 0)
+        /// Previous receipt cumulative_bytes (default 0);
+        /// a stated spend below the seen entries' own
+        /// reveal cost refuses as an incoherent receipt
+        /// instead of revealing past the budget (ADR-435)
         #[arg(long, default_value_t = 0)]
         spent_bytes: usize,
         /// Entry id already revealed (repeatable; pass the

@@ -1455,6 +1455,33 @@ impl RepoMap {
             })
             .collect();
 
+        // ADR-435: the stated spend must cover the seen
+        // entries it claims to have revealed. Each seen
+        // entry cost at least its own compact-JSON bytes
+        // plus one newline when it was revealed, so a
+        // spent_bytes below that floor is an incoherent
+        // receipt (a dropped digit, a stale receipt beside
+        // fresh seen_ids), and expanding on it would reveal
+        // past the stated total budget while the receipt
+        // certifies cumulative spend inside it. The verbatim
+        // receipt always clears the floor: its cumulative
+        // bytes are the seen entries plus the shown edges.
+        if !request.seen_ids.is_empty() {
+            let seen_entry_floor: usize = ranked
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| seen_id_set.contains(item.entry.id.as_str()))
+                .map(|(index, _)| entry_cost[index])
+                .sum();
+            if request.spent_bytes < seen_entry_floor {
+                return Err(format!(
+                    "`spent_bytes` (--spent-bytes) {} cannot cover the {} seen entries, which cost at least {seen_entry_floor} bytes to reveal; pass the previous receipt's cumulative_bytes verbatim beside its seen_ids, or restart orientation at step 0",
+                    request.spent_bytes,
+                    request.seen_ids.len()
+                ));
+            }
+        }
+
         let remaining_total = request.budget_bytes - request.spent_bytes;
         // Low/none confidence widens the chunk automatically
         // (ADR-423), capped by the remaining total budget and
@@ -5835,6 +5862,56 @@ mod edge_tests {
             })
             .unwrap_err();
         assert!(err.contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn orient_incoherent_spent_bytes_refuses_instead_of_revealing_past_budget() {
+        // ADR-435: a stated spend below the seen entries'
+        // own reveal cost is an incoherent receipt and
+        // refuses by name, instead of expanding past the
+        // stated total budget while the receipt certifies
+        // cumulative spend inside it. The verbatim receipt
+        // beside its seen_ids still expands.
+        let map = fixture_map();
+        let mut first_request = orient_request("parse shared Widget run", 20_000);
+        first_request.step_bytes = Some(700);
+        let first = map.orient(&first_request).unwrap();
+        assert!(!first.seen_ids.is_empty(), "{first:?}");
+        let seen_entry_floor: usize = first
+            .entries
+            .iter()
+            .map(|entry| serde_json::to_string(entry).unwrap().len() + 1)
+            .sum();
+        assert!(first.receipt.cumulative_bytes >= seen_entry_floor);
+
+        for spent_bytes in [1, seen_entry_floor - 1] {
+            let err = map
+                .orient(&OrientRequest {
+                    step: 1,
+                    spent_bytes,
+                    seen_ids: first.seen_ids.clone(),
+                    ..orient_request("parse shared Widget run", 20_000)
+                })
+                .unwrap_err();
+            assert!(err.contains("spent_bytes"), "{err}");
+            assert!(err.contains(&seen_entry_floor.to_string()), "{err}");
+        }
+
+        // The verbatim receipt survives the refusal and
+        // expands inside the stated budget.
+        let next = map
+            .orient(&OrientRequest {
+                step: 1,
+                spent_bytes: first.receipt.cumulative_bytes,
+                seen_ids: first.seen_ids.clone(),
+                ..orient_request("parse shared Widget run", 20_000)
+            })
+            .unwrap();
+        assert!(next.receipt.cumulative_bytes <= 20_000, "{next:?}");
+        assert_eq!(
+            next.receipt.cumulative_bytes,
+            first.receipt.cumulative_bytes + next.receipt.bytes_spent_this_step
+        );
     }
 
     #[test]
