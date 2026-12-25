@@ -853,12 +853,18 @@ fn json_usage_error_is_a_json_document_not_prose() {
     }
     // No --json stated: clap prose on stderr, exit 2, as before.
     let (ok, out, err) = run_cli(&base, &["statu"]);
-    assert!(!ok && out.is_empty() && err.contains("unrecognized subcommand"), "{out} {err}");
+    assert!(
+        !ok && out.is_empty() && err.contains("unrecognized subcommand"),
+        "{out} {err}"
+    );
     // A --json after a bare -- is positional data, not a stated flag:
     // the refusal stays prose.
     let (ok, out, err) = run_cli(&base, &["blocks", "--", "--json"]);
     assert!(!ok, "{out} {err}");
-    assert!(serde_json::from_str::<serde_json::Value>(&out).is_err() || out.is_empty(), "{out}");
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&out).is_err() || out.is_empty(),
+        "{out}"
+    );
     // Help beside --json is not an error: prose help, exit 0.
     let (ok, out, _err) = run_cli(&base, &["--json", "--help"]);
     assert!(ok && out.contains("Usage:"), "{out}");

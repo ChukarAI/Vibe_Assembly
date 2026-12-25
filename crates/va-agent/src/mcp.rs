@@ -237,9 +237,78 @@ fn mcp_frame_error(code: i64, message: String) -> String {
     json!({
         "jsonrpc": "2.0",
         "id": Value::Null,
-        "error": { "code": code, "message": message }
+        "error": structured_bare_error(json!({ "code": code, "message": message }), None)
     })
     .to_string()
+}
+
+/// ADR-449: every MCP error carries the `data` a cold agent
+/// switches on. The initialize instructions say to switch on
+/// `data.next_action` instead of parsing prose, but most
+/// errors were bare `{code, message}` (measured: 19 of the 21
+/// empty-arguments tool errors, plus parse, envelope, and
+/// runtime errors), so the caller had nothing to switch on
+/// exactly when its call was wrong. An error that already
+/// states its own `data` (unknown tool/method, workspace
+/// refusal, structured tool refusals) keeps it whole; a bare
+/// error gains `kind`, `message`, `next_action`, and
+/// `next_action_detail` derived from its code, with the
+/// tool_detail route named when the tool is known. A runtime
+/// failure (-32000) is `inspect`, never mislabelled as an
+/// argument refusal.
+fn structured_bare_error(error: Value, tool: Option<&str>) -> Value {
+    if error.get("data").is_some() {
+        return error;
+    }
+    let code = error["code"].as_i64().unwrap_or(-32000);
+    let message = error["message"].as_str().unwrap_or("").to_string();
+    let (kind, next_action, detail): (&str, &str, String) = match code {
+        -32700 => (
+            "parse_error",
+            "fix_request",
+            "send one well-formed JSON-RPC 2.0 request object per line, each field stated once; nothing executed"
+                .to_string(),
+        ),
+        -32600 => (
+            "invalid_request",
+            "fix_request",
+            "correct the request envelope named in the error (jsonrpc, id, method, params) and resend; nothing executed"
+                .to_string(),
+        ),
+        -32602 => (
+            "invalid_params",
+            "fix_arguments",
+            match tool {
+                Some(tool) => format!(
+                    "correct the arguments named in the error, or call vibe_assembly_tool_detail with tool {tool} for its exact argument shape, then retry"
+                ),
+                None => {
+                    "correct the params named in the error and resend; nothing executed"
+                        .to_string()
+                }
+            },
+        ),
+        _ => (
+            "tool_error",
+            "inspect",
+            match tool {
+                Some(tool) => format!(
+                    "fix the cause named in the error, then retry; if the cause is an argument, vibe_assembly_tool_detail with tool {tool} states the exact shape"
+                ),
+                None => "fix the cause named in the error, then retry".to_string(),
+            },
+        ),
+    };
+    json!({
+        "code": code,
+        "message": message,
+        "data": {
+            "kind": kind,
+            "message": message,
+            "next_action": next_action,
+            "next_action_detail": detail,
+        }
+    })
 }
 
 /// Serve MCP frames from `reader` to `writer` until EOF.
@@ -1563,7 +1632,10 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "error": { "code": code, "message": message }
+                "error": structured_bare_error(
+                    json!({ "code": code, "message": message }),
+                    None,
+                )
             })
             .to_string(),
         )
@@ -1679,15 +1751,16 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
                 "name": "vibe-assembly",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "tools/list is a slim catalog (name, one-line summary, schema shape with machine-readable minimum/maximum/default where an argument has them): before the first use of a tool, or whenever a summary leaves any doubt about arguments, ranges, defaults, or side effects, call vibe_assembly_tool_detail with its name for the full description instead of guessing. Tools whose summary ends in [workspace] (plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Unmarked tools work anywhere. A top-level argument given as null counts as omitted; a nested null (inside an object, map, or array argument) refuses with its exact path unless the schema states nullable, so omit nested fields instead of nulling them. On any error, switch on data.next_action when present instead of parsing prose."
+            "instructions": "tools/list is a slim catalog (name, one-line summary, schema shape with machine-readable minimum/maximum/default where an argument has them): before the first use of a tool, or whenever a summary leaves any doubt about arguments, ranges, defaults, or side effects, call vibe_assembly_tool_detail with its name for the full description instead of guessing. Tools whose summary ends in [workspace] (plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Unmarked tools work anywhere. A top-level argument given as null counts as omitted; a nested null (inside an object, map, or array argument) refuses with its exact path unless the schema states nullable, so omit nested fields instead of nulling them. On any error, switch on data.next_action instead of parsing prose; every error carries it."
         })),
         // The standard MCP liveness request; refusing it as an
         // unknown method told clients the server was broken.
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": slim_tool_catalog() })),
         "tools/call" => match tools_call_params(req.params.as_ref()) {
-            Ok((tool_name, args)) => execute_tool(&tool_name, &args, start),
-            Err(error) => Err(error),
+            Ok((tool_name, args)) => execute_tool(&tool_name, &args, start)
+                .map_err(|error| structured_bare_error(error, Some(&tool_name))),
+            Err(error) => Err(structured_bare_error(error, None)),
         },
         other => Err(unknown_method_error(other)),
     };
@@ -5911,6 +5984,98 @@ mod tests {
                 .contains("tools/call"),
             "{resp}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_every_error_carries_data_next_action_instead_of_bare_prose() {
+        // ADR-449: the initialize instructions tell a cold agent
+        // to switch on data.next_action instead of parsing
+        // prose, and the README vocabulary section promises no
+        // caller parses prose or guesses, but most MCP errors
+        // carried no data at all (measured: 19 of the 21
+        // empty-arguments tool errors were bare {code, message},
+        // as were parse, envelope, and runtime errors), so the
+        // first-touch agent had nothing to switch on exactly
+        // when its call was wrong. Every error now carries
+        // data {kind, message, next_action, next_action_detail};
+        // an error that already states its own data keeps it.
+        let root = mcp_temp_root("bare-error-data");
+        let raw_cases: Vec<(&str, i64, &str, &str)> = vec![
+            // Parse error: not JSON at all.
+            ("not json", -32700, "parse_error", "fix_request"),
+            // Envelope refusal: wrong jsonrpc version.
+            (
+                r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+                -32600,
+                "invalid_request",
+                "fix_request",
+            ),
+            // Method params refusal: a stated cursor.
+            (
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":"x"}}"#,
+                -32602,
+                "invalid_params",
+                "fix_arguments",
+            ),
+            // tools/call params refusal: no name stated.
+            (
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call"}"#,
+                -32602,
+                "invalid_params",
+                "fix_arguments",
+            ),
+        ];
+        for (raw, code, kind, next_action) in raw_cases {
+            let resp: Value =
+                serde_json::from_str(&handle_mcp_request(raw, &root).expect("response")).unwrap();
+            assert_eq!(resp["error"]["code"], code, "{raw}: {resp}");
+            assert_eq!(resp["error"]["data"]["kind"], kind, "{raw}: {resp}");
+            assert_eq!(
+                resp["error"]["data"]["next_action"], next_action,
+                "{raw}: {resp}"
+            );
+            assert!(
+                resp["error"]["data"]["next_action_detail"]
+                    .as_str()
+                    .is_some_and(|d| !d.is_empty()),
+                "{raw}: {resp}"
+            );
+            assert_eq!(
+                resp["error"]["data"]["message"], resp["error"]["message"],
+                "{raw}: {resp}"
+            );
+        }
+        // A missing required argument names the tool_detail
+        // route for the exact argument shape.
+        let resp = call_tool(&root, "vibe_assembly_list_blocks", json!({}));
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        assert_eq!(resp["error"]["data"]["kind"], "invalid_params", "{resp}");
+        assert_eq!(
+            resp["error"]["data"]["next_action"], "fix_arguments",
+            "{resp}"
+        );
+        assert!(
+            resp["error"]["data"]["next_action_detail"]
+                .as_str()
+                .unwrap()
+                .contains("vibe_assembly_tool_detail"),
+            "{resp}"
+        );
+        // A runtime tool failure is inspect, never mislabelled
+        // as an argument refusal.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_list_blocks",
+            json!({ "file": "no-such-file.rs" }),
+        );
+        assert_eq!(resp["error"]["code"], -32000, "{resp}");
+        assert_eq!(resp["error"]["data"]["kind"], "tool_error", "{resp}");
+        assert_eq!(resp["error"]["data"]["next_action"], "inspect", "{resp}");
+        // An error with its own structured data keeps it whole.
+        let resp = call_tool(&root, "vibe_assembly_orientt", json!({}));
+        assert_eq!(resp["error"]["data"]["kind"], "unknown_tool", "{resp}");
+        assert_eq!(resp["error"]["data"]["next_action"], "list_tools", "{resp}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
