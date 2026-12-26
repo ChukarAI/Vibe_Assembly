@@ -2321,8 +2321,9 @@ fn event_downgrade_trigger_coherent(event: &AgentEvent) -> bool {
 /// a scope no writer stamps, for no role read clean,
 /// and the digest counted it and stated a cost-cap
 /// trip that could never fire. A spend exactly at the
-/// cap, a spend past it, and an unstated role beside
-/// a stated trigger bind as before.
+/// cap and a spend past it bind as before; an
+/// unstated role beside a stated trigger refused
+/// from ADR-533, whose writer always stamps one.
 fn event_cost_exceeded_trigger_coherent(event: &AgentEvent) -> bool {
     match &event.kind {
         AgentEventKind::CostExceeded {
@@ -2336,7 +2337,7 @@ fn event_cost_exceeded_trigger_coherent(event: &AgentEvent) -> bool {
                 && matches!(scope.as_str(), "run" | "role")
                 && role
                     .as_ref()
-                    .is_none_or(|role| !role.trim().is_empty() && role.trim() == role.as_str())
+                    .is_some_and(|role| !role.trim().is_empty() && role.trim() == role.as_str())
         }
         _ => true,
     }
@@ -2466,6 +2467,33 @@ fn event_repair_family_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-533: an optional role states the role its
+/// writer stamps, as the stated roles now must name
+/// theirs (ADR-520, ADR-529, ADR-532). The two
+/// optional role fields have opposite writer shapes:
+/// `StepStarted` stamps the planner's acting role,
+/// which a scripted or mock planner legitimately
+/// leaves unstated (the trait default is `None`) but
+/// never states blank or padded, while
+/// `CostExceeded` is stamped only by `check_caps`,
+/// which always names the role whose completion the
+/// cap refused, so an unstated cost-cap role is a
+/// shape no writer leaves. A crafted log stating a
+/// step started for a blank role beside a cost-cap
+/// trip for no role read clean, and the replay
+/// certified a step owned by nobody beside a cap
+/// trip refusing a completion nobody placed. An
+/// unstated step role and stated named roles bind
+/// as before.
+fn event_step_role_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::StepStarted { role, .. } => role
+            .as_ref()
+            .is_none_or(|role| !role.trim().is_empty() && role.trim() == role.as_str()),
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2517,6 +2545,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-532: never persist a remaining repair-family
     // event stating a shape no writer leaves.
     if !event_repair_family_coherent(event) {
+        return;
+    }
+    // ADR-533: never persist a step started for a
+    // blank or padded role.
+    if !event_step_role_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2641,6 +2674,9 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // stating a shape no writer leaves is
             // corrupt the same way, never counted as a
             // repair or extraction.
+            // ADR-533: a step started for a blank or
+            // padded role, or a cost-cap trip stating
+            // no role, is corrupt the same way.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -2652,6 +2688,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_repair_attempt_coherent(&event)
                     && event_meter_surface_coherent(&event)
                     && event_repair_family_coherent(&event)
+                    && event_step_role_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -6431,9 +6468,9 @@ mod tests {
         // the role whose completion the cap refused, so
         // any other spend, cap, scope, or stated blank or
         // padded role is a shape no writer leaves. A
-        // spend exactly at the cap, a spend past it, and
-        // an unstated role beside a stated trigger bind
-        // as before.
+        // spend exactly at the cap and a spend past it
+        // bind as before; the unstated role seeded here
+        // refused from ADR-533.
         let root = temp_root("event-cost-exceeded-trigger");
         let exceeded = |role: Option<&str>, spent_micros: u64, cap_micros: u64, scope: &str| {
             AgentEvent::new(
@@ -6449,8 +6486,8 @@ mod tests {
             )
         };
         // A crafted log, seeded line by line the way a
-        // stranger checkout seeds it: seven triggers no
-        // writer could leave beside three stated ones.
+        // stranger checkout seeds it: eight triggers no
+        // writer could leave beside two stated ones.
         std::fs::create_dir_all(runs_dir(&root)).unwrap();
         let lines: Vec<String> = [
             exceeded(Some("code"), 0, 0, "run"),
@@ -6473,9 +6510,9 @@ mod tests {
         )
         .unwrap();
         let (events, skipped) = read_events(&root, "run-cost-exceeded-trigger").unwrap();
-        assert_eq!(events.len(), 3, "only the stated triggers bind");
+        assert_eq!(events.len(), 2, "only the stated triggers bind");
         assert_eq!(
-            skipped, 7,
+            skipped, 8,
             "the impossible triggers are skipped and counted"
         );
         // The writer side refuses the same shapes: an
@@ -6491,8 +6528,8 @@ mod tests {
             &exceeded(Some("code"), 1_000, 1_000, "banana"),
         );
         let (events, skipped) = read_events(&root, "run-cost-exceeded-trigger").unwrap();
-        assert_eq!(events.len(), 3);
-        assert_eq!(skipped, 7);
+        assert_eq!(events.len(), 2);
+        assert_eq!(skipped, 8);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6782,6 +6819,77 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-repair-family").unwrap();
         assert_eq!(events.len(), 6);
         assert_eq!(skipped, 10);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn optional_role_event_must_state_the_role_its_writer_stamps() {
+        // ADR-533: the optional-role twin of
+        // ADR-520/529. The spend and cost-cap events now
+        // name their role when they state one, but the
+        // two optional role fields were judged by
+        // neither writer's shape: a crafted log stating
+        // a step started for a blank or padded role,
+        // and a cost-cap trip stating no role at all,
+        // read clean, and the replay certified a step
+        // owned by nobody beside a cap trip refusing a
+        // completion nobody placed. The step writer
+        // stamps the planner's acting role, which a
+        // scripted planner legitimately leaves unstated
+        // but never states blank; the cost-cap writer
+        // (`check_caps`) always stamps the role whose
+        // completion the cap refused. An unstated step
+        // role and stated named roles, a non-canonical
+        // name included, bind as before.
+        let root = temp_root("event-optional-role");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-optional-role", 1, 11, kind);
+        let step = |role: Option<&str>| {
+            event(AgentEventKind::StepStarted {
+                action: "patch lib.rs".to_string(),
+                role: role.map(str::to_string),
+            })
+        };
+        let exceeded = |role: Option<&str>, scope: &str| {
+            event(AgentEventKind::CostExceeded {
+                role: role.map(str::to_string),
+                spent_micros: 1_000,
+                cap_micros: 1_000,
+                scope: scope.to_string(),
+            })
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: four shapes no
+        // writer could leave beside five stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            step(Some("")),
+            step(Some(" code")),
+            exceeded(None, "run"),
+            exceeded(None, "role"),
+            step(None),
+            step(Some("code")),
+            step(Some("reviewer")),
+            exceeded(Some("code"), "run"),
+            exceeded(Some("debug"), "role"),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-optional-role"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-optional-role").unwrap();
+        assert_eq!(events.len(), 5, "only the stated shapes bind");
+        assert_eq!(skipped, 4, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-optional-role", &step(Some("")));
+        append_event(&root, "run-optional-role", &exceeded(None, "run"));
+        let (events, skipped) = read_events(&root, "run-optional-role").unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(skipped, 4);
         let _ = std::fs::remove_dir_all(&root);
     }
 
