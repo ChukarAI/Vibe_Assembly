@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1677 tests in the workspace (1675 passing locally; the 2
+**Current status:** 1678 tests in the workspace (1676 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -633,6 +633,9 @@ Active Milestone) stated more than once in `.ai/current_state.md`
 fails `up` the same way (`fix_current_state_singletons`, ADR-505)
 instead of certifying readiness over stated state status and both
 doctors refuse.
+Stated Blockers ride `status --json` as `blockers` and
+answer `inspect` naming them (ADR-506), never `run_task` or
+`resume` over a blocker only the human rendering printed.
 A core contract file stated at the workspace root, or under a hyphen,
 case-variant, or backup name inside `.ai/`, cannot bind where it sits:
 status states it as a violation and both doctors and `up` fail naming
@@ -1407,7 +1410,7 @@ produces them:
 | MCP error `data` | `fix_request`, `fix_arguments`, `inspect`, `list_tools`, `call_known_method`, `init_workspace` |
 | CLI/agent `--json` error document | `fix_arguments` (a stated argument or flag shape the caller can correct, including a stated `--root` that is not an existing directory, ADR-452/ADR-454), `inspect` (runtime state), `start_router_or_offline_mock`, `submit_step` |
 | `init --json` | `doctor`, `fix_arguments` (invalid name, unknown template, or missing `--templates-dir`), `inspect` |
-| `status --json` | `run_task`, `resume`, `inspect` (contract violation) |
+| `status --json` | `run_task`, `resume`, `inspect` (contract violation or stated Blockers, ADR-506) |
 | `explore` | `orient`, `light_entry`, `raise_budget`, `inspect` |
 | `orient` | `expand`, `cut_slice`, `budget_exhausted` |
 | `prior-art` | `read_precedent`, `proceed`, `seed_archive`, `search_truncated_sources` |
@@ -1514,7 +1517,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1677 tests (1675 passing locally; 2 pre-existing sandbox
+Current workspace: **1678 tests (1676 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

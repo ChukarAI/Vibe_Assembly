@@ -2000,6 +2000,17 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
                 "the ticket contract is violated; fix .ai/active_task.md as contract_violation names, then re-run `vibe-assembly status --json`"
             };
             ("inspect", detail.to_string())
+        } else if let Some(blockers) = ws.blockers() {
+            // ADR-506: stated Blockers ride the JSON verdict
+            // the way the human status prints them; answering
+            // run_task/resume over them sent a cold agent
+            // into work the workspace states is blocked.
+            (
+                "inspect",
+                format!(
+                    "the workspace states blockers: {blockers} Resolve them, or clear the Blockers line in .ai/current_state.md when they no longer bind, then re-run `vibe-assembly status --json`"
+                ),
+            )
         } else if ws.active_task.has_work() {
             (
                 "resume",
@@ -2022,6 +2033,7 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
             "wave_name": ws.active_task.wave_name,
             "active_id": ws.active_task.active_id,
             "contract_violation": ws.violation,
+            "blockers": ws.blockers(),
             "queue": ws.active_task.queue,
             "verified_steps": ws.active_task.verified_steps(),
             "suggested_phrase": ws.suggested_phrase(),

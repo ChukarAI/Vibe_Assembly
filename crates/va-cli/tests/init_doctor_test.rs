@@ -3967,6 +3967,98 @@ fn up_fails_duplicate_current_state_singletons_and_misplaced_trajectory() {
 }
 
 #[test]
+fn status_json_states_blockers_instead_of_answering_run_task_over_them() {
+    // ADR-506 hostile hunt: the human status prints the
+    // stated Blockers from .ai/current_state.md, but
+    // `status --json` omitted them entirely and still
+    // answered next_action run_task (or resume over scoped
+    // work), so a cold agent switching on the JSON verdict
+    // started work over a blocker the workspace stated in
+    // plain text. No stated blockers keep blockers null
+    // and the run_task/resume verdicts; stated blockers
+    // ride the document and answer inspect naming them.
+    let base = std::env::temp_dir().join(format!("va-status-blockers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let state_path = base.join(".ai/current_state.md");
+    let pristine = std::fs::read_to_string(&state_path).unwrap();
+
+    // Survivor: seeded Blockers: None. states no blocker.
+    let (code, stdout, stderr) = run_cli_env(&base, &["status", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(doc["blockers"].is_null(), "{stdout}");
+    assert_eq!(doc["next_action"], "run_task", "{stdout}");
+
+    // A stated blocker rides the JSON document and the
+    // verdict names it instead of answering run_task.
+    let blocked = pristine.replace(
+        "- **Blockers:** None.",
+        "- **Blockers:** waiting on owner API key approval.",
+    );
+    std::fs::write(&state_path, &blocked).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["status"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("Blockers: waiting on owner API key approval."),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli_env(&base, &["status", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        doc["blockers"], "waiting on owner API key approval.",
+        "{stdout}"
+    );
+    assert_eq!(doc["next_action"], "inspect", "{stdout}");
+    assert!(
+        doc["next_action_detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("waiting on owner API key approval")),
+        "{stdout}"
+    );
+
+    // Scoped work under a stated blocker answers inspect,
+    // never resume over it.
+    let task_path = base.join(".ai/active_task.md");
+    let task = std::fs::read_to_string(&task_path).unwrap();
+    let scoped = task
+        .replace("- **current_ticket:** none", "- **current_ticket:** T-1")
+        .replace(
+            "- **remaining_tickets:** none",
+            "- **remaining_tickets:** T-1",
+        )
+        .replace("- **id:** none", "- **id:** T-1")
+        .replace(
+            "|------:|----|-------|--------|--------|------------|",
+            "|------:|----|-------|--------|--------|------------|\n\
+             | 1 | T-1 | First | pending | S | none |",
+        );
+    let scoped = format!(
+        "{scoped}\n## Ticket T-1\n### Meta\n- **status:** pending\n\
+         - **effort:** S\n- **depends_on:** none\n- **files_allowed:**\n  - src/lib.rs\n\n\
+         ### Steps\n1. Do the work.\n\n### relay_notes\n- (empty)\n"
+    );
+    std::fs::write(&task_path, &scoped).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["status", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["next_action"], "inspect", "{stdout}");
+
+    // Clearing the blocker restores the resume verdict.
+    std::fs::write(&state_path, &pristine).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["status", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(doc["blockers"].is_null(), "{stdout}");
+    assert_eq!(doc["next_action"], "resume", "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn doctors_fail_misplaced_session_trajectory_instead_of_certifying_it() {
     // ADR-484 hostile hunt: a session trajectory stated
     // where no loader binds it refused on the checked
