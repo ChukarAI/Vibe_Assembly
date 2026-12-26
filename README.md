@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1680 tests in the workspace (1678 passing locally; the 2
+**Current status:** 1681 tests in the workspace (1679 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -632,7 +632,10 @@ canonical file next to it. A persisted rollback states its head
 as one trailing head line in `.ai/session.jsonl`, so the next
 process resumes at the rolled-back node instead of snapping to
 the last node, and a legacy label-only trajectory writes back
-in its stated shape instead of corrupting on persist (ADR-508). A current-state singleton (Blockers,
+in its stated shape instead of corrupting on persist (ADR-508).
+A recorded compaction likewise collapses its range on every
+surface read back from the DAG, instead of re-expanding beside
+its summary (ADR-509). A current-state singleton (Blockers,
 Active Milestone) stated more than once in `.ai/current_state.md`
 fails `up` the same way (`fix_current_state_singletons`, ADR-505)
 instead of certifying readiness over stated state status and both
@@ -1524,7 +1527,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1680 tests (1678 passing locally; 2 pre-existing sandbox
+Current workspace: **1681 tests (1679 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

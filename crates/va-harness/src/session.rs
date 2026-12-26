@@ -735,16 +735,36 @@ impl Session {
     /// Return the active branch as a `ContextSurface`.
     pub fn context_surface(&self) -> Result<ContextSurface, SessionError> {
         let path = self.current_path()?;
-        let mut nodes = Vec::with_capacity(path.len());
+        let mut surface = ContextSurface::default();
         for id in path {
-            nodes.push(
-                self.nodes
-                    .get(&id)
-                    .ok_or(SessionError::UnknownNode(id))?
-                    .clone(),
-            );
+            let node = self
+                .nodes
+                .get(&id)
+                .ok_or(SessionError::UnknownNode(id))?
+                .clone();
+            // ADR-509: a recorded Compacted node collapses
+            // its range on the surface it is read back
+            // into. Building the surface from every path
+            // node, Compacted node included, re-expanded
+            // the history the compaction claimed to
+            // collapse, so a persisted compaction silently
+            // never happened and prompt context kept paying
+            // for the full range beside its summary. A
+            // range that states no boundary on the surface
+            // built so far (inside an earlier summary, or
+            // off this branch) refuses through
+            // compact_range instead of certifying a surface
+            // the record does not bind.
+            match &node.kind {
+                NodeKind::Compacted {
+                    start,
+                    end,
+                    summary,
+                } => surface.compact_range(*start, *end, summary)?,
+                _ => surface.items.push(SurfaceItem::Node(node)),
+            }
         }
-        Ok(ContextSurface::from_nodes(nodes))
+        Ok(surface)
     }
 
     /// Return the active branch already compacted to the configured budget.

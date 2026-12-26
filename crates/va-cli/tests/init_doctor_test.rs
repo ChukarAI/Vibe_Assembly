@@ -4376,3 +4376,90 @@ fn session_rollback_head_survives_reload_instead_of_snapping_to_last_node() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn session_compaction_survives_reload_instead_of_reexpanding_the_surface() {
+    // ADR-509: `session compact` reported the collapsed
+    // surface and persisted a Compacted node, but the next
+    // process rebuilt the surface from every node on the
+    // path, Compacted node included, so the compaction
+    // silently never happened and the same range compacted
+    // again over the full history.
+    let base = std::env::temp_dir().join(format!("va-compact-reload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(
+        base.join(".ai/session.jsonl"),
+        "{\"id\":1,\"parents\":[],\"label\":\"prompt\",\"content_hash\":0,\"state_hash\":0}\n{\"id\":2,\"parents\":[1],\"label\":\"thought\",\"content_hash\":0,\"state_hash\":0}\n{\"id\":3,\"parents\":[2],\"label\":\"thought\",\"content_hash\":0,\"state_hash\":0}\n",
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "session",
+            "compact",
+            "--from",
+            "1",
+            "--to",
+            "2",
+            "--summary",
+            "collapsed one",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"surface_len\":2"), "{stdout}");
+
+    // A range starting inside the recorded summary states
+    // no surface boundary after reload; it refuses instead
+    // of compacting the re-expanded history, and the DAG
+    // keeps exactly the first compaction.
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "session",
+            "compact",
+            "--from",
+            "2",
+            "--to",
+            "3",
+            "--summary",
+            "overlapping",
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0, "{stdout} {stderr}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["session", "status", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"len\": 4"), "{stdout}");
+    assert!(stdout.contains("\"head\": 4"), "{stdout}");
+
+    // Survivor: widening the recorded summary over node 3
+    // collapses the summary item and node 3 into one item;
+    // the Compacted node itself is not a surface item.
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "session",
+            "compact",
+            "--from",
+            "1",
+            "--to",
+            "3",
+            "--summary",
+            "collapsed all",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"surface_len\":1"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["session", "status", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"len\": 5"), "{stdout}");
+    assert!(stdout.contains("\"head\": 5"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
