@@ -2378,6 +2378,36 @@ fn event_repair_attempt_coherent(event: &AgentEvent) -> bool {
     attempt == 1 && !role.trim().is_empty() && role.trim() == role.as_str()
 }
 
+/// ADR-531: a `MeterShown` event states a surface the
+/// writer stamps, as a `BudgetDowngrade` basis and a
+/// `CostExceeded` scope now must (ADR-526, ADR-529).
+/// The one writer (`note_meter_shown`, ADR-148) is
+/// called from exactly three sites — the Boss-replan
+/// section, the escalation line, and the coder
+/// permission line — and stamps surface
+/// `boss_replan`, `escalation`, or
+/// `coder_permission`, so any other surface is a
+/// shape no writer leaves; a crafted log stating a
+/// meter line shown on an invented surface read
+/// clean, and the digest's default arm counted it as
+/// a coder-permission line, certifying budget
+/// permission text shown to the coder that no prompt
+/// ever carried. The three stated surfaces bind as
+/// before, whatever snapshot they carry; the
+/// snapshot figures state measured accounting no
+/// boundary here re-derives.
+fn event_meter_surface_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::MeterShown { surface, .. } => {
+            matches!(
+                surface.as_str(),
+                "boss_replan" | "escalation" | "coder_permission"
+            )
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2419,6 +2449,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // stating an attempt other than the one, or no
     // role.
     if !event_repair_attempt_coherent(event) {
+        return;
+    }
+    // ADR-531: never persist a MeterShown event
+    // stating a surface no writer stamps.
+    if !event_meter_surface_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2536,6 +2571,9 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // attempt other than the one, or no role, is
             // corrupt the same way, never counted as a
             // repair, recovery, or re-prompt.
+            // ADR-531: a MeterShown event stating a
+            // surface no writer stamps is corrupt the
+            // same way, never counted as a coder line.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -2545,6 +2583,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_downgrade_trigger_coherent(&event)
                     && event_cost_exceeded_trigger_coherent(&event)
                     && event_repair_attempt_coherent(&event)
+                    && event_meter_surface_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -6501,6 +6540,77 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-repair-attempt").unwrap();
         assert_eq!(events.len(), 5);
         assert_eq!(skipped, 7);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn meter_shown_event_must_state_a_surface_the_writer_stamps() {
+        // ADR-531: the vocabulary twin of ADR-526/529.
+        // The BudgetDowngrade basis and CostExceeded
+        // scope now refuse a word no writer stamps, but
+        // the MeterShown surface beside them was judged
+        // nowhere, so a crafted log stating a meter line
+        // shown on an invented surface read clean: the
+        // digest's default arm counted it as a
+        // coder-permission line, certifying budget
+        // permission text shown to the coder that no
+        // prompt ever carried. The one writer
+        // (`note_meter_shown`) is called from exactly
+        // three sites and stamps surface `boss_replan`,
+        // `escalation`, or `coder_permission`, so any
+        // other surface is a shape no writer leaves.
+        // The three stated surfaces bind as before,
+        // whatever snapshot they carry.
+        let root = temp_root("event-meter-surface");
+        let meter = |surface: &str| {
+            AgentEvent::new(
+                "run-meter-surface",
+                1,
+                11,
+                AgentEventKind::MeterShown {
+                    surface: surface.to_string(),
+                    calls: 3,
+                    prompt_bytes: 12_000,
+                    completion_bytes: 900,
+                    elapsed_ms: 4_000,
+                    spent_micros: 25_000,
+                    cost_cap_micros: 1_000_000,
+                    deadline_remaining_ms: None,
+                },
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: five surfaces no
+        // writer stamps beside the three stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            meter("banana"),
+            meter(""),
+            meter(" boss_replan"),
+            meter("Boss_Replan"),
+            meter("coder"),
+            meter("boss_replan"),
+            meter("escalation"),
+            meter("coder_permission"),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-meter-surface"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-meter-surface").unwrap();
+        assert_eq!(events.len(), 3, "only the stated surfaces bind");
+        assert_eq!(skipped, 5, "the invented surfaces are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-meter-surface", &meter("banana"));
+        append_event(&root, "run-meter-surface", &meter(""));
+        let (events, skipped) = read_events(&root, "run-meter-surface").unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(skipped, 5);
         let _ = std::fs::remove_dir_all(&root);
     }
 
