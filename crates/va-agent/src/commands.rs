@@ -21,8 +21,8 @@ use va_core::agent_roles::{
 use va_core::bootstrap;
 use va_core::knowledge::Role;
 use va_core::local_node::{
-    discover_lan_workers, host_port_authority, probe_vibe_local, resolve_discovery_port,
-    resolve_local_endpoint, LocalNodeStatus,
+    discover_lan_workers, host_port_authority, load_local_offer, probe_vibe_local,
+    resolve_discovery_port, resolve_local_endpoint, LocalNodeStatus,
 };
 use va_core::model_recommend::{metadata_for, recommend};
 use va_core::modes::{ExecutionMode, ReasoningEffort};
@@ -4353,6 +4353,7 @@ pub fn up_next_action(
     prompt_registries_invalid: bool,
     core_contract_invalid: bool,
     per_mode_model_files_invalid: bool,
+    local_offer_record_invalid: bool,
 ) -> (&'static str, &'static str) {
     // ADR-382: a stated VIBE_LOCAL_* value that cannot bind is
     // the first fix, ahead of every endpoint verdict. Both
@@ -4385,6 +4386,13 @@ pub fn up_next_action(
     // by name, so `up` must not certify readiness over
     // it. The stated files are named in the
     // per_mode_model_files detail.
+    // ADR-483: a recorded local-node offer answer that
+    // cannot bind is a first fix too, ahead of every
+    // endpoint verdict; both doctors fail it (ADR-481),
+    // no offer is made and no local routing starts over
+    // it, so `up` must not certify readiness over stated
+    // consent no loader can bind. The stated file is
+    // named in the local_offer_record detail.
     if core_contract_invalid {
         (
             "fix_core_contract_files",
@@ -4404,6 +4412,11 @@ pub fn up_next_action(
         (
             "fix_run_configuration",
             "a stated run-environment value cannot bind (named in the run_environment detail): fix or unset that variable, then re-run `up`; a run refuses it by name until then",
+        )
+    } else if local_offer_record_invalid {
+        (
+            "fix_local_offer_record",
+            "the recorded local-node offer answer cannot bind (named in the local_offer_record detail): move or remove the named file, or reset it with `doctor --reset-local-offer`, then re-run `up`; no offer is made and no local routing starts until then",
         )
     } else if local_config_invalid {
         (
@@ -4611,11 +4624,19 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     // same way, through the one census both doctors use.
     let per_mode_model_errors = va_core::router::per_mode_model_errors(root);
     let per_mode_model_files_invalid = !per_mode_model_errors.is_empty();
+    // ADR-483: judge the recorded local-node offer answer
+    // the same way, through the one loader both doctors
+    // use (ADR-481). Absence of the optional node and a
+    // coherent answer bind; a record that cannot bind is
+    // stated consent, never a plain offline node.
+    let local_offer_record_error = load_local_offer(root).err();
+    let local_offer_record_invalid = local_offer_record_error.is_some();
     let config_invalid = local_config_invalid
         || run_config_invalid
         || prompt_registries_invalid
         || core_contract_invalid
-        || per_mode_model_files_invalid;
+        || per_mode_model_files_invalid
+        || local_offer_record_invalid;
     let (next_action, next_action_detail) = up_next_action(
         router_live,
         tcp_unusable,
@@ -4625,6 +4646,7 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         prompt_registries_invalid,
         core_contract_invalid,
         per_mode_model_files_invalid,
+        local_offer_record_invalid,
     );
 
     if json {
@@ -4730,6 +4752,16 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             payload["per_mode_model_files"] = serde_json::json!({
                 "status": "invalid_configuration",
                 "detail": per_mode_model_errors.join("; "),
+            });
+        }
+        // ADR-483: the offer-record verdict rides only when
+        // the recorded answer cannot bind, the
+        // per_mode_model_files shape; a clean report keeps
+        // its exact payload.
+        if let Some(error) = &local_offer_record_error {
+            payload["local_offer_record"] = serde_json::json!({
+                "status": "invalid_configuration",
+                "detail": error,
             });
         }
         println!(
@@ -4870,6 +4902,12 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             style.yellow,
             per_mode_model_errors.join("; "),
             style.reset
+        );
+    }
+    if let Some(error) = &local_offer_record_error {
+        println!(
+            "   {}Local offer record:{} {}⚠ offer record unreadable: {error} (move or remove the named file, or reset with `doctor --reset-local-offer`){}",
+            style.dim, style.reset, style.yellow, style.reset
         );
     }
     if !router_live || config_invalid {
@@ -5987,49 +6025,49 @@ mod tests {
             }
         );
         assert_eq!(
-            up_next_action(true, false, false, false, false, false, false, false).0,
+            up_next_action(true, false, false, false, false, false, false, false, false).0,
             "none_live"
         );
         assert_eq!(
-            up_next_action(false, false, true, false, false, false, false, false).0,
+            up_next_action(false, false, true, false, false, false, false, false, false).0,
             "accept_local_or_start_router"
         );
         // ADR-181: a TCP listener that is not a Router is its own
         // named fix, never none_live.
         assert_eq!(
-            up_next_action(false, true, false, false, false, false, false, false).0,
+            up_next_action(false, true, false, false, false, false, false, false, false).0,
             "fix_router_endpoint"
         );
         // ADR-382: a stated local value that cannot bind is the
         // first fix, ahead of a live Router and of every
         // endpoint verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, false, false, false, false).0,
+            up_next_action(true, false, true, true, false, false, false, false, false).0,
             "fix_local_configuration"
         );
         assert_eq!(
-            up_next_action(false, true, false, true, false, false, false, false).0,
+            up_next_action(false, true, false, true, false, false, false, false, false).0,
             "fix_local_configuration"
         );
         // ADR-388: a stated run-environment value that cannot
         // bind is the first fix, ahead of a live Router and
         // of the local-configuration verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true, false, false, false).0,
+            up_next_action(true, false, true, true, true, false, false, false, false).0,
             "fix_run_configuration"
         );
         // ADR-415: a stated prompt registry that cannot
         // bind is the first fix, ahead of a live Router
         // and of the run-environment verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true, true, false, false).0,
+            up_next_action(true, false, true, true, true, true, false, false, false).0,
             "fix_prompt_registries"
         );
         // ADR-419: a stated core contract file that cannot
         // bind is the first fix, ahead of a live Router
         // and of the prompt-registry verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true, true, true, false).0,
+            up_next_action(true, false, true, true, true, true, true, false, false).0,
             "fix_core_contract_files"
         );
         // ADR-421: a stated per-mode model pin that cannot
@@ -6037,11 +6075,20 @@ mod tests {
         // verdict, ahead of a live Router and of the
         // prompt-registry verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true, true, false, true).0,
+            up_next_action(true, false, true, true, true, true, false, true, false).0,
             "fix_per_mode_model_files"
         );
-        let (action, detail) =
-            up_next_action(false, false, false, false, false, false, false, false);
+        // ADR-483: a recorded offer answer that cannot bind
+        // is the first fix after the run-environment verdict,
+        // ahead of a live Router and of the
+        // local-configuration verdict.
+        assert_eq!(
+            up_next_action(true, false, true, true, false, false, false, false, true).0,
+            "fix_local_offer_record"
+        );
+        let (action, detail) = up_next_action(
+            false, false, false, false, false, false, false, false, false,
+        );
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
         assert!(detail.contains("only probes"), "{detail}");

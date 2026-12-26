@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1656 tests in the workspace (1654 passing locally; the 2
+**Current status:** 1657 tests in the workspace (1655 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -782,8 +782,11 @@ by doctor — not a live-ready claim.
   reading as no answer: no offer is made, no local routing starts, and a
   save or reset beside it refuses instead of claiming success. A corrupt
   recorded answer fails both doctors the same way instead of passing
-  with the unreadable record buried in the detail (ADR-481); absence of
-  the node and a coherent declined answer stay passes. Only after accept do
+  with the unreadable record buried in the detail (ADR-481), and fails
+  `up` too (`fix_local_offer_record`, the stated file named in the
+  `local_offer_record` detail) instead of certifying readiness over
+  stated consent no loader can bind; absence of the node and a
+  coherent declined answer stay passes. Only after accept do
   local/LAN models join the pool, `models`, `run --auto-combo`, and the
   desktop catalogue. `up` still probes both nodes and spawns
   `vibe-local serve` (likewise `vibe-router`) only from the install
@@ -1297,7 +1300,7 @@ produces them:
 | --- | --- |
 | run result, `runs` rows, `status`, run summary | `resume`, `resume_with_different_model`, `fix_task_then_resume`, `raise_budget_then_resume`, `inspect`, `none_complete` |
 | `doctor` | `init_workspace`, `fix_doctor_check`, `fix_doctor_probe`, `doctor_probe`, `run_task` |
-| `up` | `none_live`, `fix_router_endpoint`, `fix_core_contract_files`, `fix_per_mode_model_files`, `fix_prompt_registries`, `fix_run_configuration`, `fix_local_configuration`, `accept_local_or_start_router`, `start_router_or_offline_mock` |
+| `up` | `none_live`, `fix_router_endpoint`, `fix_core_contract_files`, `fix_per_mode_model_files`, `fix_prompt_registries`, `fix_run_configuration`, `fix_local_offer_record`, `fix_local_configuration`, `accept_local_or_start_router`, `start_router_or_offline_mock` |
 | `runs` list | `run_task`, `list_runs`, `inspect_run` |
 | plan create/run/step/status/cancel | `run_plan`, `wait`, `submit_step`, `inspect`, `none` |
 | MCP error `data` | `fix_request`, `fix_arguments`, `inspect`, `list_tools`, `call_known_method`, `init_workspace` |
@@ -1408,7 +1411,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1656 tests (1654 passing locally; 2 pre-existing sandbox
+Current workspace: **1657 tests (1655 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

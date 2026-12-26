@@ -3512,3 +3512,90 @@ fn misplaced_session_trajectory_refuses_instead_of_reading_as_empty() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn up_refuses_unreadable_local_offer_record_instead_of_certifying_ready() {
+    // ADR-483 hostile hunt: `up` judged every stated
+    // configuration census the doctors judge (local
+    // environment, run environment, prompt registries, core
+    // contract files, per-mode pins) except the recorded
+    // local-node offer answer, so a corrupt or misplaced
+    // record answered ready at exit 0 with next_action
+    // start_router_or_offline_mock and vibe_local plain
+    // offline, certifying readiness over stated consent no
+    // loader could bind (local routing off, no offer made)
+    // one wave after both doctors learned to fail it
+    // (ADR-481). Absence of the optional node and a coherent
+    // declined answer stay ready; a record that cannot bind
+    // fails `up` by name.
+    let base = std::env::temp_dir().join(format!("va-up-local-offer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // Survivor: no recorded answer, dead Router.
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        doc["next_action"], "start_router_or_offline_mock",
+        "{stdout}"
+    );
+    assert!(doc.get("local_offer_record").is_none(), "{stdout}");
+
+    // Survivor: a coherent declined answer stays ready.
+    std::fs::write(
+        base.join(".ai/local_node.json"),
+        "{\"version\":1,\"state\":\"declined\",\"host\":\"127.0.0.1\",\"port\":20129}",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(doc.get("local_offer_record").is_none(), "{stdout}");
+
+    // A corrupt canonical record fails `up` by name.
+    std::fs::write(base.join(".ai/local_node.json"), "not json").unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["next_action"], "fix_local_offer_record", "{stdout}");
+    assert_eq!(
+        doc["local_offer_record"]["status"], "invalid_configuration",
+        "{stdout}"
+    );
+    assert!(
+        doc["local_offer_record"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("local_node.json")),
+        "{stdout}"
+    );
+
+    // The human report states NOT READY and names the record.
+    let (code, stdout, stderr) = run_cli_env(&base, &["up"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("NOT READY"), "{stdout}");
+    assert!(stdout.contains("local_node.json"), "{stdout}");
+
+    // A stated answer under a name no loader binds fails the
+    // same way beside an absent canonical record.
+    std::fs::remove_file(base.join(".ai/local_node.json")).unwrap();
+    std::fs::write(
+        base.join("local-node.json"),
+        "{\"version\":1,\"state\":\"declined\",\"host\":\"127.0.0.1\",\"port\":20129}",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["next_action"], "fix_local_offer_record", "{stdout}");
+    assert!(
+        doc["local_offer_record"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("local-node.json")),
+        "{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
