@@ -783,6 +783,33 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
             }
         }
     }
+    // ADR-516: the per-role spend must not outspend the
+    // total it breaks down, as plan steps must sum to
+    // their plan total (ADR-300). The writer seeds the
+    // planner total and the per-role spend from the same
+    // base record and adds each priced attempt to both,
+    // checkpointing the per-role map at step boundaries,
+    // so the stated roles sum to at most cost_micros; a
+    // crafted record stating measured $0 beside recorded
+    // coder spend validated clean, the digest stated both
+    // stories, and a resume seeded the total cap from the
+    // $0 while the per-role cap read the spend. The map
+    // may lag the total (priced calls after the last
+    // checkpoint, a chat segment), so this is a bound,
+    // not equality.
+    let role_spend: u128 = record
+        .cost_by_role
+        .values()
+        .map(|spent| u128::from(*spent))
+        .sum();
+    if role_spend > u128::from(record.cost_micros) {
+        return Err(format!(
+            "run record cost_by_role sums to {role_spend} micro-dollars, \
+             over cost_micros {}; the per-role spend breaks down the \
+             total and never outspends it; refusing",
+            record.cost_micros
+        ));
+    }
     if record.files_touched.len() > RUN_RECORD_MAX_FILES_TOUCHED {
         return Err(format!(
             "run record lists {} touched files, over the {RUN_RECORD_MAX_FILES_TOUCHED} cap; refusing",
@@ -4261,6 +4288,67 @@ mod tests {
     }
 
     #[test]
+    fn run_record_role_spend_must_not_exceed_its_total() {
+        // ADR-516: the cost trio, the record times, and the
+        // per-role usage now agree (ADR-513/514/515), but the
+        // per-role spend was never judged against the total:
+        // a crafted record stating measured $0 beside 900000
+        // micro-dollars of coder spend validated clean, the
+        // digest stated both stories, and a resume seeded the
+        // total cap from the $0 (a full cap again) while the
+        // per-role cap read the spend. The writer seeds total
+        // and per-role spend from the same base and adds each
+        // priced attempt to both, checkpointing the per-role
+        // map at step boundaries, so the stated roles never
+        // sum past the total; they may lag it (priced calls
+        // after the last checkpoint, a chat segment), which
+        // is why this is a bound, not the plan record's
+        // equality (ADR-300).
+        let base = || RunRecord::new("run-role-spend-shape", "task", "code");
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        // Measured zero beside recorded coder spend.
+        let mut r = base();
+        r.cost_by_role.insert("code".to_string(), 900_000);
+        cases.push((r, "cost_by_role"));
+        // Roles that together outspend the stated total.
+        let mut r = base();
+        r.cost_micros = 500;
+        r.cost_by_role.insert("boss".to_string(), 300);
+        r.cost_by_role.insert("code".to_string(), 300);
+        cases.push((r, "cost_by_role"));
+        // A sum that overflows u64 still outspends the total.
+        let mut r = base();
+        r.cost_micros = u64::MAX;
+        r.cost_by_role.insert("boss".to_string(), u64::MAX);
+        r.cost_by_role.insert("code".to_string(), 1);
+        cases.push((r, "cost_by_role"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-role-spend-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: no spend, spend summing to the total,
+        // and per-role spend lagging the total the way a
+        // checkpointed map lags priced calls after it.
+        assert!(validate_record_shape(&base()).is_ok());
+        let mut r = base();
+        r.cost_micros = 600;
+        r.cost_by_role.insert("boss".to_string(), 300);
+        r.cost_by_role.insert("code".to_string(), 300);
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.cost_micros = 420;
+        r.cost_by_role.insert("code".to_string(), 300);
+        assert!(validate_record_shape(&r).is_ok());
+        // A priced-at-zero role entry states no spend.
+        let mut r = base();
+        r.cost_by_role.insert("code".to_string(), 0);
+        assert!(validate_record_shape(&r).is_ok());
+    }
+
+    #[test]
     fn traversal_run_ids_are_refused_before_any_path_is_built() {
         // ADR-179: `--run-id ../escape-run` used to write the
         // record/events/session outside `.ai/agent_runs/` and
@@ -6627,6 +6715,8 @@ mod tests {
         // exactly as the envelope/MCP/finder boundaries do.
         let root = temp_root("duplicate-recorded-keys");
         let mut record = RunRecord::new("run-dup", "task {\"coder\":1,\"coder\":2}", "code");
+        // ADR-516: the stated total covers the per-role spend.
+        record.cost_micros = 900;
         record.cost_by_role.insert("coder".to_string(), 900);
         record
             .fallback_models
