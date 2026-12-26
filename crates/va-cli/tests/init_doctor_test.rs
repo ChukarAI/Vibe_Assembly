@@ -4306,3 +4306,73 @@ fn duplicate_current_state_singletons_fail_status_and_both_doctors() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn session_rollback_head_survives_reload_instead_of_snapping_to_last_node() {
+    // ADR-508: `session rollback` reported rolled_back with
+    // the new head and persisted the trajectory, but the
+    // checkpoint carried only nodes, so the next process
+    // loaded the head as the last node and the rollback
+    // silently never happened.
+    let base = std::env::temp_dir().join(format!("va-rollback-head-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    let session_path = base.join(".ai/session.jsonl");
+    let seeded = "{\"id\":1,\"parents\":[],\"label\":\"prompt\",\"content_hash\":0,\"state_hash\":0}\n{\"id\":2,\"parents\":[1],\"label\":\"thought\",\"content_hash\":0,\"state_hash\":0}\n";
+    std::fs::write(&session_path, seeded).unwrap();
+
+    // Survivor: the un-rolled trajectory heads at its last node.
+    let (code, stdout, stderr) = run_cli_full(&base, &["session", "status", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"head\": 2"), "{stdout}");
+
+    let (code, stdout, stderr) =
+        run_cli_full(&base, &["session", "rollback", "--to", "1", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"new_head\":1"), "{stdout}");
+
+    // A fresh process must see the rolled-back head and path,
+    // with both nodes still in the DAG.
+    let (code, stdout, stderr) = run_cli_full(&base, &["session", "status", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"head\": 1"), "{stdout}");
+    assert!(stdout.contains("\"len\": 2"), "{stdout}");
+
+    // Forking from the restored head branches there and the
+    // fork marker becomes the head the next process sees.
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &["session", "fork", "1", "--reason", "retry", "--json"],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"new_head\":3"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["session", "status", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"head\": 3"), "{stdout}");
+
+    // A stated head that cannot bind refuses instead of
+    // loading some other head: unknown node, the last node
+    // restated (the writer never states that head), and a
+    // head stated before later nodes.
+    for hostile in [
+        format!("{seeded}{{\"head\":99}}\n"),
+        format!("{seeded}{{\"head\":2}}\n"),
+        "{\"id\":1,\"parents\":[],\"label\":\"prompt\",\"content_hash\":0,\"state_hash\":0}\n{\"head\":1}\n{\"id\":2,\"parents\":[1],\"label\":\"thought\",\"content_hash\":0,\"state_hash\":0}\n".to_string(),
+        "{\"head\":1}\n".to_string(),
+    ] {
+        std::fs::write(&session_path, &hostile).unwrap();
+        let (code, stdout, stderr) = run_cli_full(&base, &["session", "status", "--json"]);
+        assert_ne!(code, 0, "{hostile}: {stdout} {stderr}");
+        assert!(stdout.contains("head"), "{hostile}: {stdout}");
+    }
+
+    // Survivor again: the plain seeded trajectory still loads.
+    std::fs::write(&session_path, seeded).unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["session", "status", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"head\": 2"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -263,6 +263,13 @@ pub struct Session {
     /// Set when a `fork` or `rollback` moves the head backwards, so the next
     /// committed node starts a branch rather than extending the old one.
     detached: bool,
+    /// ADR-508: the label each legacy label-only node was
+    /// loaded with, so `to_jsonl` writes that node back in
+    /// the exact legacy shape it read. Writing it as a
+    /// modern Thought node instead minted a checkpoint
+    /// whose stored hashes the loader then refused, so any
+    /// persist beside a legacy trajectory corrupted it.
+    legacy_labels: BTreeMap<NodeId, String>,
 }
 
 impl Default for Session {
@@ -282,6 +289,7 @@ impl Session {
             next_id: 1,
             head: None,
             detached: false,
+            legacy_labels: BTreeMap::new(),
         }
     }
 
@@ -677,6 +685,15 @@ impl Session {
     /// Detects out-of-band edits to the log.
     pub fn verify_integrity(&self) -> Result<(), SessionError> {
         for node in self.nodes.values() {
+            // ADR-508: a legacy label-only node's hashes are
+            // unverified by design (ADR-238), exactly as the
+            // loader states; recomputing them here failed
+            // every legacy trajectory the loader accepted.
+            // A modern descendant still verifies against the
+            // legacy node's stored state hash below.
+            if self.legacy_labels.contains_key(&node.id) {
+                continue;
+            }
             let content = Self::compute_content_hash(node);
             if content != node.content_hash {
                 return Err(SessionError::IntegrityViolation {
@@ -748,6 +765,16 @@ impl Session {
         cost_micros: Option<u64>,
         latency_ms: Option<u64>,
     ) -> Result<(), SessionError> {
+        // ADR-508: the legacy label-only shape carries no
+        // telemetry fields; recording them built a
+        // checkpoint that either dropped them or refused
+        // to load. Refuse before recording.
+        if self.legacy_labels.contains_key(&id) {
+            return Err(SessionError::InvalidNodeKind {
+                node: id,
+                reason: "a legacy label-only node carries no telemetry",
+            });
+        }
         let node = self
             .nodes
             .get_mut(&id)
@@ -774,6 +801,12 @@ impl Session {
         // refused to load. Refuse before recording; a
         // passed verification and other kinds keep the
         // hash the loader allows them.
+        if self.legacy_labels.contains_key(&id) {
+            return Err(SessionError::InvalidNodeKind {
+                node: id,
+                reason: "a legacy label-only node carries no judge-verified hash",
+            });
+        }
         let node = self.nodes.get(&id).ok_or(SessionError::UnknownNode(id))?;
         if matches!(node.kind, NodeKind::Verification { passed: false, .. }) {
             return Err(SessionError::InvalidNodeKind {
@@ -811,9 +844,35 @@ impl Session {
     pub fn to_jsonl(&self) -> String {
         let mut out = String::new();
         for node in self.nodes.values() {
-            if let Ok(line) = serde_json::to_string(node) {
+            // ADR-508: a legacy node writes back in the
+            // label-only shape it was read in, with its
+            // stored hashes; the modern shape would state
+            // a Thought whose hashes never verify.
+            let line = match self.legacy_labels.get(&node.id) {
+                Some(label) => serde_json::to_string(&serde_json::json!({
+                    "id": node.id,
+                    "parents": node.parents,
+                    "label": label,
+                    "content_hash": node.content_hash,
+                    "state_hash": node.state_hash,
+                })),
+                None => serde_json::to_string(node),
+            };
+            if let Ok(line) = line {
                 out.push_str(&line);
                 out.push('\n');
+            }
+        }
+        // ADR-508: a head behind the last node (a rollback)
+        // states itself as one trailing head line. Without
+        // it the loader headed the trajectory at its last
+        // node, so a persisted rollback silently never
+        // happened. A head at the last node is the shape
+        // every checkpoint already states and stays
+        // unstated, so ordinary checkpoints are unchanged.
+        if let (Some(head), Some(last)) = (self.head, self.nodes.keys().next_back()) {
+            if head != *last {
+                out.push_str(&format!("{{\"head\":{head}}}\n"));
             }
         }
         out
@@ -834,17 +893,17 @@ impl Session {
     /// dropped, rewriting the ancestry.
     pub fn from_jsonl(raw: &str) -> Result<Session, SessionError> {
         let mut session = Session::new();
+        // ADR-508: the trailing head line binds only as the
+        // last stated line, so the stated lines are judged
+        // with their position known.
+        let stated: Vec<&str> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
 
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if session.nodes.len() >= SESSION_MAX_NODES {
-                return Err(SessionError::JsonlParseError(format!(
-                    "session carries over {SESSION_MAX_NODES} nodes; refusing to load it"
-                )));
-            }
+        for (index, line) in stated.iter().enumerate() {
+            let line = *line;
             let value: serde_json::Value = serde_json::from_str(line).map_err(|e| {
                 SessionError::JsonlParseError(format!("session line is not JSON: {e}"))
             })?;
@@ -865,6 +924,55 @@ impl Session {
                 return Err(SessionError::JsonlParseError(
                     "session line is not a JSON object; refusing to load it".to_string(),
                 ));
+            };
+            // ADR-508: one trailing `{"head":<id>}` line
+            // states a rolled-back head. It binds only as
+            // the last stated line, over nodes already in
+            // the DAG, and never restates the last node
+            // (the writer leaves that head unstated); any
+            // other stated head is a shape no writer left
+            // and refuses instead of heading the trajectory
+            // somewhere the record does not bind.
+            if object.len() == 1 && object.contains_key("head") {
+                let refuse = |why: &str| {
+                    SessionError::JsonlParseError(format!(
+                        "session head line {why}; refusing to load it"
+                    ))
+                };
+                if index + 1 != stated.len() {
+                    return Err(refuse("is not the last stated line"));
+                }
+                let Some(head) = object["head"].as_u64() else {
+                    return Err(refuse("states no node id"));
+                };
+                if !session.nodes.contains_key(&head) {
+                    return Err(refuse(&format!("states head {head}, no such node")));
+                }
+                if session.nodes.keys().next_back() == Some(&head) {
+                    return Err(refuse(&format!(
+                        "restates head {head}, the last node the writer leaves unstated"
+                    )));
+                }
+                session.head = Some(head);
+                session.detached = true;
+                continue;
+            }
+            // The node cap binds node lines; the trailing
+            // head line above is not a node (ADR-508).
+            if session.nodes.len() >= SESSION_MAX_NODES {
+                return Err(SessionError::JsonlParseError(format!(
+                    "session carries over {SESSION_MAX_NODES} nodes; refusing to load it"
+                )));
+            }
+            // ADR-508: remember the legacy label so the
+            // node writes back in its stated shape.
+            let legacy_label = if object.contains_key("kind") {
+                None
+            } else {
+                object
+                    .get("label")
+                    .and_then(|label| label.as_str())
+                    .map(str::to_string)
             };
             let (node, verify) = if object.contains_key("kind") {
                 let node: Node = serde_json::from_value(value).map_err(|e| {
@@ -1032,6 +1140,9 @@ impl Session {
             })?;
             session.next_id = session.next_id.max(next);
             session.head = Some(id);
+            if let Some(label) = legacy_label {
+                session.legacy_labels.insert(id, label);
+            }
             session.nodes.insert(id, node);
         }
         Ok(session)
