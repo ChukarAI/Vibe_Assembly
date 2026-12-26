@@ -817,6 +817,63 @@ fn orient_cli_and_agent_expand_with_receipt() {
 }
 
 #[test]
+fn explore_cli_and_agent_share_one_budgeted_document() {
+    // ADR-490, wave 405: cheap exploration on the human CLI
+    // and the agent surface returns the same byte-budgeted
+    // module map; an out-of-range budget refuses naming the
+    // flag instead of being clamped; the human shape states
+    // the next action.
+    let (base, root) = fresh_workspace("explore");
+    std::fs::create_dir_all(root.join("src/core")).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn run() { helper(); }\npub fn helper() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/core/engine.rs"),
+        "pub fn engine_start() { helper(); }\n",
+    )
+    .unwrap();
+    let (ok, out, err) = run_cli(&root, &["explore", "--budget-bytes", "2000", "--json"]);
+    assert!(ok, "explore failed: {out} {err}");
+    let doc = json_of(&out);
+    assert_eq!(doc["status"], "ok", "{out}");
+    assert_eq!(doc["next_action"], "orient", "{out}");
+    assert!(doc["bytes_used"].as_u64().unwrap() <= 2000, "{out}");
+    assert!(
+        doc["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|module| module["path"] == "src/core"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("engine_start() {"),
+        "no file content in the summary: {out}"
+    );
+    let (ok, out, err) = run_cli(
+        &root,
+        &["agent", "explore", "--budget-bytes", "2000", "--json"],
+    );
+    assert!(ok, "agent explore failed: {out} {err}");
+    assert_eq!(json_of(&out), doc, "CLI and agent documents must not drift");
+    let (ok, out, err) = run_cli(&root, &["explore", "--budget-bytes", "2000"]);
+    assert!(ok, "human explore failed: {out} {err}");
+    assert!(out.contains("next_action: orient"), "{out}");
+    for budget in ["0", "255", "65537"] {
+        let (ok, out, err) = run_cli(&root, &["explore", "--budget-bytes", budget, "--json"]);
+        assert!(!ok, "budget {budget} must refuse: {out}");
+        assert!(
+            out.contains("budget_bytes") || err.contains("budget_bytes"),
+            "{out} {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn json_usage_error_is_a_json_document_not_prose() {
     // ADR-448 (wave 363): a caller that stated --json was promised a
     // document, but a clap usage error (typo'd subcommand or flag,

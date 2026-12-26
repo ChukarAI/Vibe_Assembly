@@ -528,6 +528,7 @@ Chat / Architect remains a hard read-only boundary.
 | `reset [--force]` | Reset volatile `.ai/` state to pristine template defaults, stating every file reset; stated state that differs from the template (the ticket queue and archive among it) refuses by name unless `--force` overwrites it (ADR-445) |
 | `up` | Ensure Vibe Router + Vibe Local readiness, report authentication status, and discover LAN workers |
 | `repomap` | Print the token-budgeted, hash-anchored repository symbol map; a secret-denylisted file is never indexed or listed (the skip is counted in the stale reason, ADR-485), so `graph` and `orient` over the same scan never reveal it either |
+| `explore` | Cheap exploration (ADR-490): byte-budgeted module map plus hub symbols, no file contents, before orienting; switch on next_action orient \| raise_budget \| inspect |
 | `orient` | Boss orientation (ADR-422): ranked file/symbol map in receipted chunks inside an explicit total byte budget, before cutting a slice |
 | `prior-art` | Prior-art gate (ADR-425): search experience/decisions/changelog/known-bugs/incidents for what was already tried, before implementing an idea; workspace-bound, outside a workspace it refuses with next_action init_workspace and creates nothing (ADR-486) |
 | `incident-record` / `incident-list` | Incident knowledge base (ADR-427): record symptom/root cause/verified fix/regression guard once, searchable through prior-art; workspace-bound, outside a workspace they refuse and create no partial `.ai/` (ADR-486) |
@@ -1032,7 +1033,7 @@ fallback chain — while per-role `max_tokens`, a per-call timeout knob, and a
 budget downgrade at 80% of the cost cap bound the run. Past runs teach the
 next plan through a run-experience section in the Boss prompt.
 
-The same surface exists as 30 MCP tools over stdio (`vibe-assembly-agent` with
+The same surface exists as 31 MCP tools over stdio (`vibe-assembly-agent` with
 no args, or `vibe-assembly mcp`); `tools/list` is a slim catalog (schema shape with machine-readable
 `minimum`/`maximum`/`default` kept, prose descriptions stripped) and
 `vibe_assembly_tool_detail` loads any tool's full description on demand
@@ -1058,6 +1059,7 @@ the model/latency/prompt-bytes call record),
 explicit `confirm: true` and never overwrites),
 `vibe_assembly_graph_health` (dependency cycles and dead-code
 candidates — candidates only, never claimed dead),
+`vibe_assembly_explore` (cheap exploration: byte-budgeted module map plus hub symbols, no file contents),
 `vibe_assembly_orient` (Boss orientation: ranked map in receipted
 chunks inside an explicit byte budget),
 `vibe_assembly_prior_art` (prior-art gate: archive precedent search
@@ -1158,6 +1160,26 @@ that cannot bind fails), `lan_discovery`
 (only when a stated VIBE_LOCAL_DISCOVERY_PORT cannot bind, which
 fails), and `local_models_resolvable` (when a local node is in play) — each check
 `{name, status pass|warn|fail, detail, fix}`. Exit 0 unless any check fails or a `--probe` completion proof fails.
+
+**Cheap exploration (ADR-490).** Before orienting on a task, a cold
+agent can learn the shape of a repo for a stated price:
+`vibe_assembly_explore` (MCP, workspace-bound),
+`vibe-assembly-agent explore`, and `vibe-assembly explore` (the
+human CLI form works in any source tree, like `repomap`/`graph`)
+return a module map (directory, file and symbol counts) plus hub
+symbols ranked by exact/resolved edge degree, inside an explicit
+byte budget the caller states (`budget_bytes` / `--budget-bytes`,
+256..=65536, required, refused outside the range instead of
+defaulted or clamped). No file content is read into the summary;
+rows that do not fit are omitted and counted, ambiguous edges are
+counted and never rank anything, and the `.ai/` contract is
+excluded. One exact `next_action`: `orient` (map revealed; orient
+on the task next), `raise_budget` (the budget cannot hold even the
+smallest module row), or `inspect` (no indexed source).
+
+```bash
+vibe-assembly-agent explore --budget-bytes 2000 --json
+```
 
 **Boss orientation (ADR-422).** A bounded slice is for execution, not
 understanding: exploratory whole-codebase work first orients, then cuts,
@@ -1324,6 +1346,7 @@ produces them:
 | MCP error `data` | `fix_request`, `fix_arguments`, `inspect`, `list_tools`, `call_known_method`, `init_workspace` |
 | CLI/agent `--json` error document | `fix_arguments` (a stated argument or flag shape the caller can correct, including a stated `--root` that is not an existing directory, ADR-452/ADR-454), `inspect` (runtime state), `start_router_or_offline_mock`, `submit_step` |
 | `init --json` | `doctor`, `fix_arguments` (invalid name, unknown template, or missing `--templates-dir`), `inspect` |
+| `explore` | `orient`, `raise_budget`, `inspect` |
 | `orient` | `expand`, `cut_slice`, `budget_exhausted` |
 | `prior-art` | `read_precedent`, `proceed`, `seed_archive`, `search_truncated_sources` |
 | `graph --json path` | `fix_arguments` (unknown endpoint), `inspect` (no path within `--max-hops`), `none` (found) |

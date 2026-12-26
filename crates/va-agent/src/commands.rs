@@ -45,7 +45,9 @@ use va_harness::agent_runs::{
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
-use va_harness::repomap::{render_orient_text, OrientDoc, OrientRequest, RepoMap};
+use va_harness::repomap::{
+    render_explore_text, render_orient_text, ExploreDoc, OrientDoc, OrientRequest, RepoMap,
+};
 
 // ADR-227: fail-closed prints for both binaries (the
 // human CLI delegates its agent group here); see
@@ -1337,6 +1339,7 @@ pub fn agent_command_requires_workspace(action: &AgentCommand) -> bool {
         | AgentCommand::Resume { .. }
         | AgentCommand::Cancel { .. }
         | AgentCommand::Orient { .. }
+        | AgentCommand::Explore { .. }
         | AgentCommand::PriorArt { .. }
         | AgentCommand::IncidentRecord { .. }
         | AgentCommand::IncidentList { .. }
@@ -1366,6 +1369,7 @@ pub fn agent_command_json(action: &AgentCommand) -> bool {
         | AgentCommand::Eval { json, .. }
         | AgentCommand::Recommend { json, .. }
         | AgentCommand::Orient { json, .. }
+        | AgentCommand::Explore { json, .. }
         | AgentCommand::PriorArt { json, .. }
         | AgentCommand::IncidentRecord { json, .. }
         | AgentCommand::IncidentList { json }
@@ -2057,6 +2061,22 @@ pub enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Cheap exploration (ADR-490): a byte-budgeted module
+    /// map plus hub symbols, without reading file contents,
+    /// before orienting on a task. Read-only; writes
+    /// nothing. Switch on the document's next_action:
+    /// orient | raise_budget | inspect.
+    Explore {
+        /// Explicit byte budget for the summary rows
+        /// (256..=65536); refused outside the range, never
+        /// defaulted or clamped
+        #[arg(long)]
+        budget_bytes: usize,
+        /// Emit machine-readable JSON (the exploration
+        /// document: modules, hubs, omissions, next_action)
+        #[arg(long)]
+        json: bool,
+    },
     /// Boss orientation (ADR-422): reveal the ranked
     /// file/symbol map for a task in receipted chunks inside
     /// an explicit total byte budget, before cutting a slice.
@@ -2194,6 +2214,22 @@ pub enum AgentCommand {
 /// nothing and the receipt rides in the document.
 pub fn orient_doc(root: &Path, request: &OrientRequest) -> Result<OrientDoc, String> {
     RepoMap::scan(root).orient(request)
+}
+
+/// One cheap exploration document for `root` (ADR-490),
+/// shared by the agent command and the human CLI `explore`
+/// so the two surfaces cannot drift. Read-only.
+pub fn explore_doc(root: &Path, budget_bytes: usize) -> Result<ExploreDoc, String> {
+    RepoMap::scan(root).explore(budget_bytes)
+}
+
+/// Print one exploration document in the asked shape.
+pub fn print_explore_doc(doc: &ExploreDoc, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(doc).unwrap_or_default());
+    } else {
+        print!("{}", render_explore_text(doc));
+    }
 }
 
 /// Print one archive-baseline document (ADR-429).
@@ -4058,6 +4094,13 @@ pub fn run_agent(
                 Err(message) => agent_refuse_arguments(&message, *json),
             }
         }
+        AgentCommand::Explore { budget_bytes, json } => match explore_doc(root, *budget_bytes) {
+            Ok(doc) => {
+                print_explore_doc(&doc, *json);
+                ExitCode::SUCCESS
+            }
+            Err(message) => agent_refuse_arguments(&message, *json),
+        },
         AgentCommand::PriorArt { query, json } => {
             // ADR-465: a stated query that cannot bind
             // refuses as fix_arguments before the archive is

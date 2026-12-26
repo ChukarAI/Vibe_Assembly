@@ -1048,6 +1048,17 @@ fn tool_catalog() -> Value {
             }
         },
         {
+            "name": "vibe_assembly_explore",
+            "description": "Cheap exploration (ADR-490): a byte-budgeted module map plus hub symbols for the workspace, without reading file contents into context, before orienting on a task. Read-only; writes nothing. The explicit budget_bytes (256..=65536, required) bounds the compact-JSON bytes of the shown module and hub rows (basis stated in the document); rows that do not fit are omitted and counted, never truncated, and an out-of-range budget refuses -32602 naming budget_bytes instead of being defaulted or clamped. Modules rank by symbol count; hubs rank by exact/resolved edge degree only, ambiguous edges are counted and never rank anything; the .ai/ contract is excluded. One exact next_action: orient (the map is revealed; call vibe_assembly_orient with a query and budget for the task files), raise_budget (the budget cannot hold even the smallest module row), or inspect (no indexed source). Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "budget_bytes": { "type": "integer", "minimum": 256, "maximum": 65536, "description": "Explicit byte budget for the summary rows (required, 256..=65536); refused outside the range, never defaulted or clamped" }
+                },
+                "required": ["budget_bytes"]
+            }
+        },
+        {
             "name": "vibe_assembly_orient",
             "description": "Boss orientation (ADR-422): understand first, then cut, then execute. Read-only; writes nothing. Step 0 (omit step/seen_ids/spent_bytes) reveals the top ranked file/symbol chunk for `query` inside the explicit total `budget_bytes`; ranking is personalized PageRank over exact/resolved edges only, seeded by task-mentioned and query-matched symbols, and ambiguous edges are labelled in a separate ambiguous_edges list (to_file null, candidates stated) and never decide ranking or inclusion. Each document carries a receipt (bytes_spent_this_step, cumulative_bytes never past budget_bytes, remaining_bytes, files/symbols revealed; basis stated in the receipt) and one exact next_action: expand | cut_slice | budget_exhausted. To expand, re-call with the same query and budget_bytes, step = previous step + 1, spent_bytes = previous receipt cumulative_bytes, and seen_ids = the previous document's seen_ids verbatim (a spent_bytes below the seen entries' own reveal cost refuses as an incoherent receipt, ADR-435); the next chunk reveals only entries not already seen (seen_files also excludes whole files already read elsewhere; each must bind to a scanned file). step_bytes bounds one chunk (default: the smaller of budget_bytes and 8192; a single first entry may exceed the chunk, never the total budget). Matcher (ADR-423): question stopwords never seed, each entry states match_strength (inverse document frequency over matched query tokens, rare tokens outweigh common ones), and match_confidence (high|low|none, basis stated with the measured numbers) decides padding: high confidence reveals matched entries without graph-rank padding, low/none widens the step chunk x2 automatically (receipt widened_from_step_bytes states it) and admits graph-rank entries. An empty repo answers status empty with next_action cut_slice and a detail saying no slice exists. Unknown, mistyped, or out-of-range arguments refuse -32602 naming the argument; nothing is defaulted or clamped silently. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
@@ -1575,6 +1586,9 @@ fn tool_summary(name: &str) -> &'static str {
         }
         "vibe_assembly_graph_health" => {
             "Import-edge cycles and dead-code candidates (never claimed dead). [workspace]"
+        }
+        "vibe_assembly_explore" => {
+            "Cheap exploration: byte-budgeted module map plus hub symbols, no file contents; switch on next_action. [workspace]"
         }
         "vibe_assembly_orient" => {
             "Boss orientation: ranked map in receipted chunks inside an explicit byte budget; switch on next_action. [workspace]"
@@ -2260,6 +2274,7 @@ fn mcp_tool_requires_workspace(name: &str, args: &Value) -> bool {
         | "vibe_assembly_sync_inspect"
         | "vibe_assembly_sync_import"
         | "vibe_assembly_graph_health"
+        | "vibe_assembly_explore"
         | "vibe_assembly_orient"
         | "vibe_assembly_prior_art"
         | "vibe_assembly_record_incident" => true,
@@ -5175,6 +5190,19 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 },
             })))
         }
+        "vibe_assembly_explore" => {
+            let r = workspace_root(root, start, name)?;
+            let budget_bytes = mcp_orient_usize(args, "budget_bytes", None)?.ok_or_else(|| {
+                json!({"code": -32602, "message": "Missing required argument `budget_bytes` (explicit byte budget, 256..=65536)"})
+            })?;
+            let repomap = RepoMap::scan(r);
+            let doc = repomap
+                .explore(budget_bytes)
+                .map_err(|message| json!({"code": -32602, "message": message}))?;
+            Ok(tool_text(
+                &serde_json::to_value(&doc).unwrap_or(Value::Null),
+            ))
+        }
         "vibe_assembly_orient" => {
             let r = workspace_root(root, start, name)?;
             let query = args
@@ -5694,7 +5722,7 @@ mod tests {
         );
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 30, "29 tools plus tool_detail");
+        assert_eq!(tools.len(), 31, "30 tools plus tool_detail");
         fn assert_no_property_descriptions(value: &Value) {
             match value {
                 Value::Object(map) => {

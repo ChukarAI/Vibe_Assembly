@@ -1869,6 +1869,236 @@ impl RepoMap {
     }
 }
 
+/// Cheap exploration bounds (ADR-490, wave 405): the budget
+/// is explicit and caller-stated on every surface, refused
+/// outside the range instead of defaulted or clamped.
+pub const EXPLORE_MIN_BUDGET_BYTES: usize = 256;
+pub const EXPLORE_MAX_BUDGET_BYTES: usize = 65_536;
+
+/// One module row of a cheap exploration summary: a
+/// directory of indexed source with its file and symbol
+/// counts. No file content, no signatures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreModule {
+    pub path: String,
+    pub files: usize,
+    pub symbols: usize,
+}
+
+/// One hub row: a high-degree symbol over exact/resolved
+/// edges only. Ambiguous edges never rank a hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreHub {
+    pub file: String,
+    pub symbol: String,
+    pub degree: usize,
+}
+
+/// The cheap exploration document (ADR-490): a
+/// byte-budgeted module map plus hub symbols, so a cold
+/// agent learns the shape of a repo for a stated price
+/// before paying for orientation or reading any file.
+/// `bytes_used` counts the compact-JSON bytes of the shown
+/// module and hub rows plus one newline byte each and never
+/// exceeds `budget_bytes`; omissions are counted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreDoc {
+    pub status: String,
+    pub budget_bytes: usize,
+    pub bytes_used: usize,
+    pub total_files: usize,
+    pub total_symbols: usize,
+    pub total_modules: usize,
+    pub modules: Vec<ExploreModule>,
+    pub omitted_modules: usize,
+    pub hubs: Vec<ExploreHub>,
+    pub omitted_hubs: usize,
+    pub exact_edges: usize,
+    pub ambiguous_edges: usize,
+    pub basis: String,
+    pub next_action: String,
+    pub next_action_detail: String,
+}
+
+impl RepoMap {
+    /// Cheap exploration (ADR-490, wave 405): module map and
+    /// hub symbols inside an explicit byte budget, without
+    /// reading file contents into any prompt. Modules rank
+    /// by symbol count, hubs by exact/resolved degree;
+    /// ambiguous edges are counted and never rank anything.
+    /// The `.ai/` contract is excluded, as in orient
+    /// (ADR-438). Read-only.
+    pub fn explore(&self, budget_bytes: usize) -> Result<ExploreDoc, String> {
+        if !(EXPLORE_MIN_BUDGET_BYTES..=EXPLORE_MAX_BUDGET_BYTES).contains(&budget_bytes) {
+            return Err(format!(
+                "`budget_bytes` (--budget-bytes) must be in {EXPLORE_MIN_BUDGET_BYTES}..={EXPLORE_MAX_BUDGET_BYTES}, got {budget_bytes}; the budget is refused, not defaulted or clamped"
+            ));
+        }
+        let mut modules_map: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let mut total_files = 0usize;
+        let mut total_symbols = 0usize;
+        for (path, file) in &self.files {
+            let display = crate::display_rel_path(path);
+            if display.starts_with(".ai/") {
+                continue;
+            }
+            total_files += 1;
+            total_symbols += file.symbols.len();
+            let module = match display.rfind('/') {
+                Some(index) => display[..index].to_string(),
+                None => ".".to_string(),
+            };
+            let entry = modules_map.entry(module).or_default();
+            entry.0 += 1;
+            entry.1 += file.symbols.len();
+        }
+        let mut modules: Vec<ExploreModule> = modules_map
+            .into_iter()
+            .map(|(path, (files, symbols))| ExploreModule {
+                path,
+                files,
+                symbols,
+            })
+            .collect();
+        modules.sort_by(|a, b| {
+            b.symbols
+                .cmp(&a.symbols)
+                .then(b.files.cmp(&a.files))
+                .then(a.path.cmp(&b.path))
+        });
+        let edges = self.edges();
+        let exact_edges = edges
+            .iter()
+            .filter(|edge| edge.confidence != EdgeConfidence::Ambiguous)
+            .count();
+        let ambiguous_edges = edges.len() - exact_edges;
+        let degrees = symbol_degrees(&edges);
+        let mut hubs: Vec<ExploreHub> = degrees
+            .into_iter()
+            .filter(|(_, degree)| *degree > 0)
+            .map(|((path, symbol), degree)| ExploreHub {
+                file: crate::display_rel_path(&path),
+                symbol,
+                degree,
+            })
+            .filter(|hub| !hub.file.starts_with(".ai/"))
+            .collect();
+        hubs.sort_by(|a, b| {
+            b.degree
+                .cmp(&a.degree)
+                .then(a.file.cmp(&b.file))
+                .then(a.symbol.cmp(&b.symbol))
+        });
+        // Spend the budget on module rows first (the map),
+        // then hub rows with what remains; a row that does
+        // not fit is omitted and counted, never truncated.
+        let mut used = 0usize;
+        let mut shown_modules: Vec<ExploreModule> = Vec::new();
+        for module in &modules {
+            let cost = serde_json::to_string(module).map_or(usize::MAX / 2, |t| t.len() + 1);
+            if used + cost > budget_bytes {
+                continue;
+            }
+            used += cost;
+            shown_modules.push(module.clone());
+        }
+        let mut shown_hubs: Vec<ExploreHub> = Vec::new();
+        for hub in &hubs {
+            let cost = serde_json::to_string(hub).map_or(usize::MAX / 2, |t| t.len() + 1);
+            if used + cost > budget_bytes {
+                continue;
+            }
+            used += cost;
+            shown_hubs.push(hub.clone());
+        }
+        let omitted_modules = modules.len() - shown_modules.len();
+        let omitted_hubs = hubs.len() - shown_hubs.len();
+        let (status, next_action, next_action_detail) = if total_files == 0 {
+            (
+                "empty",
+                "inspect",
+                "no indexed source files exist in this tree, so there is no module map to explore; verify the root and that indexable source files are present, then explore again"
+                    .to_string(),
+            )
+        } else if shown_modules.is_empty() {
+            (
+                "ok",
+                "raise_budget",
+                format!(
+                    "the stated budget of {budget_bytes} bytes cannot hold even the smallest module row; re-call explore with a larger --budget-bytes (at most {EXPLORE_MAX_BUDGET_BYTES}) instead of guessing the layout"
+                ),
+            )
+        } else {
+            (
+                "ok",
+                "orient",
+                "the module map is revealed; to find the files for a task, orient with an explicit budget (vibe-assembly-agent orient --query \"<task>\" --budget-bytes 4000 --json, or the vibe_assembly_orient MCP tool) instead of reading whole files"
+                    .to_string(),
+            )
+        };
+        Ok(ExploreDoc {
+            status: status.to_string(),
+            budget_bytes,
+            bytes_used: used,
+            total_files,
+            total_symbols,
+            total_modules: modules.len(),
+            modules: shown_modules,
+            omitted_modules,
+            hubs: shown_hubs,
+            omitted_hubs,
+            exact_edges,
+            ambiguous_edges,
+            basis: "compact-JSON bytes of the shown module and hub rows, one newline byte each; the document envelope is not counted, and no file content is read into the summary"
+                .to_string(),
+            next_action: next_action.to_string(),
+            next_action_detail,
+        })
+    }
+}
+
+/// Human rendering of one exploration document: the same
+/// facts as the JSON document, for a terminal.
+pub fn render_explore_text(doc: &ExploreDoc) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "explore: {} files, {} symbols, {} modules ({} shown, {} omitted), {} of {} budget bytes used\n",
+        doc.total_files,
+        doc.total_symbols,
+        doc.total_modules,
+        doc.modules.len(),
+        doc.omitted_modules,
+        doc.bytes_used,
+        doc.budget_bytes
+    ));
+    for module in &doc.modules {
+        out.push_str(&format!(
+            "  {}: {} files, {} symbols\n",
+            module.path, module.files, module.symbols
+        ));
+    }
+    if !doc.hubs.is_empty() {
+        out.push_str(&format!(
+            "hubs (exact/resolved degree, {} shown, {} omitted; {} exact edges, {} ambiguous counted, never ranked):\n",
+            doc.hubs.len(),
+            doc.omitted_hubs,
+            doc.exact_edges,
+            doc.ambiguous_edges
+        ));
+        for hub in &doc.hubs {
+            out.push_str(&format!(
+                "  {}#{} degree {}\n",
+                hub.file, hub.symbol, hub.degree
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "next_action: {}: {}\n",
+        doc.next_action, doc.next_action_detail
+    ));
+    out
+}
+
 /// Human rendering of one orientation document: the ranked
 /// chunk, the separated edge counts, the receipt, and the
 /// exact next action. The JSON document is the machine shape;
@@ -6323,6 +6553,34 @@ mod edge_tests {
         assert!(!orient_mentioned_strong("run"));
         assert!(orient_mentioned_strong("receipt"));
         assert!(orient_mentioned_strong("run_step"));
+    }
+
+    #[test]
+    fn explore_is_budgeted_counted_and_honest() {
+        // ADR-490, wave 405: the module map spends only the
+        // stated budget, omissions are counted, an
+        // out-of-range budget refuses instead of clamping,
+        // and an empty tree states inspect.
+        let map = fixture_map();
+        let doc = map.explore(2_000).unwrap();
+        assert_eq!(doc.status, "ok");
+        assert_eq!(doc.next_action, "orient");
+        assert!(doc.bytes_used <= 2_000, "{doc:?}");
+        assert_eq!(
+            doc.modules.len() + doc.omitted_modules,
+            doc.total_modules,
+            "{doc:?}"
+        );
+        assert!(doc.modules.iter().all(|m| !m.path.starts_with(".ai")));
+        let tiny = map.explore(256).unwrap();
+        assert!(tiny.bytes_used <= 256, "{tiny:?}");
+        assert!(map.explore(255).unwrap_err().contains("budget_bytes"));
+        assert!(map.explore(65_537).unwrap_err().contains("budget_bytes"));
+        let empty = RepoMap::new(Path::new("/ws")).explore(2_000).unwrap();
+        assert_eq!(empty.status, "empty");
+        assert_eq!(empty.next_action, "inspect");
+        let text = render_explore_text(&doc);
+        assert!(text.contains("next_action: orient"), "{text}");
     }
 
     #[test]

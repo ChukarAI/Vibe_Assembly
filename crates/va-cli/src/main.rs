@@ -381,6 +381,23 @@ enum Command {
         #[command(subcommand)]
         action: Option<GraphAction>,
     },
+    /// Cheap exploration (ADR-490): a byte-budgeted module
+    /// map plus hub symbols, without reading file contents,
+    /// before orienting on a task. Read-only; like repomap
+    /// and orient, this works in any source tree; the MCP
+    /// and agent surfaces are workspace-bound. Switch on
+    /// next_action: orient | raise_budget | inspect.
+    Explore {
+        /// Explicit byte budget for the summary rows
+        /// (256..=65536); refused outside the range, never
+        /// defaulted or clamped
+        #[arg(long)]
+        budget_bytes: usize,
+        /// Emit machine-readable JSON (the exploration
+        /// document: modules, hubs, omissions, next_action)
+        #[arg(long)]
+        json: bool,
+    },
     /// Boss orientation (ADR-422): reveal the ranked
     /// file/symbol map for a task in receipted chunks inside
     /// an explicit total byte budget, before cutting a slice.
@@ -997,6 +1014,7 @@ fn command_wants_json(cli: &Cli) -> bool {
         | Some(Command::Up { json, .. })
         | Some(Command::Repomap { json, .. })
         | Some(Command::Orient { json, .. })
+        | Some(Command::Explore { json, .. })
         | Some(Command::PriorArt { json, .. })
         | Some(Command::IncidentRecord { json, .. })
         | Some(Command::IncidentList { json })
@@ -1322,6 +1340,10 @@ fn real_main() -> ExitCode {
         }) => {
             let root = Workspace::discover(&start).unwrap_or(start);
             return run_repomap(&root, *max_tokens, priority, cli.json || *json);
+        }
+        Some(Command::Explore { budget_bytes, json }) => {
+            let root = Workspace::discover(&start).unwrap_or(start);
+            return run_explore(&root, *budget_bytes, cli.json || *json);
         }
         Some(Command::Orient {
             query,
@@ -4890,6 +4912,16 @@ fn run_repomap(
 /// va-agent's `orient_doc`, printed in the asked shape. A
 /// stated argument that cannot bind refuses at exit 2 naming
 /// it, like repomap's stated bounds.
+fn run_explore(root: &Path, budget_bytes: usize, json: bool) -> ExitCode {
+    match va_agent::commands::explore_doc(root, budget_bytes) {
+        Ok(doc) => {
+            va_agent::commands::print_explore_doc(&doc, json);
+            ExitCode::SUCCESS
+        }
+        Err(message) => refuse(json, 2, &message),
+    }
+}
+
 fn run_orient(root: &Path, request: &va_harness::repomap::OrientRequest, json: bool) -> ExitCode {
     match va_agent::commands::orient_doc(root, request) {
         Ok(doc) => {
