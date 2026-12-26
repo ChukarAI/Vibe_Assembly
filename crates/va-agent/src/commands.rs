@@ -1041,7 +1041,47 @@ fn format_run_story(record: &RunRecord, summary: &RunSummary) -> String {
             summary.events_skipped
         ));
     }
-    lines.join("\n")
+    cap_one_page_receipt(lines)
+}
+
+/// One-page human run receipt bounds (ADR-493, wave 408):
+/// the `runs show` story never exceeds one page; lines past
+/// the cap are omitted and counted, with the machine digest
+/// named for the full record. The next-action line always
+/// survives the cap, and the cost line (unknown stays
+/// unknown, never $0) sits near the top by construction.
+pub const RECEIPT_MAX_LINES: usize = 40;
+pub const RECEIPT_MAX_BYTES: usize = 4096;
+
+fn cap_one_page_receipt(lines: Vec<String>) -> String {
+    let total_bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
+    if lines.len() <= RECEIPT_MAX_LINES && total_bytes <= RECEIPT_MAX_BYTES {
+        return lines.join("\n");
+    }
+    let next_action = lines
+        .iter()
+        .find(|line| line.trim_start().starts_with("next action:"))
+        .cloned();
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for line in &lines {
+        if Some(line) == next_action.as_ref() {
+            continue;
+        }
+        if kept.len() + 2 >= RECEIPT_MAX_LINES || used + line.len() + 1 > RECEIPT_MAX_BYTES - 256 {
+            break;
+        }
+        used += line.len() + 1;
+        kept.push(line.clone());
+    }
+    let omitted = lines.len() - kept.len() - usize::from(next_action.is_some());
+    kept.push(format!(
+        "  [... one-page receipt: {omitted} line(s) omitted to fit {RECEIPT_MAX_LINES} lines / {RECEIPT_MAX_BYTES} bytes; full record: `vibe-assembly-agent runs summary <run-id> --json` ...]"
+    ));
+    if let Some(line) = next_action {
+        kept.push(line);
+    }
+    kept.join("\n")
 }
 
 /// Drive one resume plus up to `max_auto_resumes` automatic retries
@@ -1512,9 +1552,12 @@ pub enum RunsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Show one run as a human-readable story: status, steps, patches,
-    /// verifications, repairs, models, cost, duration, the final
-    /// error, and what is left open (ADR-040)
+    /// Show one run as a one-page human receipt (at most 40
+    /// lines / 4096 bytes, omissions counted, ADR-493):
+    /// status, steps, patches, verifications, repairs,
+    /// models, cost (unknown stays unknown, never $0),
+    /// duration, the final error, and what is left open
+    /// (ADR-040)
     Show {
         /// Run id (run-...)
         run_id: String,
@@ -5720,6 +5763,36 @@ mod tests {
             "the resumed run completed"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn one_page_receipt_caps_lines_and_bytes_and_keeps_unknown_cost() {
+        // ADR-493, wave 408: the human receipt fits one page
+        // (40 lines / 4096 bytes), omissions are counted with
+        // the full-record command named, the next-action line
+        // survives, and unknown cost stays unknown, not $0.
+        let mut lines: Vec<String> = vec![
+            "run run-x — ok (code)".to_string(),
+            "  cost: unknown (3 call(s) unpriced — not $0)".to_string(),
+        ];
+        for index in 0..80 {
+            lines.push(format!("  detail line {index} {}", "x".repeat(80)));
+        }
+        lines.push("  next action: none_complete — done".to_string());
+        let page = cap_one_page_receipt(lines);
+        assert!(page.lines().count() <= RECEIPT_MAX_LINES, "{page}");
+        assert!(page.len() <= RECEIPT_MAX_BYTES, "{} bytes", page.len());
+        assert!(page.contains("one-page receipt:"), "{page}");
+        assert!(page.contains("runs summary <run-id> --json"), "{page}");
+        assert!(page.contains("next action: none_complete"), "{page}");
+        assert!(
+            page.contains("unknown (3 call(s) unpriced — not $0)"),
+            "{page}"
+        );
+        assert!(!page.contains("cost: 0"), "{page}");
+        // A short story passes through untouched.
+        let short = cap_one_page_receipt(vec!["run a".to_string(), "  cost: 5 µ$".to_string()]);
+        assert_eq!(short, "run a\n  cost: 5 µ$");
     }
 
     #[test]

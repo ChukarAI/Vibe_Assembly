@@ -1129,6 +1129,11 @@ previewing as needs-caller.
 compact digest (what happened, what failed, what is left open, models,
 cost, files — ~20 lines, derived from the record + event log, never
 invented). `runs summary <id>` returns it for the next run to read.
+`runs show <id>` renders the same record as a one-page human
+receipt (ADR-493): at most 40 lines and 4096 bytes, lines past
+the cap omitted and counted with the full-record command named,
+the next-action line always kept, and unknown cost stated as
+unknown, never $0.
 
 **Doctor.** `vibe-assembly-agent doctor --json` pre-flights the workspace
 with these checks, by exact `name`: `workspace_initialised`,
