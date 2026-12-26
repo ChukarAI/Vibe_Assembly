@@ -513,3 +513,100 @@ fn computer_use_plan_refuses_secret_and_ai_state_paths() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn stated_argument_refusals_name_fix_arguments_not_inspect() {
+    // ADR-480: stated arguments the caller can correct on the
+    // CLI file surfaces answered next_action inspect at exit 1,
+    // because the shared refusal derived its label from the
+    // exit code alone: a non-hex patch --target, a malformed
+    // computer-use plan, a live plan stating dry-run-only
+    // fields, and the live enable/allowlist/approver shapes.
+    // Exit codes stay 1; only
+    // the label now names the move. A missing plan file stays
+    // inspect.
+    let broken = std::env::temp_dir().join(format!("va-cu-label-{}.json", std::process::id()));
+    std::fs::write(&broken, "{not json").unwrap();
+    let broken = broken.to_str().unwrap().to_string();
+    let scale = write_plan(
+        "label-scale",
+        serde_json::json!({
+            "target": target(),
+            "scale": 2.0,
+            "actions": [{ "type": "screenshot" }]
+        }),
+    );
+    let scale = scale.to_str().unwrap().to_string();
+    let source = std::env::temp_dir().join(format!("va-patch-label-{}.rs", std::process::id()));
+    std::fs::write(&source, "fn alpha() {}\n").unwrap();
+    let source = source.to_str().unwrap().to_string();
+    let missing = std::env::temp_dir()
+        .join(format!("va-cu-label-missing-{}.json", std::process::id()))
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let fix_cases: Vec<Vec<&str>> = vec![
+        vec!["computer-use", "dry-run", &broken, "--json"],
+        vec![
+            "computer-use",
+            "live",
+            &broken,
+            "--enable-live",
+            "--allow-app",
+            "TestApp",
+            "--json",
+        ],
+        vec![
+            "computer-use",
+            "live",
+            &scale,
+            "--enable-live",
+            "--allow-app",
+            "TestApp",
+            "--json",
+        ],
+        vec!["computer-use", "live", &broken, "--json"],
+        vec![
+            "computer-use",
+            "live",
+            &broken,
+            "--enable-live",
+            "--allow-app",
+            "  ",
+            "--json",
+        ],
+        vec![
+            "computer-use",
+            "live",
+            &broken,
+            "--enable-live",
+            "--allow-app",
+            "TestApp",
+            "--approver",
+            " ",
+            "--json",
+        ],
+        vec![
+            "patch",
+            &source,
+            "--target",
+            "zzzz",
+            "--json",
+            "fn alpha() {}",
+        ],
+    ];
+    for args in &fix_cases {
+        let (code, stdout, stderr) = run_cli_full(args);
+        assert_eq!(code, Some(1), "{args:?}: {stdout} {stderr}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["next_action"], "fix_arguments", "{args:?}: {stdout}");
+    }
+
+    // Survivor: a missing stated plan is runtime state to
+    // inspect, not an argument shape to correct.
+    let (code, stdout, stderr) = run_cli_full(&["computer-use", "dry-run", &missing, "--json"]);
+    assert_eq!(code, Some(1), "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["next_action"], "inspect", "{stdout}");
+}

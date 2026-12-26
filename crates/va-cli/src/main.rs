@@ -859,18 +859,29 @@ fn validate_profile_arg(profile: Option<&str>, json: bool) -> Result<(), ExitCod
 /// so the agent that asked for a document got a parse error
 /// instead of the refusal.
 fn refuse(json: bool, code: u8, message: &str) -> ExitCode {
+    // ADR-450: the document carries the top-level
+    // next_action pair the vocabulary promises. An exit-2
+    // refusal is a stated argument the caller can correct
+    // (fix_arguments); an exit-1 failure is inspect, never
+    // mislabelled as an argument refusal. The detail is
+    // the stated remedy itself.
+    let next_action = if code == 2 {
+        "fix_arguments"
+    } else {
+        "inspect"
+    };
+    refuse_named(json, code, next_action, message)
+}
+
+/// ADR-480: a stated argument the caller can correct keeps
+/// its established exit code and still names fix_arguments,
+/// instead of deriving inspect from an exit-1 code alone.
+fn refuse_fix_arguments(json: bool, code: u8, message: &str) -> ExitCode {
+    refuse_named(json, code, "fix_arguments", message)
+}
+
+fn refuse_named(json: bool, code: u8, next_action: &str, message: &str) -> ExitCode {
     if json {
-        // ADR-450: the document carries the top-level
-        // next_action pair the vocabulary promises. An exit-2
-        // refusal is a stated argument the caller can correct
-        // (fix_arguments); an exit-1 failure is inspect, never
-        // mislabelled as an argument refusal. The detail is
-        // the stated remedy itself.
-        let next_action = if code == 2 {
-            "fix_arguments"
-        } else {
-            "inspect"
-        };
         println!(
             "{}",
             serde_json::json!({
@@ -3033,7 +3044,7 @@ fn run_patch(
     let wanted = match parse_hash(target) {
         Some(h) => h,
         None => {
-            return refuse(
+            return refuse_fix_arguments(
                 json,
                 1,
                 &format!("--target must be hexadecimal, got {target:?}"),
@@ -5627,7 +5638,7 @@ fn run_computer_use_live(
     if !enable_live || allow_app.is_empty() {
         // ADR-352: a refusal under --json is the promised
         // error document, not prose on stderr.
-        return refuse(
+        return refuse_fix_arguments(
             json,
             1,
             "Live computer-use is off by default. Re-run with --enable-live --allow-app <app> for this session only; use `computer-use dry-run` to simulate without touching the OS.",
@@ -5637,7 +5648,7 @@ fn run_computer_use_live(
     // unnamed approver into the live audit log; refuse
     // before reading the plan or constructing any driver.
     if approver.trim().is_empty() {
-        return refuse(
+        return refuse_fix_arguments(
             json,
             1,
             "--approver is empty; name who enabled live control for the audit log, or drop --approver for the cli default",
@@ -5648,7 +5659,7 @@ fn run_computer_use_live(
     {
         // ADR-202: a blank entry is not an allowlist; refuse
         // before reading the plan or constructing any driver.
-        return refuse(
+        return refuse_fix_arguments(
             json,
             1,
             "--allow-app/--allow-domain must not be blank; name each app/domain explicitly, or use `computer-use dry-run` to simulate without touching the OS.",
@@ -5666,7 +5677,7 @@ fn run_computer_use_live(
         if let Some(obj) = value.as_object() {
             for key in obj.keys() {
                 if matches!(key.as_str(), "scale" | "bounds" | "policy") {
-                    return refuse(
+                    return refuse_fix_arguments(
                         json,
                         1,
                         &format!("Live plan field `{key}` is dry-run only; live coordinates are physical pixels validated against the real screen and the --allow-app flags govern"),
@@ -5678,7 +5689,7 @@ fn run_computer_use_live(
     let plan = match parse_cu_plan(&text) {
         Ok(p) => p,
         Err(e) => {
-            return refuse(json, 1, &e);
+            return refuse_fix_arguments(json, 1, &e);
         }
     };
     let mut driver = match live_driver() {
@@ -5881,7 +5892,7 @@ fn run_computer_use_dry_run(root: &Path, plan_path: &Path, json: bool) -> ExitCo
     let plan = match parse_cu_plan(&text) {
         Ok(p) => p,
         Err(e) => {
-            return refuse(json, 1, &e);
+            return refuse_fix_arguments(json, 1, &e);
         }
     };
     let preflight = plan.policy.preflight(&plan.actions, &plan.target);
