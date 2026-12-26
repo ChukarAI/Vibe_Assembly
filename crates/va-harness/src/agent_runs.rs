@@ -2098,6 +2098,39 @@ fn event_role_model_naming_coherent(event: &AgentEvent) -> bool {
         && models.iter().all(|model| !model.trim().is_empty())
 }
 
+/// ADR-524: a sticky switch moves to a different model,
+/// as it must already name one on each side (ADR-522).
+/// Every writer takes the next/to model from a later
+/// position in the de-duplicated candidate chain (the
+/// completion fallback, the refusal-loop advance, and
+/// the budget downgrade, ADR-032/044/064) or from the
+/// kept candidates beside a dropped unadvertised one
+/// (the pre-flight degradation, ADR-199), so both
+/// sides naming one model is a shape no writer leaves;
+/// a crafted log stating a fallback from model-x to
+/// model-x read clean, the digest counted and detailed
+/// a switch that never moved, and the sink persisted
+/// model-x as the sticky fallback a resume seeds,
+/// certifying the failed or expensive model as its own
+/// replacement. A padded model id stated verbatim
+/// beside its unpadded twin is a different stated id
+/// and binds as before, exactly as in ADR-522.
+fn event_switch_moves_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::FallbackUsed {
+            failed_model,
+            next_model,
+            ..
+        } => failed_model != next_model,
+        AgentEventKind::BudgetDowngrade {
+            from_model,
+            to_model,
+            ..
+        } => from_model != to_model,
+        _ => true,
+    }
+}
+
 /// ADR-523: a `Completion` event's cost trio states one
 /// history, as the record's per-role spend must not
 /// outspend its total (ADR-516). The planner seeds the
@@ -2141,6 +2174,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // or FallbackUsed/BudgetDowngrade event the loader
     // would skip as nameless.
     if !event_role_model_naming_coherent(event) {
+        return;
+    }
+    // ADR-524: never persist a sticky switch that
+    // states the same model on both sides.
+    if !event_switch_moves_coherent(event) {
         return;
     }
     // ADR-523: never persist a Completion event whose
@@ -2243,6 +2281,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // role or no model is corrupt the same way,
             // never aggregated into this run's usage, spend,
             // savings split, or sticky-switch detail.
+            // ADR-524: a sticky switch stating the same
+            // model on both sides is corrupt the same
+            // way, never counted as a switch that moved
+            // or persisted as its own replacement.
             // ADR-523: a Completion event whose totals do
             // not contain its cost is corrupt the same
             // way, never summed as measured spend beside
@@ -2251,6 +2293,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
                     && event_role_model_naming_coherent(&event)
+                    && event_switch_moves_coherent(&event)
                     && event_completion_totals_coherent(&event)
                     && !matches!(
                         &event.kind,
@@ -5638,6 +5681,101 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-completion-totals").unwrap();
         assert_eq!(events.len(), 4);
         assert_eq!(skipped, 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_and_downgrade_events_must_switch_to_a_different_model() {
+        // ADR-524: the switch-identity twin of ADR-522.
+        // The sticky-switch naming now refuses a blank
+        // role or model, but a switch stating the same
+        // model on both sides was judged nowhere, so a
+        // crafted log stating a fallback from model-x to
+        // model-x (or a budget downgrade from model-x to
+        // model-x) read clean, the digest counted and
+        // detailed a switch that never moved, and the
+        // sink persisted model-x as the sticky fallback
+        // a resume seeds, certifying the failed or
+        // expensive model as its own replacement. Every
+        // writer takes the next/to model from a later
+        // position in the de-duplicated candidate chain
+        // (completion fallback, refusal-loop advance,
+        // budget downgrade) or from the kept candidates
+        // beside a dropped unadvertised one (pre-flight),
+        // so both sides naming one model is a shape no
+        // writer leaves; a padded model id stated
+        // verbatim beside its unpadded twin is a
+        // different stated id and binds as before,
+        // exactly as in ADR-522.
+        let root = temp_root("event-switch-same-model");
+        let fallback = |failed_model: &str, next_model: &str| {
+            AgentEvent::new(
+                "run-switch-same-model",
+                1,
+                10,
+                AgentEventKind::FallbackUsed {
+                    role: "code".to_string(),
+                    failed_model: failed_model.to_string(),
+                    reason: "rate limited".to_string(),
+                    next_model: next_model.to_string(),
+                },
+            )
+        };
+        let downgrade = |from_model: &str, to_model: &str| {
+            AgentEvent::new(
+                "run-switch-same-model",
+                1,
+                11,
+                AgentEventKind::BudgetDowngrade {
+                    role: "code".to_string(),
+                    from_model: from_model.to_string(),
+                    to_model: to_model.to_string(),
+                    spent_micros: 800,
+                    cap_micros: 1_000,
+                    basis: "pricing".to_string(),
+                },
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: two same-model
+        // switches beside three stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            fallback("model-x", "model-x"),
+            downgrade("model-x", "model-x"),
+            fallback("model-x", "model-y"),
+            downgrade("model-y", "model-z"),
+            fallback(" model-x ", "model-x"),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-switch-same-model"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-switch-same-model").unwrap();
+        assert_eq!(events.len(), 3, "only the stated switches bind");
+        assert_eq!(
+            skipped, 2,
+            "the same-model switches are skipped and counted"
+        );
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-switch-same-model",
+            &fallback("model-x", "model-x"),
+        );
+        append_event(
+            &root,
+            "run-switch-same-model",
+            &downgrade("model-y", "model-y"),
+        );
+        let (events, skipped) = read_events(&root, "run-switch-same-model").unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(skipped, 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 
