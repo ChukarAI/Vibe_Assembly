@@ -215,6 +215,102 @@ pub fn misplaced_core_contract_files(root: &Path) -> Vec<(&'static str, String)>
     errors
 }
 
+/// ADR-482: a stated session trajectory that cannot bind
+/// where it sits: at the workspace root, or inside `.ai/`
+/// under a case-variant, hyphen, backup, or `.json` name.
+/// Every session loader judged only the canonical
+/// `.ai/session.jsonl`, so a restored or moved trajectory
+/// stated in one of those shapes read as an empty session
+/// and the next persist planted a fresh canonical file
+/// beside the stated history. Bounded per directory like
+/// the other stated-file scans; a generic root
+/// `session.json` is not Assembly state and stays
+/// unjudged, and a missing or non-directory `.ai` states
+/// nothing inside it.
+pub fn misplaced_session_file_error(root: &Path) -> Option<String> {
+    const SESSION_DIR_MAX_ENTRIES: usize = 8_192;
+    let mut unknown: Vec<String> = Vec::new();
+    for (dir, in_ai) in [(root.to_path_buf(), false), (root.join(".ai"), true)] {
+        if in_ai
+            && !matches!(
+                std::fs::symlink_metadata(&dir),
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+            )
+        {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Some(format!(
+                    "cannot judge stated session trajectories in {}: {error}; \
+                     fix it or move it aside and retry",
+                    dir.display()
+                ));
+            }
+        };
+        let mut scanned = 0usize;
+        for entry in entries {
+            scanned += 1;
+            if scanned > SESSION_DIR_MAX_ENTRIES {
+                return Some(format!(
+                    "{} holds more than {SESSION_DIR_MAX_ENTRIES} entries; \
+                     refusing to judge it as session state",
+                    dir.display()
+                ));
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    return Some(format!(
+                        "cannot judge stated session trajectories in {}: {error}; \
+                         fix it or move it aside and retry",
+                        dir.display()
+                    ));
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if in_ai && name == "session.jsonl" {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            let stems: &[&str] = if in_ai {
+                &["session.jsonl", "session-jsonl", "session.json"]
+            } else {
+                &["session.jsonl", "session-jsonl"]
+            };
+            let cannot_bind = stems.iter().any(|stem| {
+                lower == *stem
+                    || lower.starts_with(&format!("{stem}."))
+                    || lower == format!("{stem}~")
+            });
+            if cannot_bind {
+                unknown.push(if in_ai { format!(".ai/{name}") } else { name });
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return None;
+    }
+    unknown.sort();
+    let shown = unknown
+        .iter()
+        .take(8)
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if unknown.len() > 8 {
+        format!(" and {} more", unknown.len() - 8)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "session trajectory file(s) that cannot bind {shown}{more}; it lives \
+         in .ai/session.jsonl; move the stated file there, or remove it"
+    ))
+}
+
 impl Workspace {
     /// Walk up from `start` looking for a `.ai/` directory, mirroring the
     /// `vibe-assembly` CLI's discovery rule.

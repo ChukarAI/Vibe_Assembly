@@ -3442,3 +3442,73 @@ fn doctors_fail_unreadable_local_offer_record_instead_of_certifying_it() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn misplaced_session_trajectory_refuses_instead_of_reading_as_empty() {
+    // ADR-482 hostile hunt: a session trajectory stated where
+    // no loader binds it (at the workspace root, or inside
+    // .ai/ under a case-variant, hyphen, backup, or .json
+    // name) read as an empty session at exit 0, because every
+    // session loader judged only the canonical
+    // .ai/session.jsonl, so a restored or moved trajectory
+    // looked lost and the next persist planted a fresh
+    // canonical file beside the stated history. A stated
+    // trajectory that cannot bind refuses by name on the
+    // checked session surface; an absent trajectory and a
+    // generic root session.json stay unjudged.
+    let base = std::env::temp_dir().join(format!("va-session-misplaced-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // Survivor: no trajectory stated anywhere is an empty
+    // session, and a generic root session.json is not
+    // Assembly state.
+    std::fs::write(base.join("session.json"), "{}\n").unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["session", "status", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"len\": 0"), "{stdout}");
+    std::fs::remove_file(base.join("session.json")).unwrap();
+
+    for stated in [
+        "session.jsonl",
+        ".ai/Session.jsonl",
+        ".ai/session-jsonl",
+        ".ai/session.json",
+        ".ai/session.jsonl.bak",
+    ] {
+        std::fs::write(base.join(stated), "garbage\n").unwrap();
+        let (code, stdout, stderr) = run_cli_env(&base, &["session", "status", "--json"], &[]);
+        assert_eq!(code, 1, "{stated}: {stdout} {stderr}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["next_action"], "inspect", "{stated}: {stdout}");
+        assert!(
+            doc["error"]
+                .as_str()
+                .is_some_and(|e| e.contains(stated) && e.contains(".ai/session.jsonl")),
+            "{stated}: {stdout}"
+        );
+        // A mutation refuses the same way and plants no
+        // canonical file beside the stated trajectory.
+        let (code, stdout, stderr) = run_cli_env(
+            &base,
+            &["session", "rollback", "--to-verified", "--json"],
+            &[],
+        );
+        assert_eq!(code, 1, "{stated}: {stdout} {stderr}");
+        assert!(stdout.contains(stated), "{stated}: {stdout}");
+        assert!(
+            !base.join(".ai/session.jsonl").exists(),
+            "{stated}: canonical planted beside stated trajectory"
+        );
+        std::fs::remove_file(base.join(stated)).unwrap();
+    }
+
+    // Survivor again once the stated file is gone.
+    let (code, stdout, stderr) = run_cli_env(&base, &["session", "status", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"len\": 0"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -3632,6 +3632,12 @@ fn persist_session(root: &Path, session: &Session) {
 /// error naming the file, never an empty session a later
 /// mutation silently overwrites.
 fn load_ai_session_checked(root: &Path) -> Result<Session, String> {
+    // ADR-482: a stated trajectory that cannot bind where
+    // it sits refuses by name instead of reading as the
+    // empty session a later persist would plant beside it.
+    if let Some(error) = va_core::state::misplaced_session_file_error(root) {
+        return Err(error);
+    }
     let raw = va_core::router::read_ai_text(
         root,
         "session.jsonl",

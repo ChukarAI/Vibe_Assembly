@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1655 tests in the workspace (1653 passing locally; the 2
+**Current status:** 1656 tests in the workspace (1654 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -540,7 +540,7 @@ Chat / Architect remains a hard read-only boundary.
 | `chat` | Interactive read-only architect chat (beta); `chat list\|show\|handoff` inspect persisted conversations; a conversation file that cannot bind where it sits is stated, never dropped |
 | `tui` / `top` | Launch the terminal dashboard with mode, language, and model selectors |
 | `profile` | Display detected hardware capabilities and storage strategy |
-| `session` | Inspect or mutate the transactional session DAG |
+| `session` | Inspect or mutate the transactional session DAG (a stated trajectory that cannot bind where it sits refuses by name instead of reading as empty) |
 | `mcp` | Start the Model Context Protocol server over stdio |
 | `agent` | Agent-facing surface: per-role model map, Router model discovery, structured runs (all with `--json`) |
 | `patch` | Apply a hash-anchored patch by block hash (a secret-looking or `.ai/` state file refuses with `fix_arguments`, symlink included, ADR-472; a non-hex `--target` refuses with `fix_arguments` at its established exit 1, ADR-480) |
@@ -603,6 +603,11 @@ A step counts as verified only when a single note references that step and
 carries success evidence. The resume point is the first unverified step, so an
 interrupted session resumes exactly where it stopped. Durable recovery lessons
 live in `.ai/EXPERIENCE.md`; the trajectory DAG lives in `.ai/session.jsonl`.
+A trajectory stated at the workspace root, or inside `.ai/` under a
+case-variant, hyphen, backup, or `.json` name, cannot bind where it
+sits: the checked session surfaces refuse naming the stated file
+instead of reading an empty session beside it (ADR-482), and no
+persist plants a canonical file next to it.
 A core contract file stated at the workspace root, or under a hyphen,
 case-variant, or backup name inside `.ai/`, cannot bind where it sits:
 status states it as a violation and both doctors and `up` fail naming
@@ -1403,7 +1408,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1655 tests (1653 passing locally; 2 pre-existing sandbox
+Current workspace: **1656 tests (1654 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

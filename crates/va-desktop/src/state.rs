@@ -1474,6 +1474,12 @@ impl WorkbenchState {
     }
 
     fn persist_session(&self) {
+        // ADR-482: never plant a canonical session beside a
+        // stated trajectory that cannot bind where it sits;
+        // the checked loaders refuse that workspace by name.
+        if va_core::state::misplaced_session_file_error(&self.root).is_some() {
+            return;
+        }
         // ADR-212: bounded, symlink-refusing session write.
         let _ = va_core::router::write_ai_text(
             &self.root,

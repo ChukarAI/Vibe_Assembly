@@ -2750,6 +2750,12 @@ fn read_bundle_for_tool(path: &Path) -> Result<String, Value> {
 /// the recorded history and the tool then wrote the empty
 /// session back over it.
 fn load_mcp_session(root: &Path) -> Result<Session, Value> {
+    // ADR-482: a stated trajectory that cannot bind where
+    // it sits refuses by name instead of reading as an
+    // empty session the tool would write back beside it.
+    if let Some(error) = va_core::state::misplaced_session_file_error(root) {
+        return Err(json!({"code": -32000, "message": error}));
+    }
     // ADR-212: bounded regular-file read; a symlinked .ai or
     // session file, a FIFO, or an over-cap file is an error,
     // never followed or slurped.

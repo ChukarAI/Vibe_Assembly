@@ -3447,6 +3447,12 @@ fn finalize_run(
 }
 
 fn persist_session(root: &Path, session: &Session) {
+    // ADR-482: never plant a canonical session beside a
+    // stated trajectory that cannot bind where it sits;
+    // the checked loaders refuse that workspace by name.
+    if va_core::state::misplaced_session_file_error(root).is_some() {
+        return;
+    }
     // ADR-212: never write the session through a symlinked
     // .ai or session file.
     let _ = va_core::router::write_ai_text(
