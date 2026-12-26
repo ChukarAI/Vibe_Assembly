@@ -60,6 +60,99 @@ fn detects_none_with_open_work() {
 }
 
 #[test]
+fn snapshot_stating_phantom_or_contradicted_tickets_fails_closed() {
+    // ADR-501: the Status Snapshot is synchronized state
+    // the relay protocol tells a cold agent to resume
+    // from, but validate_contract never judged it against
+    // the Queue and the Active Ticket pointer: a snapshot
+    // stating a current or remaining ticket no Queue row
+    // states, a completed ticket whose row is unfinished,
+    // or a remaining ticket whose row is done certified
+    // as coherent beside the queue that contradicted it.
+    let base = r#"
+## Status Snapshot
+- **current_ticket:** T-500
+- **completed_tickets:** T-499
+- **remaining_tickets:** T-500, T-501
+
+## Active Ticket
+- **id:** T-500
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-499 | Done work | done | S | none |
+| 2 | T-500 | Current work | in_progress | S | T-499 |
+| 3 | T-501 | Next work | pending | S | T-500 |
+
+## Ticket T-500
+### Meta
+- **status:** in_progress
+### Steps
+1. Do it.
+"#;
+    assert_eq!(validate_contract(&parse_active_task(base)), None);
+    for (stated, named) in [
+        // Phantom current ticket: no Queue row states it.
+        (
+            base.replace("current_ticket:** T-500", "current_ticket:** T-777"),
+            "T-777",
+        ),
+        // Current ticket is unfinished work the pointer
+        // does not state.
+        (
+            base.replace("current_ticket:** T-500", "current_ticket:** T-501"),
+            "T-501",
+        ),
+        // Completed ticket whose Queue row is unfinished.
+        (
+            base.replace("completed_tickets:** T-499", "completed_tickets:** T-501"),
+            "T-501",
+        ),
+        // Remaining ticket whose Queue row is done.
+        (
+            base.replace(
+                "remaining_tickets:** T-500, T-501",
+                "remaining_tickets:** T-499",
+            ),
+            "T-499",
+        ),
+        // Phantom remaining ticket: stated future work no
+        // Queue row states.
+        (
+            base.replace(
+                "remaining_tickets:** T-500, T-501",
+                "remaining_tickets:** T-777",
+            ),
+            "T-777",
+        ),
+    ] {
+        let violation = validate_contract(&parse_active_task(&stated))
+            .unwrap_or_else(|| panic!("snapshot stating {named} must fail closed"));
+        assert!(
+            violation.contains("Status Snapshot") && violation.contains(named),
+            "violation names the snapshot field and ticket: {violation}"
+        );
+    }
+    // Survivors: a quiescent snapshot naming the last done
+    // ticket as current beside a `none` pointer, a
+    // historical completed id no Queue row states any
+    // more, and prose remaining text state no ticket the
+    // queue contradicts.
+    assert_eq!(validate_contract(&parse_active_task(QUIESCENT)), None);
+    let historical = QUIESCENT
+        .replace(
+            "completed_tickets:** T-401",
+            "completed_tickets:** T-400, T-401",
+        )
+        .replace(
+            "remaining_tickets:** none",
+            "remaining_tickets:** none scoped yet - the next ticket is the owner's call",
+        );
+    assert_eq!(validate_contract(&parse_active_task(&historical)), None);
+}
+
+#[test]
 fn parses_steps_and_verify_commands() {
     let raw = r#"
 ## Active Ticket

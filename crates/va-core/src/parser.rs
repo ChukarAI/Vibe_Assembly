@@ -2208,6 +2208,74 @@ pub fn validate_contract(parsed: &ActiveTask) -> Option<String> {
         }
     }
 
+    // ADR-501: the Status Snapshot is synchronized state
+    // a cold agent resumes from, so a snapshot ticket the
+    // Queue contradicts fails closed instead of certifying
+    // beside it: a current or remaining ticket no Queue
+    // row states, an unfinished current ticket the Active
+    // Ticket pointer does not state, a completed ticket
+    // whose row is unfinished, or a remaining ticket whose
+    // row is done. Only bare ticket ids are judged: prose
+    // (`none scoped yet - ...`) states no ticket, a
+    // historical completed id no row states any more is
+    // history, and a quiescent snapshot naming the last
+    // done ticket as current beside a `none` pointer is
+    // the finished shape, not a contradiction.
+    fn snapshot_ids(value: Option<&str>) -> Vec<String> {
+        value
+            .unwrap_or("")
+            .split([',', ';', ' ', '\t'])
+            .map(|token| token.trim_matches(['`', '*', '(', ')', '[', ']', '.']))
+            .filter(|token| is_ticket_id(token))
+            .map(str::to_string)
+            .collect()
+    }
+    if let Some(current) = snapshot_ids(parsed.snapshot.current_ticket.as_deref())
+        .into_iter()
+        .next()
+    {
+        match row_by_id.get(current.as_str()) {
+            None => {
+                return Some(format!(
+                    "Status Snapshot current_ticket {current} is not in the Queue - refresh the snapshot to state the pointed ticket, or scope {current} in the Queue."
+                ));
+            }
+            Some(row) if !row.is_done() && id != Some(current.as_str()) => {
+                return Some(format!(
+                    "Status Snapshot current_ticket {current} is unfinished (Queue status \"{}\") but the Active Ticket pointer states {} - refresh the snapshot or move the pointer so they agree.",
+                    row.status,
+                    id.unwrap_or("nothing")
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for completed in snapshot_ids(parsed.snapshot.completed_tickets.as_deref()) {
+        if let Some(row) = row_by_id.get(completed.as_str()) {
+            if !row.is_done() {
+                return Some(format!(
+                    "Status Snapshot completed_tickets states {completed}, whose Queue status is \"{}\" - a ticket is completed only when its Queue row is done; refresh the snapshot.",
+                    row.status
+                ));
+            }
+        }
+    }
+    for remaining in snapshot_ids(parsed.snapshot.remaining_tickets.as_deref()) {
+        match row_by_id.get(remaining.as_str()) {
+            None => {
+                return Some(format!(
+                    "Status Snapshot remaining_tickets states {remaining}, which is not in the Queue - scope it in the Queue or refresh the snapshot."
+                ));
+            }
+            Some(row) if row.is_done() => {
+                return Some(format!(
+                    "Status Snapshot remaining_tickets states {remaining}, whose Queue row is done - refresh the snapshot so remaining work is the unfinished Queue rows."
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
     // ADR-295: the dependency graph of unfinished rows
     // must be startable. Only the active row's depends_on
     // was checked, so a pending row depending on a missing
