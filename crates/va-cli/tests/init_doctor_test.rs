@@ -3683,6 +3683,90 @@ fn up_refuses_unreadable_local_offer_record_instead_of_certifying_ready() {
 }
 
 #[test]
+fn up_refuses_garbage_model_files_instead_of_certifying_ready() {
+    // ADR-502 hostile hunt: `up` judged every stated
+    // configuration census the doctors judge (local
+    // environment, run environment, prompt registries, core
+    // contract files, per-mode pins, the local offer record)
+    // except the stated model files themselves, so a garbage
+    // .ai/model_combo.txt, .ai/model_knowledge.json, or
+    // .ai/agent_roles.json answered ready at exit 0 with
+    // next_action start_router_or_offline_mock while both
+    // doctors failed all three (ADR-379) and `models`
+    // refused the workspace outright. Seeded files and an
+    // absent role map stay ready; a stated model file that
+    // cannot bind fails `up` by name.
+    let base = std::env::temp_dir().join(format!("va-up-model-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let ai = base.join(".ai");
+    let seeded_knowledge = std::fs::read_to_string(ai.join("model_knowledge.json")).unwrap();
+
+    // Survivor: seeded combo and knowledge, no role map.
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        doc["next_action"], "start_router_or_offline_mock",
+        "{stdout}"
+    );
+    assert!(doc.get("model_files").is_none(), "{stdout}");
+
+    // Each garbage stated model file fails `up` by name.
+    for (file, garbage, restore) in [
+        (
+            "model_combo.txt",
+            "boss: not a model line\n",
+            Some("gpt-4o-mini\n".to_string()),
+        ),
+        (
+            "model_knowledge.json",
+            "garbage{",
+            Some(seeded_knowledge.clone()),
+        ),
+        ("agent_roles.json", "garbage{", None),
+    ] {
+        std::fs::write(ai.join(file), garbage).unwrap();
+        let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+        assert_eq!(code, 1, "{file}: {stdout} {stderr}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["next_action"], "fix_model_files", "{file}: {stdout}");
+        assert_eq!(
+            doc["model_files"]["status"], "invalid_configuration",
+            "{file}: {stdout}"
+        );
+        assert!(
+            doc["model_files"]["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains(file)),
+            "{file}: {stdout}"
+        );
+        match restore {
+            Some(body) => std::fs::write(ai.join(file), body).unwrap(),
+            None => std::fs::remove_file(ai.join(file)).unwrap(),
+        }
+    }
+
+    // The human report states NOT READY and names the file.
+    std::fs::write(ai.join("agent_roles.json"), "garbage{").unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["up"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("NOT READY"), "{stdout}");
+    assert!(stdout.contains("agent_roles.json"), "{stdout}");
+    std::fs::remove_file(ai.join("agent_roles.json")).unwrap();
+
+    // Survivor again once every stated file binds.
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(doc.get("model_files").is_none(), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn doctors_fail_misplaced_session_trajectory_instead_of_certifying_it() {
     // ADR-484 hostile hunt: a session trajectory stated
     // where no loader binds it refused on the checked

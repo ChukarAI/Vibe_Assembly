@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1673 tests in the workspace (1671 passing locally; the 2
+**Current status:** 1674 tests in the workspace (1672 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -742,7 +742,12 @@ names exactly one model id; locks live in `.ai/model_combo.txt`), or
 disagrees with the other canonical pin for its
 mode fails both doctors and `up` (`fix_per_mode_model_files`) and refuses a
 completion that would consult it, naming the stated file; it never falls
-through to another model silently. The judge is always
+through to another model silently. A stated `.ai/model_combo.txt`,
+`.ai/model_knowledge.json`, or `.ai/agent_roles.json` that cannot bind
+fails `up` the same way (`fix_model_files`, the stated files named in
+the `model_files` detail) instead of certifying readiness over model
+state both doctors fail and `models` refuses (ADR-502); an absent file
+stays the default. The judge is always
 deterministic and independent; `--judge-model` is reported for audit and display.
 
 **Proving the Router path end to end.** Assignment answering is not
@@ -1378,7 +1383,7 @@ produces them:
 | --- | --- |
 | run result, `runs` rows, `status`, run summary | `resume`, `resume_with_different_model`, `fix_task_then_resume`, `raise_budget_then_resume`, `inspect`, `none_complete` |
 | `doctor` | `init_workspace`, `inspect`, `fix_doctor_check`, `fix_doctor_probe`, `doctor_probe`, `run_task` |
-| `up` | `none_live`, `fix_router_endpoint`, `fix_core_contract_files`, `fix_per_mode_model_files`, `fix_prompt_registries`, `fix_run_configuration`, `fix_local_offer_record`, `fix_local_configuration`, `accept_local_or_start_router`, `start_router_or_offline_mock` |
+| `up` | `none_live`, `fix_router_endpoint`, `fix_core_contract_files`, `fix_model_files`, `fix_per_mode_model_files`, `fix_prompt_registries`, `fix_run_configuration`, `fix_local_offer_record`, `fix_local_configuration`, `accept_local_or_start_router`, `start_router_or_offline_mock` |
 | `runs` list | `run_task`, `list_runs`, `inspect_run` |
 | plan create/run/step/status/cancel | `run_plan`, `wait`, `submit_step`, `inspect`, `none` |
 | MCP error `data` | `fix_request`, `fix_arguments`, `inspect`, `list_tools`, `call_known_method`, `init_workspace` |
@@ -1491,7 +1496,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1673 tests (1671 passing locally; 2 pre-existing sandbox
+Current workspace: **1674 tests (1672 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
