@@ -2342,6 +2342,42 @@ fn event_cost_exceeded_trigger_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-530: a one-shot repair event states the one
+/// attempt and a named role, as the spend and
+/// sticky-switch events now must name theirs
+/// (ADR-520, ADR-522). The five kinds sharing the
+/// `{role, attempt, succeeded, detail}` shape —
+/// `JsonRepair`, `TruncationRecovery`, `EmptyAction`,
+/// `AbortReprompt`, `MalformedRead` — are each
+/// written exactly once per step: every writer stamps
+/// attempt 1, because after the one repair, recovery,
+/// or re-prompt the run aborts, escalates, or walks
+/// the fallback chain instead of trying again, and
+/// names the canonical role whose reply it repaired,
+/// so any other attempt or a blank or padded role is
+/// a shape no writer leaves; a crafted log stating a
+/// fortieth JSON repair for no role read clean, the
+/// digest counted it beside the other repair counts,
+/// and the replay certified a recovery loop the
+/// harness never runs. A stated non-canonical role
+/// name binds as before, exactly as in ADR-520.
+/// Other repair-family kinds state no attempt
+/// (`FormatBudgetExhausted` states the streak that
+/// fired, `InputRepair`/`JsonExtraction`/
+/// `EnvelopeRejected` state a field) and are not
+/// bound here.
+fn event_repair_attempt_coherent(event: &AgentEvent) -> bool {
+    let (role, attempt) = match &event.kind {
+        AgentEventKind::JsonRepair { role, attempt, .. }
+        | AgentEventKind::TruncationRecovery { role, attempt, .. }
+        | AgentEventKind::EmptyAction { role, attempt, .. }
+        | AgentEventKind::AbortReprompt { role, attempt, .. }
+        | AgentEventKind::MalformedRead { role, attempt, .. } => (role, *attempt),
+        _ => return true,
+    };
+    attempt == 1 && !role.trim().is_empty() && role.trim() == role.as_str()
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2377,6 +2413,12 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-529: never persist a CostExceeded event
     // whose stated trigger could never fire.
     if !event_cost_exceeded_trigger_coherent(event) {
+        return;
+    }
+    // ADR-530: never persist a one-shot repair event
+    // stating an attempt other than the one, or no
+    // role.
+    if !event_repair_attempt_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2490,6 +2532,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // ADR-529: a CostExceeded event whose stated
             // trigger could never fire is corrupt the
             // same way, never counted as a cost-cap trip.
+            // ADR-530: a one-shot repair event stating an
+            // attempt other than the one, or no role, is
+            // corrupt the same way, never counted as a
+            // repair, recovery, or re-prompt.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -2498,6 +2544,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_completion_totals_coherent(&event)
                     && event_downgrade_trigger_coherent(&event)
                     && event_cost_exceeded_trigger_coherent(&event)
+                    && event_repair_attempt_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -6338,6 +6385,121 @@ mod tests {
         );
         let (events, skipped) = read_events(&root, "run-cost-exceeded-trigger").unwrap();
         assert_eq!(events.len(), 3);
+        assert_eq!(skipped, 7);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repair_event_must_state_the_one_attempt_and_a_named_role() {
+        // ADR-530: the repair-family twin of ADR-520/522.
+        // The sticky-switch and spend events now name
+        // their role, but the five one-shot repair kinds
+        // beside them were judged nowhere, so a crafted
+        // log stating a fortieth JSON repair for no role,
+        // a zeroth truncation recovery, a padded-role
+        // empty action, an abort re-prompt on attempt
+        // two, and a malformed read for a blank role read
+        // clean: the digest counted four of the five and
+        // the replay certified recoveries no writer could
+        // leave. Every writer stamps attempt 1 — exactly
+        // one repair, recovery, or re-prompt per step,
+        // then the run aborts, escalates, or walks the
+        // chain — and names the canonical role whose
+        // reply it repaired, so any other attempt or a
+        // blank or padded role is a shape no writer
+        // leaves. A stated non-canonical role name binds
+        // as before, exactly as in ADR-520.
+        let root = temp_root("event-repair-attempt");
+        let repair = |kind: AgentEventKind| AgentEvent::new("run-repair-attempt", 1, 11, kind);
+        let json_repair = |role: &str, attempt: u32| {
+            repair(AgentEventKind::JsonRepair {
+                role: role.to_string(),
+                attempt,
+                succeeded: true,
+                detail: "trailing comma".to_string(),
+            })
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: seven shapes no
+        // writer could leave beside five stated ones,
+        // one per kind.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            json_repair("", 40),
+            json_repair("code", 0),
+            repair(AgentEventKind::TruncationRecovery {
+                role: "code".to_string(),
+                attempt: 2,
+                succeeded: false,
+                detail: "unclosed braces".to_string(),
+            }),
+            repair(AgentEventKind::EmptyAction {
+                role: " code".to_string(),
+                attempt: 1,
+                succeeded: true,
+                detail: "empty object".to_string(),
+            }),
+            repair(AgentEventKind::AbortReprompt {
+                role: "debug".to_string(),
+                attempt: 2,
+                succeeded: true,
+                detail: "claimed missing context".to_string(),
+            }),
+            repair(AgentEventKind::MalformedRead {
+                role: " ".to_string(),
+                attempt: 1,
+                succeeded: false,
+                detail: "read named no file".to_string(),
+            }),
+            repair(AgentEventKind::MalformedRead {
+                role: "code".to_string(),
+                attempt: 3,
+                succeeded: true,
+                detail: "read named no file".to_string(),
+            }),
+            json_repair("code", 1),
+            repair(AgentEventKind::TruncationRecovery {
+                role: "debug".to_string(),
+                attempt: 1,
+                succeeded: true,
+                detail: "unclosed braces".to_string(),
+            }),
+            repair(AgentEventKind::EmptyAction {
+                role: "code".to_string(),
+                attempt: 1,
+                succeeded: false,
+                detail: "empty object".to_string(),
+            }),
+            repair(AgentEventKind::AbortReprompt {
+                role: "code".to_string(),
+                attempt: 1,
+                succeeded: true,
+                detail: "claimed missing context".to_string(),
+            }),
+            repair(AgentEventKind::MalformedRead {
+                role: "reviewer".to_string(),
+                attempt: 1,
+                succeeded: true,
+                detail: "read named no file".to_string(),
+            }),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-repair-attempt"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-repair-attempt").unwrap();
+        assert_eq!(events.len(), 5, "only the stated one-shots bind");
+        assert_eq!(skipped, 7, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-repair-attempt", &json_repair("", 40));
+        append_event(&root, "run-repair-attempt", &json_repair("code", 0));
+        let (events, skipped) = read_events(&root, "run-repair-attempt").unwrap();
+        assert_eq!(events.len(), 5);
         assert_eq!(skipped, 7);
         let _ = std::fs::remove_dir_all(&root);
     }
