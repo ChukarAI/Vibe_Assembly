@@ -2058,15 +2058,44 @@ fn event_attribution_coherent(event: &AgentEvent, run_id: &str) -> bool {
 /// counted into the coder seat of the savings split. A
 /// stated non-canonical role name and a padded model id
 /// stated verbatim bind as before, exactly as in the
-/// record maps. Other event kinds state no aggregated
-/// role/model pair and are not bound here.
+/// record maps.
+///
+/// ADR-522: the same naming binds the two sticky-switch
+/// events, `FallbackUsed` and `BudgetDowngrade`, whose
+/// role and both models the digest counts and details
+/// verbatim and whose next/to model the sink persists
+/// as the sticky fallback a resume seeds (ADR-049,
+/// ADR-064). The planner stamps both from its canonical
+/// role name (the downgrade only for code/debug) and
+/// the candidate-chain models it actually left and
+/// took, so a blank or padded role and a blank model
+/// on either side of the switch are shapes no writer
+/// leaves; a crafted log stating a fallback for no
+/// role, from no model, to no model read clean and the
+/// summary certified the switch. Other event kinds
+/// state no aggregated or persisted role/model pair
+/// and are not bound here.
 fn event_role_model_naming_coherent(event: &AgentEvent) -> bool {
-    let (role, model) = match &event.kind {
+    let (role, models): (&String, [&String; 2]) = match &event.kind {
         AgentEventKind::ModelCall { role, model, .. }
-        | AgentEventKind::Completion { role, model, .. } => (role, model),
+        | AgentEventKind::Completion { role, model, .. } => (role, [model, model]),
+        AgentEventKind::FallbackUsed {
+            role,
+            failed_model,
+            next_model,
+            ..
+        } => (role, [failed_model, next_model]),
+        AgentEventKind::BudgetDowngrade {
+            role,
+            from_model,
+            to_model,
+            ..
+        } => (role, [from_model, to_model]),
         _ => return true,
     };
-    !role.trim().is_empty() && role.trim() == role.as_str() && !model.trim().is_empty()
+    !role.trim().is_empty()
+        && role.trim() == role.as_str()
+        && models.iter().all(|model| !model.trim().is_empty())
 }
 
 /// Append one event to the run's event log (best-effort: a failed append
@@ -2080,8 +2109,9 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     if !event_attribution_coherent(event, run_id) {
         return;
     }
-    // ADR-520: never persist a ModelCall/Completion event
-    // the loader would skip as nameless.
+    // ADR-520/522: never persist a ModelCall/Completion
+    // or FallbackUsed/BudgetDowngrade event the loader
+    // would skip as nameless.
     if !event_role_model_naming_coherent(event) {
         return;
     }
@@ -2175,10 +2205,11 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // ADR-308: a foreign event (envelope or inner
             // identity naming another run) is corrupt the
             // same way, never aggregated into this run.
-            // ADR-520: a ModelCall/Completion event naming
-            // no role or no model is corrupt the same way,
+            // ADR-520/522: a ModelCall/Completion or
+            // FallbackUsed/BudgetDowngrade event naming no
+            // role or no model is corrupt the same way,
             // never aggregated into this run's usage, spend,
-            // or savings split.
+            // savings split, or sticky-switch detail.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -5407,6 +5438,97 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-event-name").unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(skipped, 6);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_and_downgrade_events_must_name_a_role_and_both_models() {
+        // ADR-522: the sticky-switch twin of ADR-520. The
+        // ModelCall/Completion naming now refuses a blank
+        // role or model, but the FallbackUsed and
+        // BudgetDowngrade events the digest counts and
+        // details named their role and both models
+        // unjudged, so a crafted log stating a fallback
+        // for no role, from no model, to no model read
+        // clean and the summary certified the switch
+        // verbatim. The planner stamps both events from
+        // its canonical role name and the candidate-chain
+        // models it actually left and took (the downgrade
+        // only for code/debug), and the sink persists
+        // role -> next/to model as the sticky fallback a
+        // resume seeds, so a blank or padded role and a
+        // blank model on either side are shapes no writer
+        // leaves; a stated non-canonical role name and a
+        // padded model id stated verbatim bind as before,
+        // exactly as in ADR-520.
+        let root = temp_root("event-switch-name");
+        let fallback = |role: &str, failed_model: &str, next_model: &str| {
+            AgentEvent::new(
+                "run-switch-name",
+                1,
+                10,
+                AgentEventKind::FallbackUsed {
+                    role: role.to_string(),
+                    failed_model: failed_model.to_string(),
+                    reason: "rate limited".to_string(),
+                    next_model: next_model.to_string(),
+                },
+            )
+        };
+        let downgrade = |role: &str, from_model: &str, to_model: &str| {
+            AgentEvent::new(
+                "run-switch-name",
+                1,
+                11,
+                AgentEventKind::BudgetDowngrade {
+                    role: role.to_string(),
+                    from_model: from_model.to_string(),
+                    to_model: to_model.to_string(),
+                    spent_micros: 800,
+                    cap_micros: 1_000,
+                    basis: "pricing".to_string(),
+                },
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: eight nameless
+        // switches beside three stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            fallback("", "model-x", "model-y"),
+            fallback(" code", "model-x", "model-y"),
+            fallback("code", "  ", "model-y"),
+            fallback("code", "model-x", ""),
+            downgrade("", "model-x", "model-y"),
+            downgrade("code ", "model-x", "model-y"),
+            downgrade("code", "", "model-y"),
+            downgrade("debug", "model-x", " "),
+            fallback("coder", "model-x", "model-y"),
+            downgrade("code", " model-x ", "model-y"),
+            fallback("boss", "model-y", "model-z"),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-switch-name"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-switch-name").unwrap();
+        assert_eq!(events.len(), 3, "only the stated switches bind");
+        assert_eq!(skipped, 8, "the nameless switches are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-switch-name",
+            &fallback("", "model-x", "model-y"),
+        );
+        append_event(&root, "run-switch-name", &downgrade("code", "model-x", " "));
+        let (events, skipped) = read_events(&root, "run-switch-name").unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(skipped, 8);
         let _ = std::fs::remove_dir_all(&root);
     }
 
