@@ -841,6 +841,9 @@ const PER_MODE_MODES: [&str; 4] = ["code", "web", "chat", "debug"];
 /// Router assignment, the combo, or the default model
 /// with no surface naming it, and two canonical pins
 /// naming different models silently dropped the second.
+/// ADR-498: a canonical pin naming more than one model
+/// or stating a combo lock is judged the same way; a pin
+/// names exactly one model id.
 /// Returns one named error per stated pin that cannot
 /// bind, empty when every stated pin binds. A missing or
 /// non-directory `.ai` states no pin this census can
@@ -1060,13 +1063,45 @@ fn per_mode_model_errors_scoped(root: &Path, only_mode: Option<&str>) -> Vec<Str
                     flat_pin.clone()
                 };
                 match parse_combo(&text) {
-                    Ok((models, _locks)) => match models.into_iter().next() {
-                        Some(model) => first_models.push((shape, model)),
-                        None => errors.push(format!(
-                            "per-mode model file `{shown}` states no model id; add one \
-                             model id line, or remove it to use the Router assignment"
-                        )),
-                    },
+                    Ok((models, locks)) => {
+                        // ADR-498: a pin names exactly one
+                        // model id. A second stated model or
+                        // a combo lock is configuration no
+                        // reader binds: resolution bound the
+                        // first model line and dropped the
+                        // rest, so the pin certified whole
+                        // beside a statement that never took
+                        // effect. Locks live in the combo
+                        // file, where every lock binds.
+                        let mut extra: Vec<String> = Vec::new();
+                        if models.len() > 1 {
+                            extra.push(format!(
+                                "names {} models ({})",
+                                models.len(),
+                                models.join(", ")
+                            ));
+                        }
+                        for (lock_mode, lock_model) in &locks {
+                            extra.push(format!("states a lock ({lock_mode}={lock_model})"));
+                        }
+                        if !extra.is_empty() {
+                            errors.push(format!(
+                                "per-mode model file `{shown}` {}; a pin names one \
+                                 model id and locks live in .ai/model_combo.txt; \
+                                 keep the one model id for {mode} and remove the \
+                                 rest, or remove the pin to use the Router assignment",
+                                extra.join(" and ")
+                            ));
+                        } else {
+                            match models.into_iter().next() {
+                                Some(model) => first_models.push((shape, model)),
+                                None => errors.push(format!(
+                                    "per-mode model file `{shown}` states no model id; add one \
+                                     model id line, or remove it to use the Router assignment"
+                                )),
+                            }
+                        }
+                    }
                     Err(reason) => errors.push(format!(
                         "per-mode model file `{shown}` does not parse: {reason}; fix it \
                          to name one model id, or remove it to use the Router assignment"
@@ -1780,6 +1815,73 @@ mod tests {
                 .any(|error| error.contains("`.ai/model_chat.txt` cannot be read")),
             "{errors:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_mode_pin_stating_more_than_one_model_or_a_lock_refuses() {
+        // ADR-498: a canonical pin naming a second model or
+        // a combo lock stated configuration no reader binds:
+        // resolution bound the first model line and both
+        // doctors certified the pin whole, so the operator's
+        // second statement vanished without a surface naming
+        // it. A pin names exactly one model id; locks live
+        // in the combo file.
+        let dir = std::env::temp_dir().join(format!(
+            "va-router-per-mode-pin-extra-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ai = dir.join(".ai");
+        fs::create_dir_all(ai.join("models")).unwrap();
+        let pin = ai.join("models").join("code.txt");
+        fs::write(&pin, "pinned-model\n").unwrap();
+        assert!(per_mode_model_errors(&dir).is_empty());
+        for (stated, named) in [
+            (
+                "pinned-model\nsecond-model\n",
+                "names 2 models (pinned-model, second-model)",
+            ),
+            (
+                "boss=locked-model\npinned-model\n",
+                "states a lock (boss=locked-model)",
+            ),
+            (
+                "pinned-model\nsecond-model\nboss=locked-model\n",
+                "names 2 models (pinned-model, second-model)",
+            ),
+        ] {
+            fs::write(&pin, stated).unwrap();
+            let errors = per_mode_model_errors(&dir);
+            assert!(
+                errors.iter().any(|error| {
+                    error.contains("`.ai/models/code.txt`") && error.contains(named)
+                }),
+                "{stated:?} -> {errors:?}"
+            );
+            assert!(per_mode_model_error_for(&dir, "code").is_some());
+            assert!(per_mode_model_error_for(&dir, "chat").is_none());
+            let checks = model_file_checks(&dir);
+            let check = checks
+                .iter()
+                .find(|check| check.name == "stated_per_mode_model_files")
+                .unwrap();
+            assert!(!check.ok, "{stated:?} -> {}", check.detail);
+        }
+        // The flat canonical shape is judged the same way,
+        // and one model stated with comments still binds.
+        fs::write(&pin, "# the code pin\npinned-model # chosen\n").unwrap();
+        fs::write(ai.join("model_code.txt"), "pinned-model\nother-model\n").unwrap();
+        let errors = per_mode_model_errors(&dir);
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("`.ai/model_code.txt`")
+                    && error.contains("names 2 models (pinned-model, other-model)")
+            }),
+            "{errors:?}"
+        );
+        fs::remove_file(ai.join("model_code.txt")).unwrap();
+        assert!(per_mode_model_errors(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

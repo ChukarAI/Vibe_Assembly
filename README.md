@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1662 tests in the workspace (1660 passing locally; the 2
+**Current status:** 1670 tests in the workspace (1668 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -726,7 +726,9 @@ Model resolution order: pinned `--model`, the role map, per-mode override
 (`.ai/models/<mode>.txt` or `.ai/model_<mode>.txt` for code, web, chat, or
 debug), live router assignment, `.ai/model_combo.txt`, then a conservative
 default. A stated per-mode pin that cannot bind where it sits, does not
-parse, states no model, or disagrees with the other canonical pin for its
+parse, states no model, names more than one model or a combo lock (a pin
+names exactly one model id; locks live in `.ai/model_combo.txt`), or
+disagrees with the other canonical pin for its
 mode fails both doctors and `up` (`fix_per_mode_model_files`) and refuses a
 completion that would consult it, naming the stated file; it never falls
 through to another model silently. The judge is always
@@ -1474,7 +1476,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1662 tests (1660 passing locally; 2 pre-existing sandbox
+Current workspace: **1670 tests (1668 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
