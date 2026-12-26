@@ -3693,3 +3693,81 @@ fn doctors_fail_misplaced_session_trajectory_instead_of_certifying_it() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn duplicate_current_state_singletons_fail_status_and_both_doctors() {
+    // ADR-499: current_state.md states its operational
+    // singletons once. A second Blockers or Active
+    // Milestone statement (the append-instead-of-edit
+    // shape) was dropped by the first-statement reader:
+    // status showed no blocker, contract_violation was
+    // null, and both doctors certified the workspace
+    // beside a stated launch blocker no surface named.
+    let base = std::env::temp_dir().join(format!("va-state-singletons-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["init", ".", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let state_path = base.join(".ai/current_state.md");
+    let pristine = std::fs::read_to_string(&state_path).unwrap();
+
+    // Survivor: the seeded singletons bind, and a repeated
+    // non-singleton field stays a per-entry field.
+    std::fs::write(
+        &state_path,
+        format!("{pristine}- **Date:** one\n- **Date:** two\n"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["status", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"contract_violation\": null"), "{stdout}");
+    let (code, stdout, _) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+
+    for (appended, named) in [
+        (
+            "- **Blockers:** Router credentials missing, launch blocked.\n",
+            "Blockers",
+        ),
+        (
+            "- **active milestone:** Second milestone\n",
+            "Active Milestone",
+        ),
+    ] {
+        std::fs::write(&state_path, format!("{pristine}{appended}")).unwrap();
+        let (code, stdout, stderr) = run_cli_full(&base, &["status", "--json"]);
+        assert_eq!(code, 2, "{named}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("Ambiguous current_state.md")
+                && stdout.contains(named)
+                && stdout.contains("stated 2 times")
+                && stdout.contains("fix .ai/current_state.md"),
+            "{named}: {stdout}"
+        );
+        let (code, stdout, _) = run_cli_full(&base, &["doctor", "--json"]);
+        assert_eq!(code, 2, "{named}: {stdout}");
+        assert!(
+            stdout.contains("current state singletons stated once") && stdout.contains(named),
+            "{named}: {stdout}"
+        );
+        let (code, stdout, _) = run_cli_full(&base, &["agent", "doctor", "--json"]);
+        assert_eq!(code, 1, "{named}: {stdout}");
+        assert!(
+            stdout.contains("\"current_state_singletons\"")
+                && stdout.contains("\"status\":\"fail\"")
+                && stdout.contains(named),
+            "{named}: {stdout}"
+        );
+    }
+
+    // Survivor again once each singleton is stated once.
+    std::fs::write(&state_path, &pristine).unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["status", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let (code, stdout, _) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

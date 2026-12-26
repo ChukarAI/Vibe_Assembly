@@ -613,6 +613,20 @@ fn run_doctor_checks_with_assignment(
         ));
     }
 
+    // 2g. Current-state singletons stated once (ADR-499):
+    // a second Blockers or Active Milestone statement was
+    // dropped by the first-statement reader while this
+    // doctor certified the workspace. The check rides
+    // only on the failure, so a clean report keeps its
+    // shape.
+    if let Some(error) = va_core::state::current_state_singleton_error(root) {
+        checks.push(DoctorCheck::fail(
+            "current_state_singletons",
+            error,
+            "edit .ai/current_state.md so each singleton is stated once, then re-run `vibe-assembly-agent doctor --json`",
+        ));
+    }
+
     // 3. Caps set. The default run-wide cap is $1.00; an explicit 0
     // means unlimited spend, which is worth a warning, not silence.
     if roles.limits.max_cost_micros == 0 {

@@ -2017,6 +2017,25 @@ impl StateFile {
             .map(|(_, v)| v.as_str())
             .collect()
     }
+
+    /// The operational singleton fields stated more than
+    /// once, with their statement counts (ADR-499).
+    /// `Blockers` and `Active Milestone` are read through
+    /// the first statement only (`Workspace::blockers` /
+    /// `milestone`), so a second statement, the
+    /// append-instead-of-edit shape, was dropped while
+    /// every surface certified the first as the whole.
+    /// Per-entry fields (`Date:` and the wave log) keep
+    /// repeating freely; only these singletons are judged.
+    pub fn duplicate_singletons(&self) -> Vec<(&'static str, usize)> {
+        ["Blockers", "Active Milestone"]
+            .into_iter()
+            .filter_map(|key| {
+                let count = self.all(key).len();
+                (count > 1).then_some((key, count))
+            })
+            .collect()
+    }
 }
 
 pub fn parse_state_file(raw: &str) -> StateFile {

@@ -311,6 +311,40 @@ pub fn misplaced_session_file_error(root: &Path) -> Option<String> {
     ))
 }
 
+/// The named ambiguity when `current_state.md` states an
+/// operational singleton more than once (ADR-499), or
+/// `None` when each singleton is stated at most once.
+/// Shared by the workspace load (status, summary, desktop)
+/// and both doctors, so no surface certifies the first
+/// statement beside a second it dropped.
+pub fn state_singleton_ambiguity(state: &StateFile) -> Option<String> {
+    let duplicates = state.duplicate_singletons();
+    if duplicates.is_empty() {
+        return None;
+    }
+    let named = duplicates
+        .iter()
+        .map(|(key, count)| format!("`{key}` stated {count} times"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Ambiguous current_state.md: {named}; state each singleton once, \
+         editing the existing line instead of appending another"
+    ))
+}
+
+/// The ADR-499 judgement for the doctors, which do not load
+/// the whole workspace: read `.ai/current_state.md` through
+/// the bounded state reader and name a repeated singleton.
+/// An absent or unreadable file states no ambiguity here;
+/// the core-contract checks own those shapes.
+pub fn current_state_singleton_error(root: &Path) -> Option<String> {
+    let raw =
+        crate::router::read_ai_text(root, "current_state.md", crate::router::AI_STATE_MAX_BYTES)
+            .ok()??;
+    state_singleton_ambiguity(&parse_state_file(&raw))
+}
+
 impl Workspace {
     /// Walk up from `start` looking for a `.ai/` directory, mirroring the
     /// `vibe-assembly` CLI's discovery rule.
@@ -405,11 +439,16 @@ impl Workspace {
         let progress_raw = read("progress.md", &mut missing);
 
         let active_task = parse_active_task(&active_raw);
+        let state_file = parse_state_file(&state_raw);
         // A refused state file is the root cause; the contract
         // verdict on the empty substitute would mask it.
         // ADR-419: a stated core contract file that cannot
         // bind where it sits is a violation too, never a
         // healthy load beside the canonical files alone.
+        // ADR-499: a singleton stated twice is ambiguous the
+        // same way ADR-262 judged active_task.md; the first
+        // statement must not certify a file whose second
+        // statement disagrees.
         let misplaced = misplaced_core_contract_files(root);
         let violation = refusal
             .or_else(|| {
@@ -425,6 +464,7 @@ impl Workspace {
                     )
                 }
             })
+            .or_else(|| state_singleton_ambiguity(&state_file))
             .or_else(|| validate_contract(&active_task));
 
         // Progress is a git-log-shaped list; keep only the historical lines
@@ -444,7 +484,7 @@ impl Workspace {
             root: root.to_path_buf(),
             exists: true,
             active_task,
-            state_file: parse_state_file(&state_raw),
+            state_file,
             bugs: parse_log_entries(&bugs_raw),
             adrs: parse_log_entries(&adr_raw),
             progress_lines,

@@ -1990,12 +1990,16 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
         // ADR-492: status --json states one exact next_action
         // like every other agent surface; a stranger following
         // the chain never guesses from suggested_phrase alone.
-        let (next_action, next_action_detail) = if ws.violation.is_some() {
-            (
-                "inspect",
+        let (next_action, next_action_detail) = if let Some(violation) = &ws.violation {
+            // ADR-499: a current_state.md ambiguity names its
+            // own file; sending the operator to active_task.md
+            // for it would leave the stated blocker in place.
+            let detail = if violation.starts_with("Ambiguous current_state.md") {
+                "the workspace state is ambiguous; fix .ai/current_state.md as contract_violation names, then re-run `vibe-assembly status --json`"
+            } else {
                 "the ticket contract is violated; fix .ai/active_task.md as contract_violation names, then re-run `vibe-assembly status --json`"
-                    .to_string(),
-            )
+            };
+            ("inspect", detail.to_string())
         } else if ws.active_task.has_work() {
             (
                 "resume",
@@ -2583,6 +2587,20 @@ fn run_doctor(
             false,
             "stated core contract files bind".to_string(),
             other_misplaced.join("; "),
+        ));
+    }
+
+    // ADR-499: a current_state.md singleton stated twice
+    // fails here naming the field, the way status reports
+    // it as a contract violation; the first statement alone
+    // certified a workspace beside a stated blocker no
+    // surface named. The check rides only on the failure,
+    // so a clean report keeps its exact shape.
+    if let Some(error) = va_core::state::current_state_singleton_error(root) {
+        checks.push((
+            false,
+            "current state singletons stated once".to_string(),
+            error,
         ));
     }
 
