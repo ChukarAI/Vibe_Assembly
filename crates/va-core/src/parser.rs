@@ -60,9 +60,11 @@ pub struct ActiveTask {
     pub queue: Vec<QueueRow>,
     pub active: Option<Ticket>,
     /// Singleton sections/fields stated more than once
-    /// (ADR-262) and stated Queue rows that cannot bind
-    /// (ADR-446): the parsed values above keep the first
-    /// statement so callers can still render, but
+    /// (ADR-262), stated Queue rows that cannot bind
+    /// (ADR-446), and ticket sections stating a ticket no
+    /// Queue row states (ADR-504): the parsed values
+    /// above keep the first statement so callers can
+    /// still render, but
     /// `validate_contract` refuses on the first ambiguity —
     /// a second pointer/status/allowlist a human reads must
     /// never be silently dropped or unioned.
@@ -1889,10 +1891,20 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
     }
     // Any ticket section stated twice, pointed at or not: the
     // pointer may move to it next, and which copy is the
-    // ticket must not depend on file order.
+    // ticket must not depend on file order. A section
+    // stating a ticket no Queue row states is judged in
+    // the same census (ADR-504): the Queue is the complete
+    // ordered work list, so stated work (Meta, allowlist,
+    // steps) outside it certified beside a queue that
+    // omitted it. Only a ticket-id-shaped heading states a
+    // ticket here; `## Ticket Schema` and prose headings
+    // state none, and a section for a non-active Queue row
+    // is scoped work stated ahead.
     // Membership only (ADR-458): a Vec scan per heading
     // made a file of tens of thousands of ticket sections
     // quadratic in the census.
+    let queue_ids: std::collections::HashSet<&str> =
+        queue.iter().map(|row| row.id.as_str()).collect();
     let mut ticket_headings: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let census_lines: Vec<&str> = text.lines().collect();
     let mut prev_is_paragraph = false;
@@ -1917,7 +1929,15 @@ pub fn parse_active_task(raw: &str) -> ActiveTask {
         if id.is_empty() {
             continue;
         }
-        if !ticket_headings.insert(id) {
+        if ticket_headings.insert(id) {
+            if is_ticket_id(id) && !queue_ids.contains(id) {
+                ambiguities.push(format!(
+                    "`## Ticket {id}` section states a ticket no Queue row states - \
+                     scope {id} in the Queue or remove the section; the Queue is \
+                     the complete ordered work list"
+                ));
+            }
+        } else {
             note_duplicate(&mut ambiguities, &format!("`## Ticket {id}` section"), 2);
         }
     }

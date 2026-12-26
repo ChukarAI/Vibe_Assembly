@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1675 tests in the workspace (1673 passing locally; the 2
+**Current status:** 1676 tests in the workspace (1674 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -606,7 +606,12 @@ remaining ticket no Queue row states, an unfinished current ticket the pointer
 does not state, a completed ticket whose row is unfinished, or a remaining
 ticket whose row is done is a contract violation naming the snapshot field,
 never a healthy resume point beside the queue that contradicts it; prose and
-historical completed ids state no ticket and stay unjudged. The same
+historical completed ids state no ticket and stay unjudged. A ticket
+section stating a ticket no Queue row states is a contract violation
+the same way (ADR-504): the Queue is the complete ordered work list,
+so stated work outside it never certifies beside a queue that omits
+it, while a section for a non-active Queue row is scoped work stated
+ahead and a heading stating no ticket id states no ticket. The same
 contract binds on the agent pre-flight surfaces (ADR-503): a violated or
 missing `.ai/active_task.md` beside a stated `.ai/` fails the agent doctor
 (`ticket_contract_consistent`) and `up` (`fix_ticket_contract`) naming the
@@ -1504,7 +1509,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1675 tests (1673 passing locally; 2 pre-existing sandbox
+Current workspace: **1676 tests (1674 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

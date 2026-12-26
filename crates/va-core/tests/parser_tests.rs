@@ -153,6 +153,75 @@ fn snapshot_stating_phantom_or_contradicted_tickets_fails_closed() {
 }
 
 #[test]
+fn ticket_section_stating_ticket_no_queue_row_states_fails_closed() {
+    // ADR-504: the Queue is the complete ordered work
+    // list, but the ticket-section census judged only a
+    // section stated twice: a `## Ticket T-99` section
+    // stating a ticket no Queue row states certified
+    // beside the queue, so status resumed the pointed
+    // ticket and both doctors passed a workspace whose
+    // stated work list omitted stated work a human reads
+    // in full (Meta, allowlist, steps).
+    let base = r#"
+## Status Snapshot
+- **current_ticket:** T-500
+- **completed_tickets:** T-499
+- **remaining_tickets:** T-500, T-501
+
+## Active Ticket
+- **id:** T-500
+
+## Queue
+| order | id | title | status | effort | depends_on |
+|------:|----|-------|--------|--------|------------|
+| 1 | T-499 | Done work | done | S | none |
+| 2 | T-500 | Current work | in_progress | S | T-499 |
+| 3 | T-501 | Next work | pending | S | T-500 |
+
+## Ticket T-500
+### Meta
+- **status:** in_progress
+### Steps
+1. Do it.
+
+## Ticket T-501
+### Meta
+- **status:** pending
+### Steps
+1. Do it next.
+"#;
+    // Survivors: a section for a non-active Queue row is
+    // scoped work stated ahead, and a heading stating no
+    // ticket id (`## Ticket Schema`, the contract file's
+    // own heading shape) states no ticket.
+    assert_eq!(validate_contract(&parse_active_task(base)), None);
+    let schema = format!("{base}\n## Ticket Schema\nField rules, not a ticket.\n");
+    assert_eq!(validate_contract(&parse_active_task(&schema)), None);
+    // A fenced example section is content, not stated work.
+    let fenced = format!("{base}\n```\n## Ticket T-777\n```\n");
+    assert_eq!(validate_contract(&parse_active_task(&fenced)), None);
+    // The orphan section fails by name, beside an active
+    // queue and beside a quiescent one alike.
+    let orphan = format!(
+        "{base}\n## Ticket T-99\n### Meta\n- **status:** pending\n### Steps\n1. Phantom work.\n"
+    );
+    let violation = validate_contract(&parse_active_task(&orphan))
+        .expect("orphan ticket section must fail closed");
+    assert!(
+        violation.contains("T-99") && violation.contains("no Queue row"),
+        "violation names the orphan ticket: {violation}"
+    );
+    let quiescent_orphan = format!(
+        "{QUIESCENT}\n## Ticket T-99\n### Meta\n- **status:** pending\n### Steps\n1. Phantom work.\n"
+    );
+    let violation = validate_contract(&parse_active_task(&quiescent_orphan))
+        .expect("orphan ticket section beside a quiescent queue must fail closed");
+    assert!(violation.contains("T-99"), "got: {violation}");
+    // Restoring the stated work list binds again.
+    assert_eq!(validate_contract(&parse_active_task(base)), None);
+}
+
+#[test]
 fn parses_steps_and_verify_commands() {
     let raw = r#"
 ## Active Ticket
@@ -2474,9 +2543,16 @@ fn large_stated_state_parses_in_linear_time_instead_of_hanging() {
     let violation = validate_contract(&parse_active_task(&dup)).expect("duplicate id refuses");
     assert!(violation.contains("duplicate id T-7"), "got: {violation}");
 
-    // 20,000 distinct ticket headings state no ambiguity;
-    // the census membership scan was quadratic.
-    let mut headings = String::from("# Active Task\n\n## Active Ticket\n- **id:** none\n\n");
+    // 20,000 distinct ticket headings beside their Queue
+    // rows state no ambiguity (ADR-504: a heading no row
+    // states is an orphan section); the census membership
+    // scan was quadratic.
+    let mut headings = String::from(
+        "# Active Task\n\n## Active Ticket\n- **id:** none\n\n## Queue\n| order | id | title | status | effort | depends_on |\n|------:|----|-------|--------|--------|------------|\n",
+    );
+    for n in 1..=20_000 {
+        headings.push_str(&format!("| {n} | T-{n} | Thing | done | S | none |\n"));
+    }
     for n in 1..=20_000 {
         headings.push_str(&format!("## Ticket T-{n}\n"));
     }
