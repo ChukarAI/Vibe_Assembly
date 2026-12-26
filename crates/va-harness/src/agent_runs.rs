@@ -2494,6 +2494,42 @@ fn event_step_role_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-534: a `TransportRetryBudgetExhausted` event
+/// states a trigger that could fire, as a
+/// `BudgetDowngrade` and a `CostExceeded` event now
+/// must (ADR-526, ADR-529). The one writer
+/// (`transport_retry_budget_error`, ADR-091) fires
+/// only once the measured retry/fallback wait has
+/// reached the configured per-step budget — both
+/// call sites guard on `spent >= budget`, and the
+/// budget is nonzero, bounded 10000..=600000 where
+/// a caller states it — and names the canonical
+/// role whose chain burned it, so any other wait,
+/// budget, or blank or padded role is a shape no
+/// writer leaves; a crafted log stating a retry
+/// budget exhausted at zero spend under a zero
+/// budget, or a millisecond short of the budget,
+/// for no role read clean, and the replay certified
+/// a structured stop the harness never takes. A
+/// wait exactly at the budget, a wait past it, and
+/// a stated non-canonical role name bind as before.
+fn event_transport_budget_trigger_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::TransportRetryBudgetExhausted {
+            role,
+            budget_ms,
+            spent_ms,
+            ..
+        } => {
+            *budget_ms > 0
+                && spent_ms >= budget_ms
+                && !role.trim().is_empty()
+                && role.trim() == role.as_str()
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2550,6 +2586,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-533: never persist a step started for a
     // blank or padded role.
     if !event_step_role_coherent(event) {
+        return;
+    }
+    // ADR-534: never persist a transport retry budget
+    // event whose stated trigger could never fire.
+    if !event_transport_budget_trigger_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2677,6 +2718,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // ADR-533: a step started for a blank or
             // padded role, or a cost-cap trip stating
             // no role, is corrupt the same way.
+            // ADR-534: a transport retry budget event
+            // whose stated trigger could never fire is
+            // corrupt the same way, never certified as
+            // a structured stop.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -2689,6 +2734,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_meter_surface_coherent(&event)
                     && event_repair_family_coherent(&event)
                     && event_step_role_coherent(&event)
+                    && event_transport_budget_trigger_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -6890,6 +6936,78 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-optional-role").unwrap();
         assert_eq!(events.len(), 5);
         assert_eq!(skipped, 4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transport_retry_budget_event_must_state_a_trigger_that_could_fire() {
+        // ADR-534: the transport-budget twin of
+        // ADR-526/529. The BudgetDowngrade and
+        // CostExceeded triggers now refuse a shape that
+        // could never fire, but the
+        // TransportRetryBudgetExhausted trigger beside
+        // them was judged nowhere, so a crafted log
+        // stating a retry budget exhausted at zero
+        // spend under a zero budget, or a millisecond
+        // short of the budget, for no role read clean,
+        // and the replay certified a structured stop
+        // the harness never takes. The one writer
+        // (`transport_retry_budget_error`, ADR-091)
+        // fires only once the measured retry/fallback
+        // wait has reached the configured per-step
+        // budget — a nonzero budget, bounded
+        // 10000..=600000 where a caller states it —
+        // and names the canonical role whose chain
+        // burned it. A wait exactly at the budget, a
+        // wait past it, and a stated non-canonical role
+        // name bind as before.
+        let root = temp_root("event-transport-budget");
+        let budget = |role: &str, budget_ms: u64, spent_ms: u64| {
+            AgentEvent::new(
+                "run-transport-budget",
+                1,
+                11,
+                AgentEventKind::TransportRetryBudgetExhausted {
+                    role: role.to_string(),
+                    budget_ms,
+                    spent_ms,
+                    detail: "tried model-x; last failure: timeout".to_string(),
+                },
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: six shapes no
+        // writer could leave beside three stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            budget("", 180_000, 180_000),
+            budget(" code", 180_000, 180_000),
+            budget("code", 0, 0),
+            budget("code", 180_000, 0),
+            budget("code", 180_000, 179_999),
+            budget(" ", 10_000, 20_000),
+            budget("code", 180_000, 180_000),
+            budget("debug", 10_000, 250_000),
+            budget("reviewer", 300, 300),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-transport-budget"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-transport-budget").unwrap();
+        assert_eq!(events.len(), 3, "only the stated triggers bind");
+        assert_eq!(skipped, 6, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-transport-budget", &budget("code", 0, 0));
+        append_event(&root, "run-transport-budget", &budget("", 180_000, 180_000));
+        let (events, skipped) = read_events(&root, "run-transport-budget").unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(skipped, 6);
         let _ = std::fs::remove_dir_all(&root);
     }
 
