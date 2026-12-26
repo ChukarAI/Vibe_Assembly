@@ -4470,6 +4470,7 @@ pub fn up_next_action(
     per_mode_model_files_invalid: bool,
     local_offer_record_invalid: bool,
     model_files_invalid: bool,
+    ticket_contract_invalid: bool,
 ) -> (&'static str, &'static str) {
     // ADR-382: a stated VIBE_LOCAL_* value that cannot bind is
     // the first fix, ahead of every endpoint verdict. Both
@@ -4516,10 +4517,21 @@ pub fn up_next_action(
     // workspace, so `up` must not certify readiness over
     // it. The stated files are named in the model_files
     // detail.
+    // ADR-503: a violated or missing ticket contract is
+    // a first fix too, ahead of every endpoint verdict;
+    // status exits 2 on it and both doctors fail it, so
+    // `up` must not certify readiness over the contract
+    // the relay protocol resumes from. The violation is
+    // named in the ticket_contract detail.
     if core_contract_invalid {
         (
             "fix_core_contract_files",
             "a stated core contract file cannot bind where it sits (named in the core_contract_files detail): move each named file to the .ai/ name its detail states, or remove it, then re-run `up`; the stated ticket, state, or configuration never binds until then",
+        )
+    } else if ticket_contract_invalid {
+        (
+            "fix_ticket_contract",
+            "the ticket contract does not bind (named in the ticket_contract detail): fix .ai/active_task.md as the detail names, or restore it, then re-run `up`; status and both doctors refuse the workspace until then",
         )
     } else if model_files_invalid {
         (
@@ -4780,13 +4792,21 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         ));
     }
     let model_files_invalid = !model_file_errors.is_empty();
+    // ADR-503: judge the ticket contract the same way,
+    // through the one judgement the agent doctor uses: a
+    // violated or missing .ai/active_task.md beside a
+    // stated .ai/ is stated work no relay can resume,
+    // never a ready workspace.
+    let ticket_contract_error = va_core::state::ticket_contract_error(root);
+    let ticket_contract_invalid = ticket_contract_error.is_some();
     let config_invalid = local_config_invalid
         || run_config_invalid
         || prompt_registries_invalid
         || core_contract_invalid
         || per_mode_model_files_invalid
         || local_offer_record_invalid
-        || model_files_invalid;
+        || model_files_invalid
+        || ticket_contract_invalid;
     let (next_action, next_action_detail) = up_next_action(
         router_live,
         tcp_unusable,
@@ -4798,6 +4818,7 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         per_mode_model_files_invalid,
         local_offer_record_invalid,
         model_files_invalid,
+        ticket_contract_invalid,
     );
 
     if json {
@@ -4923,6 +4944,15 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             payload["model_files"] = serde_json::json!({
                 "status": "invalid_configuration",
                 "detail": model_file_errors.join("; "),
+            });
+        }
+        // ADR-503: the ticket-contract verdict rides only
+        // when the contract cannot bind, the model_files
+        // shape; a clean report keeps its exact payload.
+        if let Some(error) = &ticket_contract_error {
+            payload["ticket_contract"] = serde_json::json!({
+                "status": "invalid_configuration",
+                "detail": error,
             });
         }
         println!(
@@ -5079,6 +5109,12 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             style.yellow,
             model_file_errors.join("; "),
             style.reset
+        );
+    }
+    if let Some(error) = &ticket_contract_error {
+        println!(
+            "   {}Ticket contract:{} {}⚠ configuration invalid: {error}{}",
+            style.dim, style.reset, style.yellow, style.reset
         );
     }
     if !router_live || config_invalid {
@@ -6226,49 +6262,66 @@ mod tests {
             }
         );
         assert_eq!(
-            up_next_action(true, false, false, false, false, false, false, false, false, false).0,
+            up_next_action(
+                true, false, false, false, false, false, false, false, false, false, false
+            )
+            .0,
             "none_live"
         );
         assert_eq!(
-            up_next_action(false, false, true, false, false, false, false, false, false, false).0,
+            up_next_action(
+                false, false, true, false, false, false, false, false, false, false, false
+            )
+            .0,
             "accept_local_or_start_router"
         );
         // ADR-181: a TCP listener that is not a Router is its own
         // named fix, never none_live.
         assert_eq!(
-            up_next_action(false, true, false, false, false, false, false, false, false, false).0,
+            up_next_action(
+                false, true, false, false, false, false, false, false, false, false, false
+            )
+            .0,
             "fix_router_endpoint"
         );
         // ADR-382: a stated local value that cannot bind is the
         // first fix, ahead of a live Router and of every
         // endpoint verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, false, false, false, false, false, false).0,
+            up_next_action(
+                true, false, true, true, false, false, false, false, false, false, false
+            )
+            .0,
             "fix_local_configuration"
         );
         assert_eq!(
-            up_next_action(false, true, false, true, false, false, false, false, false, false).0,
+            up_next_action(
+                false, true, false, true, false, false, false, false, false, false, false
+            )
+            .0,
             "fix_local_configuration"
         );
         // ADR-388: a stated run-environment value that cannot
         // bind is the first fix, ahead of a live Router and
         // of the local-configuration verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true, false, false, false, false, false).0,
+            up_next_action(true, false, true, true, true, false, false, false, false, false, false)
+                .0,
             "fix_run_configuration"
         );
         // ADR-415: a stated prompt registry that cannot
         // bind is the first fix, ahead of a live Router
         // and of the run-environment verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true, true, false, false, false, false).0,
+            up_next_action(true, false, true, true, true, true, false, false, false, false, false)
+                .0,
             "fix_prompt_registries"
         );
         // ADR-419: a stated core contract file that cannot
         // bind is the first fix, ahead of a live Router
         // and of the prompt-registry verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true, true, true, false, false, false).0,
+            up_next_action(true, false, true, true, true, true, true, false, false, false, false).0,
             "fix_core_contract_files"
         );
         // ADR-421: a stated per-mode model pin that cannot
@@ -6276,7 +6329,7 @@ mod tests {
         // verdict, ahead of a live Router and of the
         // prompt-registry verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true, true, false, true, false, false).0,
+            up_next_action(true, false, true, true, true, true, false, true, false, false, false).0,
             "fix_per_mode_model_files"
         );
         // ADR-483: a recorded offer answer that cannot bind
@@ -6284,7 +6337,8 @@ mod tests {
         // ahead of a live Router and of the
         // local-configuration verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, false, false, false, false, true, false).0,
+            up_next_action(true, false, true, true, false, false, false, false, true, false, false)
+                .0,
             "fix_local_offer_record"
         );
         // ADR-502: a stated model file that cannot bind is
@@ -6292,11 +6346,18 @@ mod tests {
         // ahead of a live Router and of the per-mode pin
         // verdict.
         assert_eq!(
-            up_next_action(true, false, true, true, true, true, false, true, true, true).0,
+            up_next_action(true, false, true, true, true, true, false, true, true, true, false).0,
             "fix_model_files"
         );
+        // ADR-503: a violated ticket contract is the first
+        // fix after the core contract verdict, ahead of a
+        // live Router and of the model-file verdict.
+        assert_eq!(
+            up_next_action(true, false, true, true, true, true, false, true, true, true, true).0,
+            "fix_ticket_contract"
+        );
         let (action, detail) = up_next_action(
-            false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false, false, false,
         );
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");

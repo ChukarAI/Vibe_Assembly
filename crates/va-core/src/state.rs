@@ -377,6 +377,37 @@ pub fn current_state_singleton_error(root: &Path) -> Option<String> {
     state_singleton_ambiguity(&parse_state_file(&raw))
 }
 
+/// The ticket-contract judgement for the surfaces that do
+/// not load the whole workspace (ADR-503): the agent
+/// doctor and `up` certified a workspace whose
+/// `.ai/active_task.md` status and the human doctor
+/// refuse, because neither judged the contract the relay
+/// protocol resumes from. Reads the file through the
+/// bounded state reader and names the violation
+/// `validate_contract` states. A missing contract beside
+/// a stated `.ai/` is named too, never read as no work
+/// scoped; a marker that is not a real directory states
+/// nothing here, the workspace-initialised check owns
+/// that shape, and no `.ai/` at all is its verdict too.
+pub fn ticket_contract_error(root: &Path) -> Option<String> {
+    let marker = std::fs::symlink_metadata(root.join(".ai")).ok()?;
+    if marker.file_type().is_symlink() || !marker.is_dir() {
+        return None;
+    }
+    match crate::router::read_ai_text(
+        root,
+        "active_task.md",
+        crate::router::AI_STATE_MAX_BYTES,
+    ) {
+        Ok(Some(raw)) => validate_contract(&parse_active_task(&raw)),
+        Ok(None) => Some(
+            ".ai/active_task.md is missing - the ticket contract the relay protocol resumes from does not bind; run `vibe-assembly-agent init .` in an empty directory, or restore .ai/active_task.md"
+                .to_string(),
+        ),
+        Err(reason) => Some(format!(".ai/active_task.md cannot be read: {reason}")),
+    }
+}
+
 impl Workspace {
     /// Walk up from `start` looking for a `.ai/` directory, mirroring the
     /// `vibe-assembly` CLI's discovery rule.

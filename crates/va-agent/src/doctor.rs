@@ -654,6 +654,20 @@ fn run_doctor_checks_with_assignment(
         ));
     }
 
+    // 2h. Ticket contract binds (ADR-503): a violated or
+    // missing .ai/active_task.md was certified here while
+    // status and the human doctor refused it, because this
+    // doctor judged every census beside the contract the
+    // relay protocol resumes from. The check rides only
+    // on the failure, so a clean report keeps its shape.
+    if let Some(error) = va_core::state::ticket_contract_error(root) {
+        checks.push(DoctorCheck::fail(
+            "ticket_contract_consistent",
+            error,
+            "fix .ai/active_task.md as the detail names (or restore it), then re-run `vibe-assembly-agent doctor --json`",
+        ));
+    }
+
     // 3. Caps set. The default run-wide cap is $1.00; an explicit 0
     // means unlimited spend, which is worth a warning, not silence.
     if roles.limits.max_cost_micros == 0 {
@@ -2989,6 +3003,14 @@ mod tests {
         std::fs::write(
             root.join(".ai").join("agent_roles.json"),
             r#"{"version":3,"roles":{"code":{"model":"healthy-model"}}}"#,
+        )
+        .unwrap();
+        // ADR-503: the fixture is a whole workspace, ticket
+        // contract included; a missing active_task.md beside
+        // a stated .ai/ fails the doctor by name now.
+        std::fs::write(
+            root.join(".ai").join("active_task.md"),
+            "## Status Snapshot\n- **current_ticket:** none\n- **completed_tickets:** none\n- **remaining_tickets:** none\n\n## Active Ticket\n- **id:** none\n\n## Queue\n| order | id | title | status | effort | depends_on |\n|------:|----|-------|--------|--------|------------|\n",
         )
         .unwrap();
         let advertised = Ok(vec![GatewayModel {

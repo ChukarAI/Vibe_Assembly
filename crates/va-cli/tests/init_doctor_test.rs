@@ -3767,6 +3767,115 @@ fn up_refuses_garbage_model_files_instead_of_certifying_ready() {
 }
 
 #[test]
+fn agent_doctor_and_up_fail_violated_ticket_contract_instead_of_certifying_it() {
+    // ADR-503 hostile hunt: the agent doctor judged every
+    // stated census beside the ticket contract itself
+    // (role map, model files, run environment, prompt
+    // registries, core contract placement, per-mode pins,
+    // session trajectory, current-state singletons), and
+    // `up` judged the same censuses, but neither judged
+    // .ai/active_task.md: a Queue stating duplicate ticket
+    // ids passed the agent doctor with no contract check
+    // at all and answered `up` ready at exit 0 while
+    // status exited 2 on the contract violation and the
+    // human doctor failed it. A missing active_task.md
+    // beside a stated .ai/ certified the same way. The
+    // seeded contract stays a pass with no check riding;
+    // a violated or missing contract fails both surfaces
+    // by name.
+    let base = std::env::temp_dir().join(format!("va-ticket-contract-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let task_path = base.join(".ai/active_task.md");
+    let pristine = std::fs::read_to_string(&task_path).unwrap();
+
+    // Survivor: seeded contract, dead Router. The agent
+    // doctor still fails router_reachable in this harness,
+    // so the survivor claim is the absent contract check.
+    let (code, stdout, stderr) = run_cli_env(&base, &["agent", "doctor", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(!stdout.contains("ticket_contract_consistent"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(doc.get("ticket_contract").is_none(), "{stdout}");
+
+    // A violated contract fails both surfaces by name.
+    let violated = pristine
+        .replace("- **current_ticket:** none", "- **current_ticket:** T-1")
+        .replace(
+            "- **remaining_tickets:** none",
+            "- **remaining_tickets:** T-1",
+        )
+        .replace("- **id:** none", "- **id:** T-1")
+        .replace(
+            "|------:|----|-------|--------|--------|------------|",
+            "|------:|----|-------|--------|--------|------------|\n\
+             | 1 | T-1 | First | pending | S | none |\n\
+             | 2 | T-1 | Duplicate id | done | S | none |",
+        );
+    std::fs::write(&task_path, &violated).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["agent", "doctor", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("\"ticket_contract_consistent\"")
+            && stdout.contains("\"status\":\"fail\"")
+            && stdout.contains("duplicate id T-1"),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["next_action"], "fix_ticket_contract", "{stdout}");
+    assert_eq!(
+        doc["ticket_contract"]["status"], "invalid_configuration",
+        "{stdout}"
+    );
+    assert!(
+        doc["ticket_contract"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("duplicate id T-1")),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli_env(&base, &["up"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("NOT READY"), "{stdout}");
+    assert!(stdout.contains("duplicate id T-1"), "{stdout}");
+
+    // A missing contract beside a stated .ai/ fails the
+    // same way instead of reading as no work scoped.
+    std::fs::remove_file(&task_path).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["agent", "doctor", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("\"ticket_contract_consistent\"")
+            && stdout.contains("active_task.md is missing"),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["next_action"], "fix_ticket_contract", "{stdout}");
+    assert!(
+        doc["ticket_contract"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("active_task.md is missing")),
+        "{stdout}"
+    );
+
+    // Survivor again once the seeded contract binds.
+    std::fs::write(&task_path, &pristine).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(doc.get("ticket_contract").is_none(), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn doctors_fail_misplaced_session_trajectory_instead_of_certifying_it() {
     // ADR-484 hostile hunt: a session trajectory stated
     // where no loader binds it refused on the checked
