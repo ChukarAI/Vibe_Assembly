@@ -672,6 +672,54 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
                 .to_string(),
         );
     }
+    // ADR-513: the cost trio must agree the way the
+    // writer's combined-cost rule leaves it (ADR-143),
+    // as slice receipts already must (ADR-305): measured
+    // states no unpriced call, partial states a measured
+    // floor beside unpriced calls, and unknown states no
+    // measured sum. A crafted record claiming measured
+    // $0 beside ten unpriced calls validated clean and
+    // `runs list` stated the measured zero verbatim. An
+    // unrecorded count (None) and the pre-ADR-143 unknown
+    // shape stay as they were.
+    match record.cost_state {
+        CostState::Measured if record.unknown_cost_calls.is_some_and(|n| n > 0) => {
+            return Err(format!(
+                "run record cost_state is `measured` but unknown_cost_calls is {}; \
+                 a measured cost states no unpriced call; refusing",
+                record.unknown_cost_calls.unwrap_or(0)
+            ));
+        }
+        CostState::Partial if record.measured_cost_micros.is_none() => {
+            return Err(
+                "run record cost_state is `partial` but measured_cost_micros is absent; \
+                 a partial cost states its measured floor; refusing"
+                    .to_string(),
+            );
+        }
+        CostState::Partial if record.unknown_cost_calls == Some(0) => {
+            return Err(
+                "run record cost_state is `partial` but unknown_cost_calls is 0; \
+                 a partial cost states unpriced calls beside its floor; refusing"
+                    .to_string(),
+            );
+        }
+        CostState::Unknown if record.measured_cost_micros.is_some() => {
+            return Err(format!(
+                "run record cost_state is `unknown` but measured_cost_micros is {}; \
+                 an unknown cost states no measured sum; refusing",
+                record.measured_cost_micros.unwrap_or(0)
+            ));
+        }
+        CostState::Unknown if record.unknown_cost_calls == Some(0) => {
+            return Err(
+                "run record cost_state is `unknown` but unknown_cost_calls is 0; \
+                 an unknown cost states unpriced calls or an unrecorded count; refusing"
+                    .to_string(),
+            );
+        }
+        _ => {}
+    }
     if record.files_touched.len() > RUN_RECORD_MAX_FILES_TOUCHED {
         return Err(format!(
             "run record lists {} touched files, over the {RUN_RECORD_MAX_FILES_TOUCHED} cap; refusing",
@@ -3946,6 +3994,74 @@ mod tests {
         r.finished_at_ms = Some(1);
         r.error = Some("cancelled by operator".to_string());
         r.error_kind = Some("cancelled".to_string());
+        assert!(validate_record_shape(&r).is_ok());
+    }
+
+    #[test]
+    fn run_record_cost_fields_must_agree_with_each_other() {
+        // ADR-513: slice receipts stating two cost stories at
+        // once refuse (ADR-305), but the record-level trio
+        // (cost_state, measured_cost_micros,
+        // unknown_cost_calls) was never judged, so a crafted
+        // record claiming measured $0 beside ten unpriced
+        // calls validated clean and `runs list` stated the
+        // measured zero verbatim. The writer's combined-cost
+        // rule (ADR-143) leaves exactly one coherent shape
+        // per state.
+        let base = || RunRecord::new("run-cost-shape", "task", "code");
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        // Measured beside unpriced calls.
+        let mut r = base();
+        r.unknown_cost_calls = Some(10);
+        cases.push((r, "measured"));
+        // Partial with no measured floor.
+        let mut r = base();
+        r.cost_state = CostState::Partial;
+        r.measured_cost_micros = None;
+        r.unknown_cost_calls = Some(2);
+        cases.push((r, "partial"));
+        // Partial beside zero unpriced calls.
+        let mut r = base();
+        r.cost_state = CostState::Partial;
+        r.measured_cost_micros = Some(5);
+        r.unknown_cost_calls = Some(0);
+        cases.push((r, "partial"));
+        // Unknown carrying a measured sum.
+        let mut r = base();
+        r.cost_state = CostState::Unknown;
+        r.measured_cost_micros = Some(5);
+        r.unknown_cost_calls = Some(2);
+        cases.push((r, "unknown"));
+        // Unknown beside zero unpriced calls.
+        let mut r = base();
+        r.cost_state = CostState::Unknown;
+        r.measured_cost_micros = None;
+        r.unknown_cost_calls = Some(0);
+        cases.push((r, "unknown"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-cost-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: fresh measured zero, measured with the
+        // count unrecorded, partial floor with the count
+        // unrecorded, and the pre-ADR-143 unknown shape.
+        assert!(validate_record_shape(&base()).is_ok());
+        let mut r = base();
+        r.measured_cost_micros = Some(420);
+        r.unknown_cost_calls = None;
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.cost_state = CostState::Partial;
+        r.measured_cost_micros = Some(420);
+        r.unknown_cost_calls = None;
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.cost_state = CostState::Unknown;
+        r.measured_cost_micros = None;
+        r.unknown_cost_calls = None;
         assert!(validate_record_shape(&r).is_ok());
     }
 
