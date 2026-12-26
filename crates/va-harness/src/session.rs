@@ -318,30 +318,46 @@ impl Session {
         self.nodes.values()
     }
 
-    /// The chain from the root to `id`, inclusive.
+    /// The ancestry of `id`, root first and `id` last,
+    /// inclusive. A merge node states every ancestor, not
+    /// only its first-parent chain.
     pub fn path_to(&self, id: NodeId) -> Result<Vec<NodeId>, SessionError> {
         if !self.nodes.contains_key(&id) {
             return Err(SessionError::UnknownNode(id));
         }
-        let mut chain = vec![id];
+        // ADR-510: the walk used to collect parents
+        // depth-first and reverse the collection, so a
+        // merge node's ancestry came back scrambled (the
+        // root second, one branch interleaved into the
+        // other) and current_path, replay, the context
+        // surface, and rollback-to-verified all read that
+        // order. Parents always carry smaller ids than
+        // their children (commit binds a parent already
+        // committed or staged earlier, and the loader binds
+        // ascending ids over parents already in the DAG),
+        // so id order is the topological order the record
+        // states: root first, head last.
+        let mut ancestry = vec![id];
         let mut cursor = self.nodes[&id].parents.clone();
-        let mut guard = HashSet::new();
+        let mut seen = HashSet::new();
+        seen.insert(id);
         while let Some(parent) = cursor.pop() {
-            if !guard.insert(parent) {
-                break; // defensive: malformed multi-parent cycle
+            if !seen.insert(parent) {
+                continue; // shared ancestor, or a malformed cycle
             }
             let node = self
                 .nodes
                 .get(&parent)
                 .ok_or(SessionError::MissingParent(parent))?;
-            chain.push(parent);
+            ancestry.push(parent);
             cursor.extend(node.parents.iter().copied());
         }
-        chain.reverse();
-        Ok(chain)
+        ancestry.sort_unstable();
+        Ok(ancestry)
     }
 
-    /// The current branch: root → head along first parents.
+    /// The current branch: root → head, every ancestor of
+    /// the head in id order.
     pub fn current_path(&self) -> Result<Vec<NodeId>, SessionError> {
         match self.head {
             Some(head) => self.path_to(head),

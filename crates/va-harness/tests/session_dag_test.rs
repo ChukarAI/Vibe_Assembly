@@ -151,6 +151,64 @@ fn merge_node_can_have_multiple_parents() {
 }
 
 #[test]
+fn merge_path_states_ancestry_root_first_in_id_order() {
+    // ADR-510 hostile hunt: path_to walked every parent
+    // depth-first and reversed the walk, so a merge node's
+    // ancestry came back scrambled (the root second, one
+    // branch interleaved into the other). current_path,
+    // replay, the context surface, and rollback-to-verified
+    // all read that order, so after a tournament or
+    // recursive merge the prompt surface stated the
+    // trajectory out of order and the resume root was not
+    // the root. Ancestry states root first, in id order
+    // (parents always carry smaller ids), head last, and
+    // the checkpoint round-trips the same path.
+    let mut s = seeded();
+    let branch_point = s.head().unwrap();
+    s.push(NodeKind::Verification {
+        passed: true,
+        detail: "branch a green".into(),
+    });
+    s.commit().unwrap();
+    let branch_a = s.head().unwrap();
+
+    s.fork(branch_point, "try the other approach").unwrap();
+    s.push(NodeKind::Thought {
+        text: "branch b".into(),
+    });
+    s.commit().unwrap();
+    let branch_b = s.head().unwrap();
+
+    s.push_merging(
+        vec![branch_a, branch_b],
+        NodeKind::Thought {
+            text: "joining two branches".into(),
+        },
+    );
+    s.commit().unwrap();
+    let merge = s.head().unwrap();
+
+    let expected: Vec<u64> = (1..=merge).collect();
+    assert_eq!(s.path_to(merge).unwrap(), expected);
+    assert_eq!(s.current_path().unwrap(), expected);
+    assert_eq!(
+        s.replay(None).unwrap(),
+        vec![
+            "prompt",
+            "thought",
+            "verification",
+            "fork",
+            "thought",
+            "thought"
+        ]
+    );
+    assert_eq!(s.last_verified().unwrap(), Some(branch_a));
+
+    let restored = Session::from_jsonl(&s.to_jsonl()).unwrap();
+    assert_eq!(restored.current_path().unwrap(), expected);
+}
+
+#[test]
 fn integrity_verification_detects_out_of_band_edits() {
     let s = seeded();
     assert!(s.verify_integrity().is_ok(), "a fresh log is intact");
