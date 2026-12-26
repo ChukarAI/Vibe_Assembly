@@ -4976,6 +4976,44 @@ fn run_graph(
                     })
                 })
                 .collect();
+            // ADR-479: this result document was the one
+            // status:error JSON document with no next_action
+            // pair, so a caller had to parse the note prose
+            // (or a null note) to learn whether it mistyped
+            // an endpoint or no path binds within the bound.
+            // An unknown endpoint is a stated argument the
+            // caller can correct; a bounded no-path is state
+            // to inspect; a found path owes nothing.
+            let (next_action, next_action_detail) = if path.found {
+                (
+                    "none",
+                    "path found over exact/resolved edges; nothing is owed".to_string(),
+                )
+            } else if path
+                .note
+                .as_deref()
+                .is_some_and(|note| note.starts_with("no exact symbol or file named"))
+            {
+                (
+                    "fix_arguments",
+                    format!(
+                        "{}; correct the endpoint name, or list the graph with `graph --json`",
+                        path.note.as_deref().unwrap_or_default()
+                    ),
+                )
+            } else {
+                (
+                    "inspect",
+                    format!(
+                        "no path from `{}` to `{}` within {} hops over exact/resolved edges ({} ambiguous edge(s) toward `{}` not traversed); widen --max-hops (1..=8) or inspect the graph with `graph --json`",
+                        path.from,
+                        path.to,
+                        path.max_hops,
+                        path.ambiguous_not_traversed,
+                        path.to
+                    ),
+                )
+            };
             let mut doc = serde_json::json!({
                 "status": if path.found { "ok" } else { "error" },
                 "from": path.from,
@@ -4985,6 +5023,8 @@ fn run_graph(
                 "hops": hops,
                 "ambiguous_not_traversed": path.ambiguous_not_traversed,
                 "note": path.note,
+                "next_action": next_action,
+                "next_action_detail": next_action_detail,
             });
             if let Some(outcome) = &resolved_outcome {
                 doc["resolved"] = outcome.clone();

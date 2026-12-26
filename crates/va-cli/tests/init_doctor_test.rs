@@ -3288,3 +3288,71 @@ fn broken_ai_marker_refuses_by_name_instead_of_absent() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn graph_path_json_names_next_action_for_every_outcome() {
+    // ADR-479: the graph path result document was the one
+    // status:error JSON document with no next_action pair, so a
+    // cold agent had to parse the note prose (or a null note) to
+    // learn whether it mistyped an endpoint or no path binds
+    // within the hop bound. Every outcome now names its move:
+    // an unknown endpoint is fix_arguments, a bounded no-path
+    // is inspect, and a found path is none.
+    let base = std::env::temp_dir().join(format!("va-graph-path-action-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("src")).unwrap();
+    std::fs::write(
+        base.join("src/a.rs"),
+        "pub fn start_here() { middle_step(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("src/b.rs"),
+        "pub fn middle_step() { final_step(); }\n",
+    )
+    .unwrap();
+    std::fs::write(base.join("src/c.rs"), "pub fn final_step() {}\n").unwrap();
+    std::fs::write(base.join("src/d.rs"), "pub fn isolated() {}\n").unwrap();
+
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &["graph", "--json", "path", "start_here", "nosuchsymbol"],
+    );
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["status"], "error", "{stdout}");
+    assert_eq!(doc["next_action"], "fix_arguments", "{stdout}");
+    assert!(
+        doc["next_action_detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("nosuchsymbol")),
+        "{stdout}"
+    );
+
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &["graph", "--json", "path", "isolated", "final_step"],
+    );
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["status"], "error", "{stdout}");
+    assert_eq!(doc["next_action"], "inspect", "{stdout}");
+    assert!(
+        doc["next_action_detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("--max-hops")),
+        "{stdout}"
+    );
+
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &["graph", "--json", "path", "start_here", "final_step"],
+    );
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["status"], "ok", "{stdout}");
+    assert_eq!(doc["found"], true, "{stdout}");
+    assert_eq!(doc["next_action"], "none", "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
