@@ -1488,3 +1488,39 @@ fn null_semantics_stated_and_nullable_set_pinned() {
         assert!(mcp.contains(field), "nullable field missing: {field}");
     }
 }
+
+#[test]
+fn honest_labels_stated_on_every_claiming_surface() {
+    // ADR-494, wave 409: Computer Use Windows is
+    // compile-checked only and unverified live, Linux is
+    // trial-verified on Xvfb only, chat and sync are beta,
+    // and the sync bundle is plaintext with no transport
+    // and no encryption. Every surface that claims the
+    // capability states the label, so no caller reads a
+    // stronger claim than the proof behind it.
+    let readme = read("README.md");
+    let cli = read("crates/va-cli/src/main.rs");
+    let mcp = read("crates/va-agent/src/mcp.rs");
+    for (surface, text) in [("README", &readme), ("CLI help", &cli), ("MCP", &mcp)] {
+        assert!(
+            text.contains("unverified") && text.contains("Xvfb"),
+            "{surface} must state the Computer Use platform honesty"
+        );
+        assert!(
+            text.contains("plaintext") && text.contains("no transport"),
+            "{surface} must state sync is plaintext with no transport"
+        );
+        assert!(
+            text.contains("beta"),
+            "{surface} must carry the chat/sync beta label"
+        );
+    }
+    assert!(
+        mcp.contains("beta chat mode"),
+        "MCP chat_ask must state the beta label"
+    );
+    assert!(
+        readme.contains("Chat mode stays labelled beta"),
+        "README must keep the chat beta label"
+    );
+}

@@ -647,7 +647,9 @@ enum Command {
     },
     /// Local-first sync bundle (beta, ADR-114):
     /// `sync export|import|inspect` — conversations, run
-    /// metadata, and a workspace manifest in one file
+    /// metadata, and a workspace manifest in one plaintext
+    /// file; there is no transport and no encryption, move
+    /// the file by a channel you trust
     Sync {
         #[command(subcommand)]
         action: SyncAction,
@@ -745,6 +747,10 @@ enum ComputerUseCommand {
         json: bool,
     },
     /// Execute a JSON action batch with REAL OS input (ADR-200).
+    /// Platform honesty: the Windows driver is compile-checked
+    /// only and unverified on a live Windows host; the Linux
+    /// X11 driver is trial-verified on Xvfb only; macOS and
+    /// Wayland fail closed.
     /// Dry-run is the default everywhere; live requires the explicit
     /// per-session `--enable-live` plus at least one `--allow-app`,
     /// the focused window must match the plan target and the
