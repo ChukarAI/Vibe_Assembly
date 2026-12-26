@@ -769,7 +769,14 @@ fn run_doctor_checks_with_assignment(
         ));
     } else {
         match &local.record {
-        Err(e) => checks.push(DoctorCheck::warn(
+        // ADR-481: a recorded offer answer that cannot
+        // bind fails, the verdict stated local environment
+        // values earned in ADR-360; the old warning left
+        // failed:false over stated consent no loader could
+        // bind. Absence of the optional node stays a pass
+        // below, and an accepted node not answering or an
+        // unanswered offer stays a warning.
+        Err(e) => checks.push(DoctorCheck::fail(
             "vibe_local_reachable",
             format!("{health} · offer record unreadable: {e}"),
             "move or remove the named offer record, or reset it with `vibe-assembly-agent doctor --reset-local-offer` (local routing stays off and no offer is made until then)",

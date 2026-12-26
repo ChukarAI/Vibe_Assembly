@@ -3356,3 +3356,89 @@ fn graph_path_json_names_next_action_for_every_outcome() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn doctors_fail_unreadable_local_offer_record_instead_of_certifying_it() {
+    // ADR-481 hostile hunt: a recorded local-node offer answer
+    // that cannot bind (corrupt canonical record, or a stated
+    // answer under a name no loader binds) rendered as a
+    // passing human doctor check (ok:true, failures:0, exit 0,
+    // "workspace files are healthy") and a mere agent-doctor
+    // warning, with "offer record unreadable" buried in the
+    // detail. Absence of the optional node stays a pass and a
+    // coherent declined answer stays a pass; a stated record
+    // that cannot bind fails both doctors by name, the verdict
+    // stated local environment values already earned
+    // (ADR-357/360).
+    let base = std::env::temp_dir().join(format!("va-doctor-local-offer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // Survivor: no recorded answer, dead Router. The optional
+    // node is absent, which is a pass.
+    let (code, stdout, _) = run_cli_env(&base, &["doctor", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+
+    // Survivor: a coherent declined answer is a pass.
+    std::fs::write(
+        base.join(".ai/local_node.json"),
+        "{\"version\":1,\"state\":\"declined\",\"host\":\"127.0.0.1\",\"port\":20129}",
+    )
+    .unwrap();
+    let (code, stdout, _) = run_cli_env(&base, &["doctor", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+    assert!(stdout.contains("offer declined"), "{stdout}");
+
+    // A corrupt canonical record fails the human doctor.
+    std::fs::write(base.join(".ai/local_node.json"), "not json").unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["doctor", "--json"], &[]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["failed"], true, "{stdout}");
+    assert_eq!(doc["failures"], 1, "{stdout}");
+    assert_eq!(doc["next_action"], "fix_doctor_checks", "{stdout}");
+    let local = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "Vibe Local inference node")
+        .expect("local check present");
+    assert_eq!(local["ok"], false, "{stdout}");
+    assert!(
+        local["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("offer record unreadable")),
+        "{stdout}"
+    );
+
+    // The agent doctor fails the same record, not a warning.
+    let (code, stdout, stderr) = run_cli_env(&base, &["agent", "doctor", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let local = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "vibe_local_reachable")
+        .expect("local check present");
+    assert_eq!(local["status"], "fail", "{stdout}");
+
+    // A stated answer under a name no loader binds fails the
+    // same way beside an absent canonical record.
+    std::fs::remove_file(base.join(".ai/local_node.json")).unwrap();
+    std::fs::write(
+        base.join("local-node.json"),
+        "{\"version\":1,\"state\":\"declined\",\"host\":\"127.0.0.1\",\"port\":20129}",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["doctor", "--json"], &[]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.contains("\"failures\": 1"), "{stdout}");
+    assert!(stdout.contains("local-node.json"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

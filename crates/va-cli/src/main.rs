@@ -2554,9 +2554,13 @@ fn run_doctor(
         None
     };
     let health = local_health_label(local_node.as_ref());
+    // ADR-481: the recorded offer answer is judged once and
+    // its verdict rides the check below; a record that
+    // cannot bind is stated state, not an absent node.
+    let offer_record = load_local_offer(root);
     let detail = match &local_env_error {
         Some(e) => format!("configuration invalid: {e} (no probe was made)"),
-        None => match load_local_offer(root) {
+        None => match &offer_record {
         Err(e) => format!(
             "{health} - offer record unreadable: {e} (move or remove the named file, or reset with `doctor --reset-local-offer`)"
         ),
@@ -2592,8 +2596,14 @@ fn run_doctor(
     // shape passed both with "configuration invalid" buried in
     // the detail, so failures read 0 and doctor exited 0 over
     // configuration the operator had stated wrong.
+    // ADR-481: a recorded offer answer that cannot bind
+    // fails the same check; the old shape passed it with
+    // "offer record unreadable" buried in the detail, so
+    // doctor certified the workspace healthy over stated
+    // consent no loader could bind, while local routing
+    // stayed off and no offer was made.
     checks.push((
-        local_env_error.is_none(),
+        local_env_error.is_none() && offer_record.is_ok(),
         "Vibe Local inference node".to_string(),
         detail,
     ));

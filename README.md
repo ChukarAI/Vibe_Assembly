@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1654 tests in the workspace (1652 passing locally; the 2
+**Current status:** 1655 tests in the workspace (1653 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -775,7 +775,10 @@ by doctor — not a live-ready claim.
   cannot bind where it sits (at the workspace root, or under a hyphen,
   case-variant, or backup name in `.ai/`) refuses by name instead of
   reading as no answer: no offer is made, no local routing starts, and a
-  save or reset beside it refuses instead of claiming success. Only after accept do
+  save or reset beside it refuses instead of claiming success. A corrupt
+  recorded answer fails both doctors the same way instead of passing
+  with the unreadable record buried in the detail (ADR-481); absence of
+  the node and a coherent declined answer stay passes. Only after accept do
   local/LAN models join the pool, `models`, `run --auto-combo`, and the
   desktop catalogue. `up` still probes both nodes and spawns
   `vibe-local serve` (likewise `vibe-router`) only from the install
@@ -1137,7 +1140,8 @@ gate tools resolve on the gate child's PATH and answer their version
 probe), `router_reachable`, `router_assignment` (assigned
 roles/classes, warning when a `ready` role has never been observed
 completing), `models_resolvable`, `vibe_local_reachable` (absence
-passes, a stated malformed local endpoint fails), `lan_discovery`
+passes, a stated malformed local endpoint or a recorded offer answer
+that cannot bind fails), `lan_discovery`
 (only when a stated VIBE_LOCAL_DISCOVERY_PORT cannot bind, which
 fails), and `local_models_resolvable` (when a local node is in play) — each check
 `{name, status pass|warn|fail, detail, fix}`. Exit 0 unless any check fails or a `--probe` completion proof fails.
@@ -1399,7 +1403,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1654 tests (1652 passing locally; 2 pre-existing sandbox
+Current workspace: **1655 tests (1653 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
