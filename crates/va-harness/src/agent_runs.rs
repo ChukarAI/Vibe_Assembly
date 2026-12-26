@@ -2025,6 +2025,28 @@ fn event_attribution_coherent(event: &AgentEvent, run_id: &str) -> bool {
     }
 }
 
+/// ADR-520: a `ModelCall` or `Completion` event names the
+/// role and model behind its bytes and spend, as the
+/// record's per-role maps now must (ADR-519). The planner
+/// stamps both events from its canonical role name and the
+/// model it actually called, so a blank or padded role and
+/// a blank model are shapes no writer leaves; a crafted
+/// log stating its coder bytes under a blank role read
+/// clean and the digest certified usage by no role,
+/// counted into the coder seat of the savings split. A
+/// stated non-canonical role name and a padded model id
+/// stated verbatim bind as before, exactly as in the
+/// record maps. Other event kinds state no aggregated
+/// role/model pair and are not bound here.
+fn event_role_model_naming_coherent(event: &AgentEvent) -> bool {
+    let (role, model) = match &event.kind {
+        AgentEventKind::ModelCall { role, model, .. }
+        | AgentEventKind::Completion { role, model, .. } => (role, model),
+        _ => return true,
+    };
+    !role.trim().is_empty() && role.trim() == role.as_str() && !model.trim().is_empty()
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2034,6 +2056,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-308: never persist a foreign event the loader
     // would skip as misattributed.
     if !event_attribution_coherent(event, run_id) {
+        return;
+    }
+    // ADR-520: never persist a ModelCall/Completion event
+    // the loader would skip as nameless.
+    if !event_role_model_naming_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2126,9 +2153,14 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // ADR-308: a foreign event (envelope or inner
             // identity naming another run) is corrupt the
             // same way, never aggregated into this run.
+            // ADR-520: a ModelCall/Completion event naming
+            // no role or no model is corrupt the same way,
+            // never aggregated into this run's usage, spend,
+            // or savings split.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
+                    && event_role_model_naming_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -5220,6 +5252,90 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-e").unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(skipped, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_call_and_completion_events_must_name_a_role_and_a_model() {
+        // ADR-520: the event twin of ADR-519. The record's
+        // per-role maps now refuse a blank or padded role
+        // name and a blank model, but the ModelCall and
+        // Completion events the digest aggregates named
+        // their role and model unjudged, so a crafted log
+        // stating its coder bytes and spend under a blank
+        // role read clean and the summary certified usage
+        // by no role (counted into the coder seat of the
+        // savings split) beside a blank model. The writer
+        // stamps both events from the planner's canonical
+        // role name and the model it actually called, so a
+        // blank or padded role and a blank model are shapes
+        // no writer leaves; a stated non-canonical role
+        // name and a padded model id stated verbatim bind
+        // as before, exactly as in the record maps.
+        let root = temp_root("event-role-name");
+        let call = |role: &str, model: &str| {
+            AgentEvent::new(
+                "run-event-name",
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: role.to_string(),
+                    model: model.to_string(),
+                    system_bytes: 100,
+                    user_bytes: 0,
+                    completion_bytes: 10,
+                    latency_ms: 5,
+                    succeeded: true,
+                },
+            )
+        };
+        let completion = |role: &str, model: &str| {
+            AgentEvent::new(
+                "run-event-name",
+                1,
+                11,
+                AgentEventKind::Completion {
+                    role: role.to_string(),
+                    model: model.to_string(),
+                    cost_micros: 900,
+                    total_cost_micros: 900,
+                    role_total_cost_micros: 900,
+                },
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: six nameless events
+        // beside three stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            call("", "model-x"),
+            call(" code", "model-x"),
+            call("code", "  "),
+            completion("", "model-x"),
+            completion("code ", "model-x"),
+            completion("code", ""),
+            call("coder", "model-x"),
+            completion("code", " model-x "),
+            call("boss", "model-y"),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-event-name"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-event-name").unwrap();
+        assert_eq!(events.len(), 3, "only the stated events bind");
+        assert_eq!(skipped, 6, "the nameless events are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-event-name", &call("", "model-x"));
+        append_event(&root, "run-event-name", &completion("code", " "));
+        let (events, skipped) = read_events(&root, "run-event-name").unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(skipped, 6);
         let _ = std::fs::remove_dir_all(&root);
     }
 
