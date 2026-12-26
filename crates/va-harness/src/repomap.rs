@@ -6923,10 +6923,12 @@ mod edge_tests {
         std::fs::write(root.join("secrets/inner.rs"), "pub fn buried() {}\n").unwrap();
         std::fs::write(root.join(".env"), "TOKEN=supersecretvalue123\n").unwrap();
         let mut map = RepoMap::scan(&root);
+        // Display form, not the OS path spelling: Windows
+        // keys carry backslashes (ADR-497 CI fix).
         let keys: Vec<String> = map
             .files
             .keys()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| crate::display_rel_path(p))
             .collect();
         assert_eq!(keys, ["src/lib.rs", "src/secrets_manager.rs"], "{keys:?}");
         assert!(map.find_symbols("API_KEY").is_empty());
