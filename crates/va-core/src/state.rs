@@ -546,6 +546,26 @@ impl Workspace {
                 crate::agent_roles::load_agent_roles(root)
                     .err()
                     .map(|e| format!("{e}; edit .ai/agent_roles.json or delete it to use defaults"))
+            })
+            // ADR-511: a stated model file that cannot bind
+            // is a violation too; status certified a
+            // run_task verdict beside a garbage combo,
+            // knowledge table, per-mode pin, or misplaced
+            // combo that `models` refuses and both doctors
+            // and `up` fail, because the load judged the
+            // role map (ADR-507) but never the model files
+            // beside it.
+            .or_else(|| {
+                let failing: Vec<String> = crate::router::model_file_checks(root)
+                    .into_iter()
+                    .filter(|check| !check.ok)
+                    .map(|check| format!("{}; {}", check.detail, check.fix))
+                    .collect();
+                if failing.is_empty() {
+                    None
+                } else {
+                    Some(failing.join("; "))
+                }
             });
 
         // Progress is a git-log-shaped list; keep only the historical lines

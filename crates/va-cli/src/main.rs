@@ -1995,16 +1995,28 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
             // own file; sending the operator to active_task.md
             // for it would leave the stated blocker in place.
             let detail = if violation.starts_with("Ambiguous current_state.md") {
-                "the workspace state is ambiguous; fix .ai/current_state.md as contract_violation names, then re-run `vibe-assembly status --json`"
+                "the workspace state is ambiguous; fix .ai/current_state.md as contract_violation names, then re-run `vibe-assembly status --json`".to_string()
             } else if violation.contains("agent_roles.json") {
                 // ADR-507: the stated role map names its own
                 // file; sending the operator to active_task.md
                 // would leave the garbage map in place.
-                "the stated role map cannot bind; fix .ai/agent_roles.json as contract_violation names, then re-run `vibe-assembly status --json`"
+                "the stated role map cannot bind; fix .ai/agent_roles.json as contract_violation names, then re-run `vibe-assembly status --json`".to_string()
+            } else if violation.contains("model_combo.txt")
+                || violation.contains("model_knowledge.json")
+                || violation.contains("per-mode model")
+            {
+                // ADR-511: a stated model file names its own
+                // file in the violation; the detail repeats
+                // that naming instead of sending the operator
+                // to active_task.md over a garbage combo,
+                // knowledge table, or per-mode pin.
+                format!(
+                    "the stated model file cannot bind: {violation}; then re-run `vibe-assembly status --json`"
+                )
             } else {
-                "the ticket contract is violated; fix .ai/active_task.md as contract_violation names, then re-run `vibe-assembly status --json`"
+                "the ticket contract is violated; fix .ai/active_task.md as contract_violation names, then re-run `vibe-assembly status --json`".to_string()
             };
-            ("inspect", detail.to_string())
+            ("inspect", detail)
         } else if let Some(blockers) = ws.blockers() {
             // ADR-506: stated Blockers ride the JSON verdict
             // the way the human status prints them; answering
@@ -2099,8 +2111,17 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
         println!();
         println!(" {}⛔ CONTRACT VIOLATION{} - {}", p.red, p.reset, violation);
         // ADR-507: a role-map violation names its own file.
+        // ADR-511: a model-file violation names its own
+        // file in the violation text above; the fix line
+        // must not send the operator to active_task.md.
         let fix_file = if violation.contains("agent_roles.json") {
             ".ai/agent_roles.json"
+        } else if violation.contains("model_combo.txt") {
+            ".ai/model_combo.txt"
+        } else if violation.contains("model_knowledge.json") {
+            ".ai/model_knowledge.json"
+        } else if violation.contains("per-mode model") {
+            "the stated per-mode model pin"
         } else {
             ".ai/active_task.md"
         };
@@ -3042,7 +3063,18 @@ fn run_summary(root: &Path) -> ExitCode {
     // exit 0, a clean wave that does not exist.
     if let Some(violation) = &ws.violation {
         println!("- **CONTRACT VIOLATION:** {violation}");
-        println!("- Return to Boss and fix .ai/active_task.md.");
+        // ADR-511: a role-map or model-file violation
+        // names its own file above; only a ticket-contract
+        // violation sends the operator to active_task.md.
+        if violation.contains("agent_roles.json")
+            || violation.contains("model_combo.txt")
+            || violation.contains("model_knowledge.json")
+            || violation.contains("per-mode model")
+        {
+            println!("- Return to Boss and fix the file the violation names.");
+        } else {
+            println!("- Return to Boss and fix .ai/active_task.md.");
+        }
         return ExitCode::from(2);
     }
     println!("- **Progress:** {}/{} tickets done", done, at.queue.len());

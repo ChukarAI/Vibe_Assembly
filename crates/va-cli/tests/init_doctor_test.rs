@@ -4146,6 +4146,121 @@ fn models_and_status_refuse_garbage_role_map_instead_of_certifying_defaults() {
 }
 
 #[test]
+fn status_refuses_garbage_model_files_instead_of_answering_run_task() {
+    // ADR-511 hostile hunt: `models` refuses a garbage
+    // combo and knowledge table (ADR-192), both doctors
+    // and `up` fail every stated model file that cannot
+    // bind (ADR-379/ADR-418/ADR-421/ADR-502), and ADR-507
+    // taught `status` the stated role map, but status
+    // still certified a run_task verdict at exit 0 beside
+    // a garbage .ai/model_combo.txt, a garbage
+    // .ai/model_knowledge.json, a per-mode pin stating
+    // two models, and a combo stated at the workspace
+    // root, because Workspace::load never judged the
+    // model files. An absent or valid stated model file
+    // stays a pass; one that cannot bind states the load
+    // violation status exits 2 on, naming the file.
+    let base = std::env::temp_dir().join(format!("va-model-file-status-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    let status_json = |base: &Path| {
+        let (code, stdout, stderr) = run_cli_env(base, &["status", "--json"], &[]);
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        (code, doc, stdout, stderr)
+    };
+
+    // Survivor: no model file stated.
+    let (code, doc, stdout, stderr) = status_json(&base);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(
+        doc["contract_violation"],
+        serde_json::Value::Null,
+        "{stdout}"
+    );
+
+    // A garbage combo refuses status by name, human and JSON.
+    std::fs::write(base.join(".ai/model_combo.txt"), "- yaml: style\n").unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["status"], &[]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.contains("model_combo.txt"), "{stdout}");
+    assert!(!stdout.contains("fix .ai/active_task.md"), "{stdout}");
+    let (code, doc, stdout, stderr) = status_json(&base);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(
+        doc["contract_violation"]
+            .as_str()
+            .is_some_and(|v| v.contains("model_combo.txt")),
+        "{stdout}"
+    );
+    assert_eq!(doc["next_action"], "inspect", "{stdout}");
+    assert!(
+        doc["next_action_detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("model_combo.txt")),
+        "{stdout}"
+    );
+    std::fs::remove_file(base.join(".ai/model_combo.txt")).unwrap();
+
+    // A garbage knowledge table refuses the same way.
+    std::fs::write(base.join(".ai/model_knowledge.json"), "garbage{").unwrap();
+    let (code, doc, stdout, stderr) = status_json(&base);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(
+        doc["contract_violation"]
+            .as_str()
+            .is_some_and(|v| v.contains("model_knowledge.json")),
+        "{stdout}"
+    );
+    assert_eq!(doc["next_action"], "inspect", "{stdout}");
+    std::fs::remove_file(base.join(".ai/model_knowledge.json")).unwrap();
+
+    // A per-mode pin stating two models refuses by name.
+    std::fs::create_dir_all(base.join(".ai/models")).unwrap();
+    std::fs::write(
+        base.join(".ai/models/code.txt"),
+        "first-model\nsecond-model\n",
+    )
+    .unwrap();
+    let (code, doc, stdout, stderr) = status_json(&base);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(
+        doc["contract_violation"]
+            .as_str()
+            .is_some_and(|v| v.contains("code.txt")),
+        "{stdout}"
+    );
+    std::fs::remove_dir_all(base.join(".ai/models")).unwrap();
+
+    // A combo stated where no loader binds it refuses
+    // instead of reading as the Router assignment alone.
+    std::fs::write(base.join("model_combo.txt"), "some-model\n").unwrap();
+    let (code, doc, stdout, stderr) = status_json(&base);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(
+        doc["contract_violation"]
+            .as_str()
+            .is_some_and(|v| v.contains("model_combo.txt")),
+        "{stdout}"
+    );
+    std::fs::remove_file(base.join("model_combo.txt")).unwrap();
+
+    // Survivor: a valid stated combo binds.
+    std::fs::write(base.join(".ai/model_combo.txt"), "some-model\n").unwrap();
+    let (code, doc, stdout, stderr) = status_json(&base);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert_eq!(
+        doc["contract_violation"],
+        serde_json::Value::Null,
+        "{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn doctors_fail_misplaced_session_trajectory_instead_of_certifying_it() {
     // ADR-484 hostile hunt: a session trajectory stated
     // where no loader binds it refused on the checked
