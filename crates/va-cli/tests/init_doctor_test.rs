@@ -3113,6 +3113,10 @@ fn blocks_and_patch_refuse_secret_and_ai_state_files() {
 
     // Secret and state shapes refuse on every surface, in
     // JSON with fix_arguments, and print no file content.
+    // The symlink cases below push only on unix, so the mut
+    // is unused on Windows (ADR-495: the Windows clippy job
+    // failed on exactly this).
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut refused: Vec<Vec<&str>> = vec![
         vec!["blocks", ".env", "--json"],
         vec!["blocks", ".env"],
