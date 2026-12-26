@@ -697,6 +697,46 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
                  a chat run runs no gate and captures no baseline; refusing"
                 .to_string());
         }
+        // ADR-528: the same one ask states no checkpoint
+        // history or current step. Chat never runs the
+        // engine loop, so no Checkpoint or StepFinished
+        // event ever reaches the sink that pushes
+        // checkpoints and stamps current_step and
+        // current_action, and chat never resumes, so its
+        // segment starts from the fresh base's empty
+        // list, zero step, and no action; a crafted chat
+        // record stating checkpoints, a current step of
+        // forty, and a current action validated clean,
+        // and status certified one read-only ask as a run
+        // forty steps in, mid-action, holding a
+        // checkpoint history a resume could continue
+        // from. The write modes state the same history
+        // as before.
+        if !record.checkpoints.is_empty() {
+            return Err(format!(
+                "run record mode is `chat` but checkpoints states {} entr{}; \
+                 a chat run is one ask and records no checkpoints; refusing",
+                record.checkpoints.len(),
+                if record.checkpoints.len() == 1 {
+                    "y"
+                } else {
+                    "ies"
+                }
+            ));
+        }
+        if record.current_step > 0 {
+            return Err(format!(
+                "run record mode is `chat` but current_step is {}; \
+                 a chat run is one ask and states no current step; refusing",
+                record.current_step
+            ));
+        }
+        if let Some(action) = &record.current_action {
+            return Err(format!(
+                "run record mode is `chat` but current_action states `{action}`; \
+                 a chat run is one ask and states no current action; refusing"
+            ));
+        }
     }
     // ADR-298: the terminal fields must agree with the
     // stored status the way the writer leaves them. Start
@@ -4960,6 +5000,70 @@ mod tests {
             r.steps = 40;
             r.resumes = 3;
             r.gate_baseline = Some(captured());
+            assert!(validate_record_shape(&r).is_ok(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn chat_run_record_must_state_no_checkpoints_or_current_step() {
+        // ADR-528: the checkpoint twin of ADR-525/527. The
+        // chat record now refuses write counters, touched
+        // files, impossible steps, resumes, and a captured
+        // baseline, but its checkpoint history and current
+        // step were judged nowhere: a crafted record
+        // stating mode `chat` with checkpoints, a current
+        // step of forty, and a current action validated
+        // clean, and status certified one read-only ask as
+        // a run forty steps in, mid-action, holding a
+        // checkpoint history a resume could continue from.
+        // Chat never runs the engine loop, so no
+        // Checkpoint or StepFinished event ever reaches
+        // the sink that pushes checkpoints and stamps
+        // current_step/current_action, and chat never
+        // resumes, so its segment starts from the fresh
+        // base's empty list, zero step, and no action; a
+        // stated checkpoint, current step, or current
+        // action is a shape no writer leaves. The write
+        // modes state the same history as before.
+        let base = || RunRecord::new("run-chat-checkpoints", "task", "chat");
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        let mut r = base();
+        r.checkpoints.push(RunCheckpoint {
+            step: 40,
+            session_head: Some(7),
+            at_ms: 1,
+        });
+        cases.push((r, "checkpoints"));
+        let mut r = base();
+        r.current_step = 40;
+        cases.push((r, "current_step"));
+        let mut r = base();
+        r.current_step = 1;
+        cases.push((r, "current_step"));
+        let mut r = base();
+        r.current_action = Some("patching src/main.rs".to_string());
+        cases.push((r, "current_action"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-chat-checkpoints");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: a stated chat record as the writer
+        // leaves it, and every write mode stating the
+        // checkpoints, current step, and current action a
+        // segment there can leave.
+        assert!(validate_record_shape(&base()).is_ok());
+        for mode in ["code", "web", "debug"] {
+            let mut r = RunRecord::new("run-chat-checkpoints", "task", mode);
+            r.checkpoints.push(RunCheckpoint {
+                step: 40,
+                session_head: Some(7),
+                at_ms: 1,
+            });
+            r.current_step = 40;
+            r.current_action = Some("patching src/main.rs".to_string());
             assert!(validate_record_shape(&r).is_ok(), "{mode}");
         }
     }
