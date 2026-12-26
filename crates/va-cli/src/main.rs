@@ -2183,10 +2183,20 @@ fn no_workspace_error(start: &Path, json: bool) -> ExitCode {
             marker.display(),
             start.display()
         );
-        let detail = format!(
-            "inspect {}; move it aside or remove it, then run `vibe-assembly init .` in its directory to initialise a workspace, or cd into an existing workspace; `init` refuses while the marker sits there and nothing was created",
-            marker.display()
-        );
+        // ADR-500: a case-variant marker binds by rename,
+        // not by moving the stated state aside for a fresh
+        // seed beside it.
+        let detail = if shape == va_core::state::AI_MARKER_CASE_VARIANT_SHAPE {
+            format!(
+                "rename {} to `.ai` in its directory to bind the stated workspace, then retry; or move it aside and run `vibe-assembly init .` in its directory for a fresh workspace; `init` refuses beside the stated marker and nothing was created",
+                marker.display()
+            )
+        } else {
+            format!(
+                "inspect {}; move it aside or remove it, then run `vibe-assembly init .` in its directory to initialise a workspace, or cd into an existing workspace; `init` refuses while the marker sits there and nothing was created",
+                marker.display()
+            )
+        };
         if json {
             println!(
                 "{}",
@@ -4215,6 +4225,14 @@ fn sync_no_workspace_kind(start: &Path) -> String {
 
 fn sync_no_workspace_message(start: &Path, verb: &str) -> String {
     match va_core::state::broken_ai_marker(start) {
+        Some((marker, shape))
+            if shape == va_core::state::AI_MARKER_CASE_VARIANT_SHAPE =>
+        {
+            format!(
+                "broken .ai marker at {}: it is {shape}, so sync {verb} has no workspace; rename it to `.ai` in its directory to bind the stated workspace, then retry; nothing was created",
+                marker.display()
+            )
+        }
         Some((marker, shape)) => format!(
             "broken .ai marker at {}: it is {shape}, so sync {verb} has no workspace; inspect it, move it aside or remove it, then run `vibe-assembly init .` in its directory or cd into an existing workspace; nothing was created",
             marker.display()

@@ -480,11 +480,38 @@ fn workspace_initialised_check(root: &Path) -> DoctorCheck {
             ),
             "move the existing .ai aside and run `vibe-assembly-agent init .` here, or restore a real .ai/ directory; a symlinked .ai is never followed",
         ),
-        Err(_) => DoctorCheck::fail(
-            "workspace_initialised",
-            format!("no .ai/ directory under {}", root.display()),
-            "run `vibe-assembly-agent init .` here to initialise this directory, or `init <name>` in the parent directory, or start the agent inside a Vibe Assembly workspace",
-        ),
+        Err(_) => match va_core::state::broken_ai_marker(root) {
+            // ADR-500: a case-variant marker at or above
+            // the stated root is stated state that cannot
+            // bind, not an absent workspace to init over.
+            Some((marker, shape)) => {
+                let fix = if shape == va_core::state::AI_MARKER_CASE_VARIANT_SHAPE {
+                    format!(
+                        "rename {} to `.ai` in its directory to bind the stated workspace, then re-run `vibe-assembly-agent doctor --json`; `init` refuses beside the stated marker",
+                        marker.display()
+                    )
+                } else {
+                    format!(
+                        "inspect {}; move it aside or remove it, then run `vibe-assembly-agent init .` in its directory, then re-run `vibe-assembly-agent doctor --json`",
+                        marker.display()
+                    )
+                };
+                DoctorCheck::fail(
+                    "workspace_initialised",
+                    format!(
+                        "broken .ai marker at {}: it is {shape}, so no workspace binds at or above {}",
+                        marker.display(),
+                        root.display()
+                    ),
+                    fix,
+                )
+            }
+            _ => DoctorCheck::fail(
+                "workspace_initialised",
+                format!("no .ai/ directory under {}", root.display()),
+                "run `vibe-assembly-agent init .` here to initialise this directory, or `init <name>` in the parent directory, or start the agent inside a Vibe Assembly workspace",
+            ),
+        },
     }
 }
 

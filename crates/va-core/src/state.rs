@@ -40,11 +40,39 @@ pub fn explicit_root_error(root: &Path) -> Option<String> {
     }
 }
 
+/// The shape name a case-variant marker states (ADR-500),
+/// so refusal surfaces can prescribe the rename that
+/// binds it instead of the move-aside a broken marker
+/// needs.
+pub const AI_MARKER_CASE_VARIANT_SHAPE: &str = "a case-variant marker, not `.ai`";
+
+/// A stated workspace marker under a case-variant name
+/// (`.AI`, `.Ai`, `.aI`) directly in `dir`, when the
+/// canonical `.ai` is absent there (ADR-500). On a
+/// case-insensitive filesystem the variant is `.ai`
+/// itself, so an absent canonical name means no variant
+/// exists either and this returns `None` there by
+/// construction.
+pub fn case_variant_ai_marker(dir: &Path) -> Option<PathBuf> {
+    if dir.join(".ai").symlink_metadata().is_ok() {
+        return None;
+    }
+    [".AI", ".Ai", ".aI"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|marker| marker.symlink_metadata().is_ok())
+}
+
 /// ADR-477: the nearest `.ai` marker at or above `start`
 /// when it exists but cannot bind as a workspace directory
 /// (a regular file, a symlink, a dangling symlink — the
 /// shapes ADR-332 stops discovery at), as the marker path
-/// and a plain shape name. `None` when the nearest marker
+/// and a plain shape name. ADR-500: a case-variant marker
+/// (`.AI`) with no canonical `.ai` beside it states the
+/// same refusal: it read as absent, so status prescribed
+/// an `init .` that seeded a second workspace beside the
+/// stated state, and discovery ascended past it to an
+/// ancestor workspace. `None` when the nearest marker
 /// is a real directory (discovery binds it) or no marker
 /// exists at or above `start` (genuinely absent, so the
 /// init prescription binds). Refusal surfaces name this
@@ -73,7 +101,11 @@ pub fn broken_ai_marker(start: &Path) -> Option<(PathBuf, &'static str)> {
                 };
                 return Some((marker, shape));
             }
-            Err(_) => {}
+            Err(_) => {
+                if let Some(variant) = case_variant_ai_marker(dir) {
+                    return Some((variant, AI_MARKER_CASE_VARIANT_SHAPE));
+                }
+            }
         }
     }
     None
@@ -402,7 +434,15 @@ impl Workspace {
                     return Some(dir.to_path_buf());
                 }
                 Ok(_) => return None,
-                Err(_) => {}
+                Err(_) => {
+                    // ADR-500: a case-variant marker states a
+                    // workspace that cannot bind under that
+                    // name; ascending past it operated on an
+                    // ancestor workspace instead.
+                    if case_variant_ai_marker(dir).is_some() {
+                        return None;
+                    }
+                }
             }
         }
         None

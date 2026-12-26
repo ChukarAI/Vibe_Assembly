@@ -3294,6 +3294,78 @@ fn broken_ai_marker_refuses_by_name_instead_of_absent() {
 }
 
 #[test]
+fn case_variant_ai_marker_refuses_instead_of_forking_workspace() {
+    // ADR-500: a stated workspace under a case-variant
+    // marker (`.AI`, the shape a restore or a hand-made
+    // directory states on a case-sensitive filesystem)
+    // read as absent: status prescribed `init .`, init
+    // seeded a second `.ai/` beside the stated state,
+    // and discovery from below ascended past it to an
+    // ancestor workspace. The marker must refuse by name
+    // with the rename that binds it, init must create
+    // nothing beside it, and the renamed marker binds.
+    let base = std::env::temp_dir().join(format!("va-case-marker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    // The ancestor workspace discovery must not claim.
+    let (code, stdout, stderr) = run_cli_full(&base, &["init", ".", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    // A full stated workspace, under the variant name.
+    let seed = base.join("seed");
+    let (code, stdout, stderr) = run_cli_full(&base, &["init", "seed", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let nested = base.join("nested");
+    std::fs::create_dir_all(nested.join("deep")).unwrap();
+    std::fs::rename(seed.join(".ai"), nested.join(".AI")).unwrap();
+    if nested.join(".ai").symlink_metadata().is_ok() {
+        // Case-insensitive filesystem: `.AI` is `.ai`
+        // itself, so there is no variant to refuse.
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+    for args in [
+        vec!["doctor", "--json"],
+        vec!["status", "--json"],
+        vec!["agent", "plan-status", "plan-abc", "--json"],
+        vec!["agent", "doctor", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&nested.join("deep"), &args);
+        assert_eq!(code, 1, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains(".AI") && stdout.contains("case-variant"),
+            "{args:?} must name the stated marker: {stdout}"
+        );
+        assert!(
+            stdout.contains("rename"),
+            "{args:?} must prescribe the rename that binds it: {stdout}"
+        );
+        assert!(
+            !stdout.contains("init_workspace"),
+            "{args:?} must not prescribe init over the marker: {stdout}"
+        );
+    }
+    // Init creates no second workspace beside the stated one.
+    let (code, stdout, stderr) = run_cli_full(&nested, &["init", ".", "--json"]);
+    assert_eq!(code, 1, "init: {stdout} {stderr}");
+    assert!(
+        stdout.contains(".AI") && stdout.contains("rename"),
+        "init names the marker and the rename: {stdout}"
+    );
+    assert!(
+        nested.join(".ai").symlink_metadata().is_err(),
+        "init planted a canonical .ai beside the stated .AI"
+    );
+    assert!(nested.join(".AI/active_task.md").is_file());
+    // The prescribed rename binds the stated workspace.
+    std::fs::rename(nested.join(".AI"), nested.join(".ai")).unwrap();
+    let (code, stdout, stderr) = run_cli_full(&nested.join("deep"), &["status", "--json"]);
+    assert_eq!(code, 0, "renamed marker binds: {stdout} {stderr}");
+    assert!(stdout.contains("nested"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn graph_path_json_names_next_action_for_every_outcome() {
     // ADR-479: the graph path result document was the one
     // status:error JSON document with no next_action pair, so a

@@ -980,6 +980,20 @@ pub fn init_workspace(
                 project_dir.display()
             ));
         }
+        // ADR-500: a case-variant marker (`.AI`) states a
+        // workspace that cannot bind under that name;
+        // seeding a canonical `.ai/` beside it forked the
+        // stated state into a second, empty workspace.
+        if let Some(marker) = crate::state::case_variant_ai_marker(project_dir) {
+            return Err(format!(
+                "'{}' has a case-variant workspace marker at '{}': it is not `.ai`, so no workspace binds there; refusing to seed a second `.ai/` beside the stated state. next_action: rename '{}' to '{}/.ai' to bind the stated workspace, then run `doctor` in '{}'; or move it aside and retry `init .` for a fresh workspace. Nothing was written.",
+                project_dir.display(),
+                marker.display(),
+                marker.display(),
+                project_dir.display(),
+                project_dir.display()
+            ));
+        }
     } else if project_dir.exists() || project_dir.symlink_metadata().is_ok() {
         // Wave-92 bug hunt: a regular file (or dangling symlink)
         // at the target got the directory message, whose fix

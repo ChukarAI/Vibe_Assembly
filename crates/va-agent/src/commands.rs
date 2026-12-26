@@ -1446,10 +1446,20 @@ pub fn no_workspace_refusal(start: &Path, action: &AgentCommand) -> ExitCode {
             marker.display(),
             start.display()
         );
-        let detail = format!(
-            "inspect {}; move it aside or remove it, then run `vibe-assembly-agent init .` in its directory to initialise a workspace, or cd into an existing workspace; `init` refuses while the marker sits there and nothing was created",
-            marker.display()
-        );
+        // ADR-500: a case-variant marker binds by rename,
+        // not by moving the stated state aside for a fresh
+        // seed beside it.
+        let detail = if shape == va_core::state::AI_MARKER_CASE_VARIANT_SHAPE {
+            format!(
+                "rename {} to `.ai` in its directory to bind the stated workspace, then retry; or move it aside and run `vibe-assembly-agent init .` in its directory for a fresh workspace; `init` refuses beside the stated marker and nothing was created",
+                marker.display()
+            )
+        } else {
+            format!(
+                "inspect {}; move it aside or remove it, then run `vibe-assembly-agent init .` in its directory to initialise a workspace, or cd into an existing workspace; `init` refuses while the marker sits there and nothing was created",
+                marker.display()
+            )
+        };
         if agent_command_json(action) {
             println!(
                 "{}",
@@ -4385,8 +4395,19 @@ pub fn doctor_next_action(
         // refusal vocabulary (ADR-163), not a generic check fix,
         // on every surface that derives from these checks.
         if check.name == "workspace_initialised" {
+            // ADR-500: only a genuinely absent marker
+            // prescribes init; a stated marker that cannot
+            // bind (broken shape or case variant) is
+            // inspected and renamed or moved aside first,
+            // never init over the stated state.
+            if check.detail.starts_with("no .ai/ directory") {
+                return (
+                    "init_workspace".to_string(),
+                    format!("{fix}; then re-run `vibe-assembly-agent doctor --json`"),
+                );
+            }
             return (
-                "init_workspace".to_string(),
+                "inspect".to_string(),
                 format!("{fix}; then re-run `vibe-assembly-agent doctor --json`"),
             );
         }
