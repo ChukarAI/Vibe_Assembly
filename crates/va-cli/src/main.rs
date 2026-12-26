@@ -3252,7 +3252,10 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
     if auto_combo {
         if gateway.is_live() {
             models = gateway.model_names();
-            source = format!("Vibe Router ({} role(s))", models.len());
+            source = format!(
+                "Vibe Router ({} usable distinct model(s))",
+                va_core::knowledge::usable_distinct_models(&models).len()
+            );
         } else if !stream_jsonl {
             let p = Palette::detect();
             eprintln!(
@@ -3401,7 +3404,7 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
             serde_json::json!({
                 "event": "observe",
                 "source": source,
-                "models_available": models.len()
+                "models_available": va_core::knowledge::usable_distinct_models(&models).len()
             })
         );
         for a in &assignments {

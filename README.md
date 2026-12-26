@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1661 tests in the workspace (1659 passing locally; the 2
+**Current status:** 1662 tests in the workspace (1660 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1076,7 +1076,7 @@ injection), `vibe_assembly_computer_use_live` (real OS input, only
 with `enable_live: true` plus an app allowlist), plus the fixed
 `vibe_assembly_auto_combo` (now allocates from the real pool — live Router
 models, else `.ai/model_combo.txt`, plus Vibe Local when the Router is
-offline — and reports `source` + `models_available`) and
+offline — and reports `source` + `models_available`, counting only usable distinct model ids, never duplicates, blanks, or unusable ids, ADR-488) and
 `vibe_assembly_repomap` with `format: "json"`.
 
 **Plan/step protocol (for an external Boss).** When the caller IS the Boss
@@ -1416,7 +1416,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1661 tests (1659 passing locally; 2 pre-existing sandbox
+Current workspace: **1662 tests (1660 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

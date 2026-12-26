@@ -484,7 +484,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_auto_combo",
-            "description": "Compute optimal 6-role model allocation for Boss, Code, Debug, Judge, Chat, Agent. The model pool is the live Router's models when reachable, else .ai/model_combo.txt plus Vibe Local; the result names its source and never invents models.",
+            "description": "Compute optimal 6-role model allocation for Boss, Code, Debug, Judge, Chat, Agent. The model pool is the live Router's models when reachable, else .ai/model_combo.txt plus Vibe Local; the result names its source, counts only usable distinct model ids in models_available (duplicates, blanks, and unusable ids never count, ADR-488), and never invents models.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3222,7 +3222,14 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 );
             }
             out_map.insert("source".to_string(), json!(source));
-            out_map.insert("models_available".to_string(), json!(models.len()));
+            // ADR-488: the count states the usable distinct
+            // pool the allocation drew from, never the raw
+            // stated list with its duplicates and unusable
+            // ids counted as available models.
+            out_map.insert(
+                "models_available".to_string(),
+                json!(va_core::knowledge::usable_distinct_models(&models).len()),
+            );
 
             Ok(json!({
                 "content": [{
@@ -7830,6 +7837,42 @@ mod tests {
             assert!(
                 ["gemini-2.0-flash", "deepseek-chat"].contains(&model),
                 "role {role} got invented model {model}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_auto_combo_models_available_counts_usable_distinct_ids() {
+        // ADR-488: auto_combo itself skips blank,
+        // whitespace-bearing, and duplicate ids (ADR-378,
+        // ADR-386), but models_available counted the raw
+        // stated list, so a caller pool of one real model
+        // stated twice beside a blank and an unusable id
+        // certified four available models while every role
+        // was filled by the one. The count now states the
+        // usable distinct pool the allocation drew from.
+        let root = mcp_temp_root("auto-combo-count");
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_auto_combo",
+            json!({"models": [
+                "qwen3-coder",
+                "qwen3-coder",
+                " qwen3-coder ",
+                "",
+                "two words",
+                "claude-opus"
+            ]}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["models_available"], 2, "{doc}");
+        for role in ["boss", "code", "debug", "judge", "agent", "chat", "finder"] {
+            let model = doc[role]["model"].as_str().unwrap();
+            assert!(
+                ["qwen3-coder", "claude-opus"].contains(&model),
+                "role {role} got unusable model {model}"
             );
         }
         let _ = std::fs::remove_dir_all(&root);

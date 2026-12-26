@@ -439,26 +439,33 @@ pub struct Assignment {
     pub score: f32,
 }
 
+/// The usable distinct model ids in a stated pool, in
+/// first-stated order. Blank, whitespace-bearing (ADR-378),
+/// spoof-bearing (ADR-386), oversize, and duplicate ids
+/// from a hostile catalogue are not models: they never
+/// fill a role, and a duplicate (padded alias included)
+/// never counts as a distinct model. Every pool count a
+/// surface states reads this list, never the raw stated
+/// list (ADR-488).
+pub fn usable_distinct_models(models: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for model in models {
+        let id = model.trim();
+        if crate::allocator::usable_model_id(id) && !out.iter().any(|seen| seen == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
 /// Auto-assign `models` to the seven roles by fitness, with no configuration.
 ///
 /// Each model is used at most once; a second pass reuses the best remaining
 /// model for any role left unfilled, so the result always covers every role.
 pub fn auto_combo(models: &[String], baseline: f32) -> Vec<Assignment> {
-    // Blank, whitespace-bearing (ADR-378), spoof-bearing
-    // (ADR-386), oversize, and duplicate ids from a hostile
-    // catalogue are not models: they never fill a role, and
-    // a duplicate never counts as a distinct model.
-    let mut seen: Vec<&str> = Vec::new();
-    let fitness: Vec<Fitness> = models
+    let fitness: Vec<Fitness> = usable_distinct_models(models)
         .iter()
-        .filter(|m| {
-            let id = m.trim();
-            crate::allocator::usable_model_id(id) && !seen.contains(&id) && {
-                seen.push(id);
-                true
-            }
-        })
-        .map(|m| score_model(m.trim(), baseline))
+        .map(|m| score_model(m, baseline))
         .collect();
 
     let mut out: Vec<Assignment> = Vec::new();
