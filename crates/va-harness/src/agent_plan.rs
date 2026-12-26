@@ -392,6 +392,47 @@ fn validate_plan_shape(plan: &PlanRecord) -> Result<(), String> {
             }
         }
     }
+    // ADR-518: a step's run_id must state one run, as the
+    // plan's files must state every step's files above.
+    // The writer gives every model step its own generated
+    // run (the sub-request states no run id), a retry
+    // overwrites the same step's run_id, and a caller
+    // outcome keeps the failed model attempt's run_id on
+    // that one step, so a stated run_id is always a valid
+    // id (ADR-179), never the plan's own, and never a
+    // second step's; a crafted plan whose two done steps
+    // state the same run loaded clean and plan
+    // status/result certified both steps done by the one
+    // run a Boss then inspects for two tasks' work.
+    for (index, step) in plan.steps.iter().enumerate() {
+        let Some(run_id) = &step.run_id else {
+            continue;
+        };
+        if !crate::agent_runs::valid_run_id(run_id) {
+            return Err(format!(
+                "step `{}` run_id `{run_id}` is not a valid run id; \
+                 a stated run_id names the step's own run",
+                step.id
+            ));
+        }
+        if run_id == &plan.plan_id {
+            return Err(format!(
+                "step `{}` run_id `{run_id}` is the plan's own id; \
+                 a step's run is never the plan itself",
+                step.id
+            ));
+        }
+        if let Some(other) = plan.steps[..index]
+            .iter()
+            .find(|other| other.run_id.as_deref() == Some(run_id.as_str()))
+        {
+            return Err(format!(
+                "steps `{}` and `{}` both state run_id `{run_id}`; \
+                 every model step is its own run",
+                other.id, step.id
+            ));
+        }
+    }
     let status_name = match plan.status {
         PlanStatus::Pending => "pending",
         PlanStatus::Running => "running",
@@ -1133,9 +1174,14 @@ pub fn run_plan(
         // Sub-runs get no sink: their events live in their own run
         // logs; the plan stream carries plan-level events only.
         let result = run_agent_task_with_sink(root, sub, None);
+        // ADR-518: a pre-record refusal states no run id
+        // (ADR-478: the generated id binds nothing), so the
+        // step records none; stamping the empty string
+        // stated a run identity no record can carry.
+        let step_run_id = (!result.run_id.is_empty()).then(|| result.run_id.clone());
         {
             let step = &mut plan.steps[idx];
-            step.run_id = Some(result.run_id.clone());
+            step.run_id = step_run_id.clone();
             step.cost_micros = result.cost_micros;
             step.files_touched = result.files_touched.clone();
             // ADR-300: a model re-run supersedes any caller
@@ -1166,7 +1212,7 @@ pub fn run_plan(
                     step_id: step_id.clone(),
                     role: step_role.clone(),
                     status: "done".to_string(),
-                    run_id: Some(result.run_id.clone()),
+                    run_id: step_run_id.clone(),
                     cost_micros: result.cost_micros,
                 },
             );
@@ -1189,7 +1235,7 @@ pub fn run_plan(
                     step_id: step_id.clone(),
                     role: step_role.clone(),
                     status: "failed".to_string(),
-                    run_id: Some(result.run_id.clone()),
+                    run_id: step_run_id.clone(),
                     cost_micros: result.cost_micros,
                 },
             );
@@ -1914,6 +1960,10 @@ mod tests {
         assert_eq!(result.status, PlanStatus::Failed);
         assert_eq!(result.steps[0].status, PlanStepStatus::Failed);
         assert_eq!(result.error_kind.as_deref(), Some("workspace_busy"));
+        // ADR-518: the refusal happened before any run
+        // record existed, so the step states no run id
+        // instead of the empty identity ADR-478 withholds.
+        assert_eq!(result.steps[0].run_id, None);
         // Release the lock: the retry re-runs the failed step and the
         // plan completes. The plan is retryable, not terminal.
         drop(holder);
@@ -2317,6 +2367,117 @@ mod tests {
         for value in &survivors {
             write(value);
             load_plan(&root, "plan-files")
+                .unwrap_or_else(|e| panic!("survivor {value}: {}", e.message));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_step_run_ids_must_state_one_run_each() {
+        // ADR-518: the plan's files must state every step's
+        // files (ADR-517), but a step's run_id was never
+        // judged as an identity: a crafted plan whose two
+        // done steps state the same run loaded clean, and
+        // plan status/result certified both steps done by
+        // the one run a Boss then inspects for two tasks'
+        // work; a blank or traversal run_id, or the plan's
+        // own id stated as a step's run, certified an
+        // identity no run record can carry (ADR-179). The
+        // writer gives every model step its own generated
+        // run (the sub-request states no run id), a retry
+        // overwrites the same step's run_id, and a caller
+        // outcome keeps the failed model attempt's run_id
+        // on that one step, so a stated run_id is always a
+        // valid id, never the plan's, and never a second
+        // step's.
+        let root = temp_root();
+        let base = serde_json::json!({
+            "plan_id": "plan-run-ids",
+            "status": "pending",
+            "steps": [
+                {"id": "step-1", "role": "code", "task": "one", "status": "done",
+                 "run_id": "run-aaa"},
+                {"id": "step-2", "role": "code", "task": "two", "status": "done",
+                 "run_id": "run-bbb"},
+                {"id": "step-3", "role": "code", "task": "three", "status": "pending"}
+            ],
+            "created_at_ms": 1000,
+            "total_cost_micros": 0,
+            "files_touched": []
+        });
+        let write = |value: &serde_json::Value| {
+            let path = plan_path(&root, "plan-run-ids");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, value.to_string()).unwrap();
+        };
+        let mut cases: Vec<(serde_json::Value, &str)> = Vec::new();
+        let mut case = |mutate: &dyn Fn(&mut serde_json::Value), needle: &'static str| {
+            let mut value = base.clone();
+            mutate(&mut value);
+            cases.push((value, needle));
+        };
+        // Two done steps stating the one run.
+        case(&|v| v["steps"][1]["run_id"] = "run-aaa".into(), "run-aaa");
+        // A blank run identity.
+        case(&|v| v["steps"][0]["run_id"] = "".into(), "run_id");
+        // A traversal identity no run record can carry.
+        case(&|v| v["steps"][0]["run_id"] = "../escape".into(), "run_id");
+        // The plan's own id stated as a step's run.
+        case(
+            &|v| v["steps"][0]["run_id"] = "plan-run-ids".into(),
+            "plan-run-ids",
+        );
+        for (value, needle) in &cases {
+            write(value);
+            let err = load_plan(&root, "plan-run-ids").unwrap_err();
+            assert!(
+                err.message.contains(needle),
+                "case {value}: {} (want {needle})",
+                err.message
+            );
+        }
+        // Survivors: distinct model runs, a caller-done step
+        // stating no run beside a model step, a needs-caller
+        // retry still stating its failed attempt's run, a
+        // cancelled plan whose skipped step keeps that run,
+        // and a plain valid id (the bound is validity, not
+        // the generated prefix).
+        let mut survivors: Vec<serde_json::Value> = vec![base.clone()];
+        let mut survivor = |mutate: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = base.clone();
+            mutate(&mut value);
+            survivors.push(value);
+        };
+        survivor(&|v| {
+            v["steps"][0].as_object_mut().unwrap().remove("run_id");
+            v["steps"][0]["outcome_summary"] = "caller did it".into();
+        });
+        survivor(&|v| {
+            v["status"] = "awaiting_caller".into();
+            v["steps"][1]["status"] = "needs_caller".into();
+        });
+        survivor(&|v| {
+            v["status"] = "cancelled".into();
+            v["finished_at_ms"] = 2000.into();
+            v["steps"][1]["status"] = "skipped".into();
+            v["steps"][2]["status"] = "skipped".into();
+        });
+        survivor(&|v| v["steps"][0]["run_id"] = "my-run_1".into());
+        // A step refused before its run record existed
+        // states no run id (ADR-478/518).
+        survivor(&|v| {
+            v["status"] = "failed".into();
+            v["finished_at_ms"] = 2000.into();
+            v["error"] = "workspace busy".into();
+            v["error_kind"] = "workspace_busy".into();
+            v["steps"][1]["status"] = "failed".into();
+            v["steps"][1]["error"] = "workspace busy".into();
+            v["steps"][1]["error_kind"] = "workspace_busy".into();
+            v["steps"][1].as_object_mut().unwrap().remove("run_id");
+        });
+        for value in &survivors {
+            write(value);
+            load_plan(&root, "plan-run-ids")
                 .unwrap_or_else(|e| panic!("survivor {value}: {}", e.message));
         }
         let _ = std::fs::remove_dir_all(&root);
