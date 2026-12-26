@@ -528,6 +528,7 @@ Chat / Architect remains a hard read-only boundary.
 | `reset [--force]` | Reset volatile `.ai/` state to pristine template defaults, stating every file reset; stated state that differs from the template (the ticket queue and archive among it) refuses by name unless `--force` overwrites it (ADR-445) |
 | `up` | Ensure Vibe Router + Vibe Local readiness, report authentication status, and discover LAN workers |
 | `repomap` | Print the token-budgeted, hash-anchored repository symbol map; a secret-denylisted file is never indexed or listed (the skip is counted in the stale reason, ADR-485), so `graph` and `orient` over the same scan never reveal it either |
+| `explore` | Cheap exploration (ADR-489): byte-budgeted module map plus hub symbols, no file contents, before orienting; switch on next_action orient \| light_entry \| raise_budget \| inspect |
 | `explore` | Cheap exploration (ADR-490): byte-budgeted module map plus hub symbols, no file contents, before orienting; switch on next_action orient \| raise_budget \| inspect |
 | `orient` | Boss orientation (ADR-422): ranked file/symbol map in receipted chunks inside an explicit total byte budget, before cutting a slice |
 | `prior-art` | Prior-art gate (ADR-425): search experience/decisions/changelog/known-bugs/incidents for what was already tried, before implementing an idea; workspace-bound, outside a workspace it refuses with next_action init_workspace and creates nothing (ADR-486) |
@@ -1174,8 +1175,22 @@ defaulted or clamped). No file content is read into the summary;
 rows that do not fit are omitted and counted, ambiguous edges are
 counted and never rank anything, and the `.ai/` contract is
 excluded. One exact `next_action`: `orient` (map revealed; orient
-on the task next), `raise_budget` (the budget cannot hold even the
-smallest module row), or `inspect` (no indexed source).
+on the task next), `light_entry` (small workspace, below),
+`raise_budget` (the budget cannot hold even the smallest module
+row), or `inspect` (no indexed source).
+
+**Small-workspace light entry (ADR-491).** The fixed entry
+overhead is not imposed on a tiny tree: a workspace at or below
+12 indexed files and 120 symbols is `workspace_scale: small` with
+`recommended_entry: light`, and explore answers
+`next_action: light_entry` naming the direct path (read the few
+source files, or run the task now) instead of orient. The bounds
+are deterministic policy from a token A/B that measured a tiny
+3-file workspace losing 4038 vs 3084 tokens through the full
+entry path; they are not a claimed optimum. Above either bound
+the scale is `standard`, the entry `full`, and explore answers
+`orient` as above. On a small project you may skip explore and
+orient entirely and start from the quick start below.
 
 ```bash
 vibe-assembly-agent explore --budget-bytes 2000 --json
@@ -1346,7 +1361,7 @@ produces them:
 | MCP error `data` | `fix_request`, `fix_arguments`, `inspect`, `list_tools`, `call_known_method`, `init_workspace` |
 | CLI/agent `--json` error document | `fix_arguments` (a stated argument or flag shape the caller can correct, including a stated `--root` that is not an existing directory, ADR-452/ADR-454), `inspect` (runtime state), `start_router_or_offline_mock`, `submit_step` |
 | `init --json` | `doctor`, `fix_arguments` (invalid name, unknown template, or missing `--templates-dir`), `inspect` |
-| `explore` | `orient`, `raise_budget`, `inspect` |
+| `explore` | `orient`, `light_entry`, `raise_budget`, `inspect` |
 | `orient` | `expand`, `cut_slice`, `budget_exhausted` |
 | `prior-art` | `read_precedent`, `proceed`, `seed_archive`, `search_truncated_sources` |
 | `graph --json path` | `fix_arguments` (unknown endpoint), `inspect` (no path within `--max-hops`), `none` (found) |

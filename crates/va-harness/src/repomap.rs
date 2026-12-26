@@ -1874,6 +1874,25 @@ impl RepoMap {
 /// outside the range instead of defaulted or clamped.
 pub const EXPLORE_MIN_BUDGET_BYTES: usize = 256;
 pub const EXPLORE_MAX_BUDGET_BYTES: usize = 65_536;
+/// Small-workspace light entry bounds (ADR-491, wave 406):
+/// at or below both, the whole source fits a light read and
+/// the fixed explore/orient overhead is not imposed. The
+/// token A/B behind the bounds measured a tiny 3-file
+/// workspace losing 4038 vs 3084 tokens through the full
+/// entry path; the bounds are deterministic policy from
+/// that measurement, not a claimed optimum.
+pub const SMALL_WORKSPACE_MAX_FILES: usize = 12;
+pub const SMALL_WORKSPACE_MAX_SYMBOLS: usize = 120;
+
+/// Deterministic workspace scale (ADR-491): `small` at or
+/// below both light-entry bounds, `standard` above either.
+pub fn workspace_scale(total_files: usize, total_symbols: usize) -> &'static str {
+    if total_files <= SMALL_WORKSPACE_MAX_FILES && total_symbols <= SMALL_WORKSPACE_MAX_SYMBOLS {
+        "small"
+    } else {
+        "standard"
+    }
+}
 
 /// One module row of a cheap exploration summary: a
 /// directory of indexed source with its file and symbol
@@ -1915,6 +1934,13 @@ pub struct ExploreDoc {
     pub omitted_hubs: usize,
     pub exact_edges: usize,
     pub ambiguous_edges: usize,
+    /// `small` | `standard` (ADR-491): deterministic from
+    /// the indexed file and symbol counts.
+    pub workspace_scale: String,
+    /// `light` for a small workspace (skip explore/orient
+    /// overhead, read the few files or run the task
+    /// directly), `full` otherwise.
+    pub recommended_entry: String,
     pub basis: String,
     pub next_action: String,
     pub next_action_detail: String,
@@ -2013,6 +2039,7 @@ impl RepoMap {
         }
         let omitted_modules = modules.len() - shown_modules.len();
         let omitted_hubs = hubs.len() - shown_hubs.len();
+        let scale = workspace_scale(total_files, total_symbols);
         let (status, next_action, next_action_detail) = if total_files == 0 {
             (
                 "empty",
@@ -2026,6 +2053,14 @@ impl RepoMap {
                 "raise_budget",
                 format!(
                     "the stated budget of {budget_bytes} bytes cannot hold even the smallest module row; re-call explore with a larger --budget-bytes (at most {EXPLORE_MAX_BUDGET_BYTES}) instead of guessing the layout"
+                ),
+            )
+        } else if scale == "small" {
+            (
+                "ok",
+                "light_entry",
+                format!(
+                    "this is a small workspace ({total_files} files, {total_symbols} symbols, at or below the light-entry bounds of {SMALL_WORKSPACE_MAX_FILES} files and {SMALL_WORKSPACE_MAX_SYMBOLS} symbols): skip explore/orient overhead, read the few source files directly or run the task now (vibe-assembly-agent run --task \"<task>\" --json); orient only if a task names a symbol you cannot place"
                 ),
             )
         } else {
@@ -2049,6 +2084,12 @@ impl RepoMap {
             omitted_hubs,
             exact_edges,
             ambiguous_edges,
+            workspace_scale: scale.to_string(),
+            recommended_entry: if scale == "small" {
+                "light".to_string()
+            } else {
+                "full".to_string()
+            },
             basis: "compact-JSON bytes of the shown module and hub rows, one newline byte each; the document envelope is not counted, and no file content is read into the summary"
                 .to_string(),
             next_action: next_action.to_string(),
@@ -2092,6 +2133,10 @@ pub fn render_explore_text(doc: &ExploreDoc) -> String {
             ));
         }
     }
+    out.push_str(&format!(
+        "workspace_scale: {} (recommended_entry: {})\n",
+        doc.workspace_scale, doc.recommended_entry
+    ));
     out.push_str(&format!(
         "next_action: {}: {}\n",
         doc.next_action, doc.next_action_detail
@@ -6564,7 +6609,10 @@ mod edge_tests {
         let map = fixture_map();
         let doc = map.explore(2_000).unwrap();
         assert_eq!(doc.status, "ok");
-        assert_eq!(doc.next_action, "orient");
+        // fixture_map is 3 files: small scale, light entry.
+        assert_eq!(doc.workspace_scale, "small");
+        assert_eq!(doc.recommended_entry, "light");
+        assert_eq!(doc.next_action, "light_entry");
         assert!(doc.bytes_used <= 2_000, "{doc:?}");
         assert_eq!(
             doc.modules.len() + doc.omitted_modules,
@@ -6580,7 +6628,38 @@ mod edge_tests {
         assert_eq!(empty.status, "empty");
         assert_eq!(empty.next_action, "inspect");
         let text = render_explore_text(&doc);
-        assert!(text.contains("next_action: orient"), "{text}");
+        assert!(text.contains("next_action: light_entry"), "{text}");
+    }
+
+    #[test]
+    fn small_workspace_scale_boundary_is_exact() {
+        // ADR-491, wave 406: at or below both bounds is
+        // small/light; one past either bound is standard.
+        assert_eq!(workspace_scale(3, 10), "small");
+        assert_eq!(
+            workspace_scale(SMALL_WORKSPACE_MAX_FILES, SMALL_WORKSPACE_MAX_SYMBOLS),
+            "small"
+        );
+        assert_eq!(
+            workspace_scale(SMALL_WORKSPACE_MAX_FILES + 1, SMALL_WORKSPACE_MAX_SYMBOLS),
+            "standard"
+        );
+        assert_eq!(
+            workspace_scale(SMALL_WORKSPACE_MAX_FILES, SMALL_WORKSPACE_MAX_SYMBOLS + 1),
+            "standard"
+        );
+        // A standard tree explores to orient, not light_entry.
+        let mut map = RepoMap::new(Path::new("/ws"));
+        for index in 0..=SMALL_WORKSPACE_MAX_FILES {
+            map.add_file(
+                Path::new(&format!("src/module_{index}.rs")),
+                "pub fn work() {}\n",
+            );
+        }
+        let doc = map.explore(4_000).unwrap();
+        assert_eq!(doc.workspace_scale, "standard");
+        assert_eq!(doc.recommended_entry, "full");
+        assert_eq!(doc.next_action, "orient");
     }
 
     #[test]

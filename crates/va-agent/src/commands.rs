@@ -2065,7 +2065,7 @@ pub enum AgentCommand {
     /// map plus hub symbols, without reading file contents,
     /// before orienting on a task. Read-only; writes
     /// nothing. Switch on the document's next_action:
-    /// orient | raise_budget | inspect.
+    /// orient | light_entry | raise_budget | inspect.
     Explore {
         /// Explicit byte budget for the summary rows
         /// (256..=65536); refused outside the range, never

@@ -386,7 +386,7 @@ enum Command {
     /// before orienting on a task. Read-only; like repomap
     /// and orient, this works in any source tree; the MCP
     /// and agent surfaces are workspace-bound. Switch on
-    /// next_action: orient | raise_budget | inspect.
+    /// next_action: orient | light_entry | raise_budget | inspect.
     Explore {
         /// Explicit byte budget for the summary rows
         /// (256..=65536); refused outside the range, never

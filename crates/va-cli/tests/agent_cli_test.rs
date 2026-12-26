@@ -839,7 +839,9 @@ fn explore_cli_and_agent_share_one_budgeted_document() {
     assert!(ok, "explore failed: {out} {err}");
     let doc = json_of(&out);
     assert_eq!(doc["status"], "ok", "{out}");
-    assert_eq!(doc["next_action"], "orient", "{out}");
+    assert_eq!(doc["workspace_scale"], "small", "{out}");
+    assert_eq!(doc["recommended_entry"], "light", "{out}");
+    assert_eq!(doc["next_action"], "light_entry", "{out}");
     assert!(doc["bytes_used"].as_u64().unwrap() <= 2000, "{out}");
     assert!(
         doc["modules"]
@@ -861,7 +863,7 @@ fn explore_cli_and_agent_share_one_budgeted_document() {
     assert_eq!(json_of(&out), doc, "CLI and agent documents must not drift");
     let (ok, out, err) = run_cli(&root, &["explore", "--budget-bytes", "2000"]);
     assert!(ok, "human explore failed: {out} {err}");
-    assert!(out.contains("next_action: orient"), "{out}");
+    assert!(out.contains("next_action: light_entry"), "{out}");
     for budget in ["0", "255", "65537"] {
         let (ok, out, err) = run_cli(&root, &["explore", "--budget-bytes", budget, "--json"]);
         assert!(!ok, "budget {budget} must refuse: {out}");
