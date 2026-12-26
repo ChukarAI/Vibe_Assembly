@@ -2408,6 +2408,64 @@ fn event_meter_surface_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-532: a remaining repair-family event states a
+/// shape its writer leaves, as the five one-shot kinds
+/// now must (ADR-530). `FormatBudgetExhausted` fires
+/// only when the consecutive streak reaches the cap of
+/// three (`note_format_failure`, ADR-083) and names
+/// its role, so a streak below the cap or a blank or
+/// padded role is a shape no writer leaves.
+/// `InputRepair` names its role, a schema field path,
+/// and one coercion the repair machinery stamps
+/// (ADR-084/089), so a blank or padded field or an
+/// invented coercion refuses. `JsonExtraction` and
+/// `EnvelopeRejected` name their role; the extraction
+/// may discard zero bytes (the closing-brace repair
+/// of a whole reply, ADR-217) and the rejection may
+/// name the empty or padded unknown key verbatim
+/// (ADR-085), so neither figure nor field is judged
+/// there. A crafted log stating a format budget
+/// exhausted after one failure for no role, an input
+/// repair of no field by an invented coercion, and
+/// extraction/rejection events for no named role read
+/// clean, and the digest counted the extraction
+/// beside a replay certifying repairs no writer made.
+fn event_repair_family_coherent(event: &AgentEvent) -> bool {
+    fn named(role: &str) -> bool {
+        !role.trim().is_empty() && role.trim() == role
+    }
+    match &event.kind {
+        AgentEventKind::FormatBudgetExhausted { role, failures, .. } => {
+            named(role) && *failures >= 3
+        }
+        AgentEventKind::InputRepair {
+            role,
+            field,
+            coercion,
+        } => {
+            named(role)
+                && named(field)
+                && matches!(
+                    coercion.as_str(),
+                    "stringified_json"
+                        | "boolean_string"
+                        | "numeric_string"
+                        | "empty_object_omitted"
+                        | "empty_array_omitted"
+                        | "empty_string_omitted"
+                        | "empty_object_as_empty_array"
+                        | "empty_string_as_empty_array"
+                        | "single_object_as_array"
+                        | "single_string_as_array"
+                        | "stringified_single_object_as_array"
+                )
+        }
+        AgentEventKind::JsonExtraction { role, .. }
+        | AgentEventKind::EnvelopeRejected { role, .. } => named(role),
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2454,6 +2512,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-531: never persist a MeterShown event
     // stating a surface no writer stamps.
     if !event_meter_surface_coherent(event) {
+        return;
+    }
+    // ADR-532: never persist a remaining repair-family
+    // event stating a shape no writer leaves.
+    if !event_repair_family_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2574,6 +2637,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // ADR-531: a MeterShown event stating a
             // surface no writer stamps is corrupt the
             // same way, never counted as a coder line.
+            // ADR-532: a remaining repair-family event
+            // stating a shape no writer leaves is
+            // corrupt the same way, never counted as a
+            // repair or extraction.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -2584,6 +2651,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_cost_exceeded_trigger_coherent(&event)
                     && event_repair_attempt_coherent(&event)
                     && event_meter_surface_coherent(&event)
+                    && event_repair_family_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -6611,6 +6679,109 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-meter-surface").unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(skipped, 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repair_family_event_must_state_a_shape_the_writer_leaves() {
+        // ADR-532: the remaining repair-family twin of
+        // ADR-530. The five one-shot kinds now state the
+        // one attempt for a named role, but the four
+        // kinds beside them stating a streak or a field
+        // were judged nowhere, so a crafted log stating
+        // a format budget exhausted after one failure
+        // for no role, an input repair of no field by an
+        // invented coercion, a JSON extraction for a
+        // padded role, and an envelope rejection for a
+        // blank role read clean: the digest counted the
+        // extraction and the replay certified repairs
+        // no writer could leave. The format budget
+        // fires only at the third consecutive failure
+        // and names its role; input repair names its
+        // role, a schema field path, and one coercion
+        // the repair machinery stamps; extraction and
+        // rejection name their role. An extraction
+        // discarding zero bytes (the closing-brace
+        // repair of a whole reply) and a rejection
+        // naming the empty unknown key verbatim bind
+        // as before, since both are shapes the writers
+        // leave.
+        let root = temp_root("event-repair-family");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-repair-family", 1, 11, kind);
+        let budget = |role: &str, failures: u32| {
+            event(AgentEventKind::FormatBudgetExhausted {
+                role: role.to_string(),
+                failures,
+                detail: "unparseable reply".to_string(),
+            })
+        };
+        let input = |role: &str, field: &str, coercion: &str| {
+            event(AgentEventKind::InputRepair {
+                role: role.to_string(),
+                field: field.to_string(),
+                coercion: coercion.to_string(),
+            })
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: ten shapes no
+        // writer could leave beside six stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            budget("", 1),
+            budget("code", 0),
+            budget("code", 2),
+            budget(" code", 3),
+            input("code", "", "stringified_json"),
+            input("code", " done", "stringified_json"),
+            input("code", "done", "banana"),
+            input("", "done", "boolean_string"),
+            event(AgentEventKind::JsonExtraction {
+                role: " code".to_string(),
+                discarded_bytes: 12,
+                detail: "leading data discarded".to_string(),
+            }),
+            event(AgentEventKind::EnvelopeRejected {
+                role: " ".to_string(),
+                field: "surprise".to_string(),
+                detail: "unknown field".to_string(),
+            }),
+            budget("code", 3),
+            input("code", "patches[0]", "stringified_json"),
+            input("boss", "$", "empty_object_omitted"),
+            event(AgentEventKind::JsonExtraction {
+                role: "code".to_string(),
+                discarded_bytes: 0,
+                detail: "missing closing brace appended".to_string(),
+            }),
+            event(AgentEventKind::EnvelopeRejected {
+                role: "code".to_string(),
+                field: String::new(),
+                detail: "unknown field ``".to_string(),
+            }),
+            event(AgentEventKind::EnvelopeRejected {
+                role: "reviewer".to_string(),
+                field: "patches[0].surprise".to_string(),
+                detail: "unknown field".to_string(),
+            }),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-repair-family"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-repair-family").unwrap();
+        assert_eq!(events.len(), 6, "only the stated shapes bind");
+        assert_eq!(skipped, 10, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-repair-family", &budget("", 1));
+        append_event(&root, "run-repair-family", &input("code", "done", "banana"));
+        let (events, skipped) = read_events(&root, "run-repair-family").unwrap();
+        assert_eq!(events.len(), 6);
+        assert_eq!(skipped, 10);
         let _ = std::fs::remove_dir_all(&root);
     }
 
