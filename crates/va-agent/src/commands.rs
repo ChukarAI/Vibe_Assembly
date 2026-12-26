@@ -1249,7 +1249,15 @@ pub fn run_init(
                         "next_action": "doctor",
                         "next_action_detail": format!(
                             "pre-flight it: {}",
-                            init_next_command(target, name, doctor_command)
+                            // ADR-492: the caller stated --json,
+                            // so the prescribed next command
+                            // keeps the JSON shape instead of
+                            // dropping the chain into prose.
+                            init_next_command(
+                                target,
+                                name,
+                                &format!("{doctor_command} --json"),
+                            )
                         ),
                     })
                 );

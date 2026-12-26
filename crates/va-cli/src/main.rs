@@ -1981,6 +1981,32 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
     let ws = Workspace::load(root);
 
     if json {
+        // ADR-492: status --json states one exact next_action
+        // like every other agent surface; a stranger following
+        // the chain never guesses from suggested_phrase alone.
+        let (next_action, next_action_detail) = if ws.violation.is_some() {
+            (
+                "inspect",
+                "the ticket contract is violated; fix .ai/active_task.md as contract_violation names, then re-run `vibe-assembly status --json`"
+                    .to_string(),
+            )
+        } else if ws.active_task.has_work() {
+            (
+                "resume",
+                format!(
+                    "work is scoped: {} (resume at step {:?} of {}), or run it with `vibe-assembly run --offline-mock` for the deterministic smoke run",
+                    ws.suggested_phrase().unwrap_or("resume the active ticket"),
+                    ws.active_task.resume_step(),
+                    ws.active_task.steps_total()
+                ),
+            )
+        } else {
+            (
+                "run_task",
+                "no ticket is scoped: `vibe-assembly run --offline-mock` is the deterministic first success that needs no Router, or scope a task and run it live once a Router answers (`vibe-assembly doctor --json` states which)"
+                    .to_string(),
+            )
+        };
         let payload = serde_json::json!({
             "root": ws.root,
             "wave_name": ws.active_task.wave_name,
@@ -1991,6 +2017,8 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
             "suggested_phrase": ws.suggested_phrase(),
             "task_lock": check_task_lock(root),
             "router_assignment": ws.router_assignment,
+            "next_action": next_action,
+            "next_action_detail": next_action_detail,
         });
         match serde_json::to_string_pretty(&payload) {
             Ok(s) => println!("{}", s),

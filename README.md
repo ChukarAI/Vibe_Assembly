@@ -1361,6 +1361,7 @@ produces them:
 | MCP error `data` | `fix_request`, `fix_arguments`, `inspect`, `list_tools`, `call_known_method`, `init_workspace` |
 | CLI/agent `--json` error document | `fix_arguments` (a stated argument or flag shape the caller can correct, including a stated `--root` that is not an existing directory, ADR-452/ADR-454), `inspect` (runtime state), `start_router_or_offline_mock`, `submit_step` |
 | `init --json` | `doctor`, `fix_arguments` (invalid name, unknown template, or missing `--templates-dir`), `inspect` |
+| `status --json` | `run_task`, `resume`, `inspect` (contract violation) |
 | `explore` | `orient`, `light_entry`, `raise_budget`, `inspect` |
 | `orient` | `expand`, `cut_slice`, `budget_exhausted` |
 | `prior-art` | `read_precedent`, `proceed`, `seed_archive`, `search_truncated_sources` |
