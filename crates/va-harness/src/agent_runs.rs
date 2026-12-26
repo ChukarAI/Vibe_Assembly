@@ -629,6 +629,40 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
     if record.task.trim().is_empty() {
         return Err("run record task is blank; a run states the task it ran; refusing".to_string());
     }
+    // ADR-525: a chat record states no write counters
+    // or touched files, as its mode must already be
+    // canonical (ADR-521). Chat is one read-only ask
+    // and never resumes, so its segment starts from a
+    // fresh base and its result carries the empty
+    // patches/verifications/judge_rejections counters
+    // and file list the writer stamps verbatim at
+    // finalize; a crafted chat record stating patches
+    // and a touched file validated clean and
+    // list/status/result certified a read-only ask as
+    // a run that wrote. The write modes state the
+    // same counters and files as before.
+    if record.mode == "chat" {
+        for (name, count) in [
+            ("patches", record.patches),
+            ("verifications", record.verifications),
+            ("judge_rejections", record.judge_rejections),
+        ] {
+            if count > 0 {
+                return Err(format!(
+                    "run record mode is `chat` but {name} is {count}; \
+                     a chat run is a read-only ask and states no write \
+                     counters; refusing"
+                ));
+            }
+        }
+        if !record.files_touched.is_empty() {
+            return Err(format!(
+                "run record mode is `chat` but files_touched states {}; \
+                 a chat run is a read-only ask and touches no files; refusing",
+                record.files_touched.join(", ")
+            ));
+        }
+    }
     // ADR-298: the terminal fields must agree with the
     // stored status the way the writer leaves them. Start
     // and resume clear finished_at/stop_reason/budget_kind/
@@ -4716,6 +4750,58 @@ mod tests {
         let mut r = base();
         r.task = "  fix the thing  ".to_string();
         assert!(validate_record_shape(&r).is_ok());
+    }
+
+    #[test]
+    fn chat_run_record_must_state_no_write_counters_or_files() {
+        // ADR-525: the mode-counter twin of ADR-521. The
+        // record now states a canonical mode, but a chat
+        // record beside counters no chat segment could
+        // leave was judged nowhere: a crafted record
+        // stating mode `chat` with patches, verifications,
+        // judge rejections, and a touched file validated
+        // clean, and list/status/result certified a
+        // read-only ask as a run that wrote. Chat is one
+        // read-only ask and never resumes, so its segment
+        // starts from a fresh base and its result carries
+        // the empty counters and file list the writer
+        // stamps verbatim at finalize; a stated write
+        // counter or touched file is a shape no writer
+        // leaves. The write modes state the same counters
+        // and files as before.
+        let base = || RunRecord::new("run-chat-shape", "task", "chat");
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        let mut r = base();
+        r.patches = 7;
+        cases.push((r, "patches"));
+        let mut r = base();
+        r.verifications = 3;
+        cases.push((r, "verifications"));
+        let mut r = base();
+        r.judge_rejections = 2;
+        cases.push((r, "judge_rejections"));
+        let mut r = base();
+        r.files_touched = vec!["src/lib.rs".to_string()];
+        cases.push((r, "files_touched"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-chat-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: a stated chat record with its empty
+        // counters, and every write mode stating the
+        // counters and files a segment there can leave.
+        assert!(validate_record_shape(&base()).is_ok());
+        for mode in ["code", "web", "debug"] {
+            let mut r = RunRecord::new("run-chat-shape", "task", mode);
+            r.patches = 7;
+            r.verifications = 3;
+            r.judge_rejections = 2;
+            r.files_touched = vec!["src/lib.rs".to_string()];
+            assert!(validate_record_shape(&r).is_ok(), "{mode}");
+        }
     }
 
     #[test]
