@@ -479,3 +479,57 @@ fn empty_fork_reason_and_compaction_summary_refuse() {
     s.fork(n1, "why").unwrap();
     assert_eq!(s.len(), 3);
 }
+
+#[test]
+fn checkpoint_stating_empty_fork_reason_or_compaction_summary_refuses() {
+    // ADR-512: commit refuses an empty fork reason and an
+    // empty compaction summary (ADR-350), but the checkpoint
+    // loader's shape census never judged either, so a
+    // hand-edited checkpoint with coherent hashes stating a
+    // branch with no cause, or a compaction replacing its
+    // range with nothing, loaded clean and the context
+    // surface collapsed the range to an empty summary.
+    use va_harness::session::{fnv1a64, hash_str};
+    let root_content = hash_str("prompt\u{1f}[]user\u{1e}build it");
+    let root = format!(
+        "{{\"id\":1,\"parents\":[],\"kind\":{{\"type\":\"prompt\",\"role\":\"user\",\"text\":\"build it\"}},\"content_hash\":{root_content},\"state_hash\":{root_content}}}"
+    );
+    let state = |content: u64, parent_state: u64| {
+        let mut acc = fnv1a64(&content.to_le_bytes());
+        acc ^= parent_state;
+        acc.wrapping_mul(0x100_0000_01b3)
+    };
+    for reason in ["", "  "] {
+        let content = hash_str(&format!("fork\u{1f}[1]{reason}"));
+        let fork = format!(
+            "{{\"id\":2,\"parents\":[1],\"kind\":{{\"type\":\"fork\",\"reason\":\"{reason}\"}},\"content_hash\":{content},\"state_hash\":{}}}",
+            state(content, root_content)
+        );
+        let error = Session::from_jsonl(&format!("{root}\n{fork}\n")).unwrap_err();
+        assert!(
+            error.to_string().contains("fork") && error.to_string().contains("reason"),
+            "empty fork reason {reason:?} must refuse naming it: {error}"
+        );
+    }
+    let thought_content = hash_str("thought\u{1f}[1]thinking");
+    let thought_state = state(thought_content, root_content);
+    let thought = format!(
+        "{{\"id\":2,\"parents\":[1],\"kind\":{{\"type\":\"thought\",\"text\":\"thinking\"}},\"content_hash\":{thought_content},\"state_hash\":{thought_state}}}"
+    );
+    for summary in ["", "  "] {
+        let content = hash_str(&format!("compacted\u{1f}[2]1..2\u{1e}{summary}"));
+        let compacted = format!(
+            "{{\"id\":3,\"parents\":[2],\"kind\":{{\"type\":\"compacted\",\"start\":1,\"end\":2,\"summary\":\"{summary}\"}},\"content_hash\":{content},\"state_hash\":{}}}",
+            state(content, thought_state)
+        );
+        let error = Session::from_jsonl(&format!("{root}\n{thought}\n{compacted}\n")).unwrap_err();
+        assert!(
+            error.to_string().contains("compacted") && error.to_string().contains("summary"),
+            "empty compaction summary {summary:?} must refuse naming it: {error}"
+        );
+    }
+    // Survivors: stated reason and summary bind as before.
+    let mut s = seeded();
+    s.fork(1, "why").unwrap();
+    assert!(Session::from_jsonl(&s.to_jsonl()).is_ok());
+}

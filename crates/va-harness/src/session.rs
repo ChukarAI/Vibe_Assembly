@@ -1067,6 +1067,20 @@ impl Session {
                 }
             }
             match &node.kind {
+                // ADR-512: commit refuses an empty fork
+                // reason or compaction summary (ADR-350);
+                // the loader judged every other commit
+                // shape but never these two, so a
+                // hand-edited checkpoint with coherent
+                // hashes stating a branch with no cause,
+                // or a compaction replacing its range with
+                // nothing, loaded clean.
+                NodeKind::Fork { reason } if reason.trim().is_empty() => {
+                    return Err(shape_refuse(format!(
+                        "fork node {} states an empty reason; a fork marker states why the branch forks; refusing",
+                        node.id
+                    )));
+                }
                 NodeKind::Fork { .. } if node.parents.len() != 1 => {
                     return Err(shape_refuse(format!(
                         "fork node {} states {} parents; a fork marker branches from one node; refusing",
@@ -1093,6 +1107,12 @@ impl Session {
                 NodeKind::Patch { path, .. } if path.trim().is_empty() => {
                     return Err(shape_refuse(format!(
                         "patch node {} states no path; refusing",
+                        node.id
+                    )));
+                }
+                NodeKind::Compacted { summary, .. } if summary.trim().is_empty() => {
+                    return Err(shape_refuse(format!(
+                        "compacted node {} states an empty summary; the summary replaces its range, state what it held; refusing",
                         node.id
                     )));
                 }
