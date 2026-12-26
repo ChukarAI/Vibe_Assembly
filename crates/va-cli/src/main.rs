@@ -1996,6 +1996,11 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
             // for it would leave the stated blocker in place.
             let detail = if violation.starts_with("Ambiguous current_state.md") {
                 "the workspace state is ambiguous; fix .ai/current_state.md as contract_violation names, then re-run `vibe-assembly status --json`"
+            } else if violation.contains("agent_roles.json") {
+                // ADR-507: the stated role map names its own
+                // file; sending the operator to active_task.md
+                // would leave the garbage map in place.
+                "the stated role map cannot bind; fix .ai/agent_roles.json as contract_violation names, then re-run `vibe-assembly status --json`"
             } else {
                 "the ticket contract is violated; fix .ai/active_task.md as contract_violation names, then re-run `vibe-assembly status --json`"
             };
@@ -2093,9 +2098,15 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
     if let Some(violation) = &ws.violation {
         println!();
         println!(" {}⛔ CONTRACT VIOLATION{} - {}", p.red, p.reset, violation);
+        // ADR-507: a role-map violation names its own file.
+        let fix_file = if violation.contains("agent_roles.json") {
+            ".ai/agent_roles.json"
+        } else {
+            ".ai/active_task.md"
+        };
         println!(
-            " {}Return to 👑 Boss and fix .ai/active_task.md.{}",
-            p.dim, p.reset
+            " {}Return to 👑 Boss and fix {}.{}",
+            p.dim, fix_file, p.reset
         );
         println!();
         return ExitCode::from(2);
@@ -2282,6 +2293,23 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // ADR-507: a stated role map that cannot bind refuses
+    // here too, before any live assignment certifies an
+    // allocation beside it; `models` already refused a
+    // garbage combo and knowledge table while silently
+    // ignoring the role map both doctors fail.
+    if let Err(e) = va_core::agent_roles::load_agent_roles(root) {
+        let error = format!("{e}; edit .ai/agent_roles.json or delete it to use defaults");
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"status": "error", "error": error, "next_action": "inspect", "next_action_detail": error})
+            );
+        } else {
+            eprintln!("❌ {error}");
+        }
+        return ExitCode::from(1);
+    }
     if let Some(live) = fetch_live_assignment(
         &endpoint.host,
         endpoint.port,

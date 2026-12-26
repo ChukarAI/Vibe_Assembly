@@ -4059,6 +4059,93 @@ fn status_json_states_blockers_instead_of_answering_run_task_over_them() {
 }
 
 #[test]
+fn models_and_status_refuse_garbage_role_map_instead_of_certifying_defaults() {
+    // ADR-507 hostile hunt: `models` refused a garbage
+    // combo and knowledge table (ADR-192) and both doctors
+    // and `up` fail a garbage .ai/agent_roles.json
+    // (ADR-379/ADR-502), but `models` and `status` silently
+    // ignored the stated role map and certified the
+    // default allocation and a run_task verdict beside it,
+    // while the README model-files sentence claimed
+    // `models` refuses the stated files. An absent or valid
+    // role map stays a pass; a stated map that cannot bind
+    // refuses both surfaces by name.
+    let base = std::env::temp_dir().join(format!("va-role-map-refusal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let roles_path = base.join(".ai/agent_roles.json");
+
+    // Survivor: no role map stated.
+    let (code, stdout, stderr) = run_cli_env(&base, &["models", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let (code, stdout, stderr) = run_cli_env(&base, &["status", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // A garbage stated role map refuses models and status
+    // by name, human and JSON.
+    std::fs::write(&roles_path, "garbage{").unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["models"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stderr.contains("agent_roles.json"), "{stdout} {stderr}");
+    let (code, stdout, stderr) = run_cli_env(&base, &["models", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["next_action"], "inspect", "{stdout}");
+    assert!(
+        doc["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("agent_roles.json")),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli_env(&base, &["status"], &[]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.contains("agent_roles.json"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_env(&base, &["status", "--json"], &[]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        doc["contract_violation"]
+            .as_str()
+            .is_some_and(|v| v.contains("agent_roles.json")),
+        "{stdout}"
+    );
+    assert_eq!(doc["next_action"], "inspect", "{stdout}");
+    assert!(
+        doc["next_action_detail"]
+            .as_str()
+            .is_some_and(|d| d.contains(".ai/agent_roles.json")),
+        "{stdout}"
+    );
+    std::fs::remove_file(&roles_path).unwrap();
+
+    // A role map stated where no loader binds it refuses
+    // the same way instead of reading as defaults.
+    std::fs::write(base.join("agent_roles.json"), "garbage{").unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["models", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("agent_roles.json"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_env(&base, &["status", "--json"], &[]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.contains("agent_roles.json"), "{stdout}");
+    std::fs::remove_file(base.join("agent_roles.json")).unwrap();
+
+    // Survivor: a valid stated role map binds.
+    std::fs::write(
+        &roles_path,
+        "{\"version\":3,\"roles\":{\"boss\":{\"model\":\"gpt-5\"}}}",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["models", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let (code, stdout, stderr) = run_cli_env(&base, &["status", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn doctors_fail_misplaced_session_trajectory_instead_of_certifying_it() {
     // ADR-484 hostile hunt: a session trajectory stated
     // where no loader binds it refused on the checked

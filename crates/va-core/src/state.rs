@@ -536,7 +536,17 @@ impl Workspace {
                 }
             })
             .or_else(|| state_singleton_ambiguity(&state_file))
-            .or_else(|| validate_contract(&active_task));
+            .or_else(|| validate_contract(&active_task))
+            // ADR-507: a stated role map that cannot bind is
+            // a violation too; status certified a run_task
+            // verdict over defaults beside a garbage
+            // .ai/agent_roles.json both doctors and `up`
+            // fail, because the load never judged it.
+            .or_else(|| {
+                crate::agent_roles::load_agent_roles(root)
+                    .err()
+                    .map(|e| format!("{e}; edit .ai/agent_roles.json or delete it to use defaults"))
+            });
 
         // Progress is a git-log-shaped list; keep only the historical lines
         // and drop the section scaffolding.
