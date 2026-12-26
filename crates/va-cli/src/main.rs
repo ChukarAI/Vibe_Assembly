@@ -446,7 +446,9 @@ enum Command {
     /// and a recorded incident store that cannot state
     /// itself coherently refuses by name instead of
     /// precedent read from dropped stated lines
-    /// (ADR-434).
+    /// (ADR-434). Workspace-bound: outside a workspace
+    /// it refuses with next_action init_workspace and
+    /// creates nothing (ADR-486).
     PriorArt {
         /// The idea or wave to check (non-empty, at most 4096
         /// bytes; name its own words)
@@ -464,7 +466,9 @@ enum Command {
     /// signature or field, a stated line no reader
     /// binds, an impossible date) refuses by name on
     /// load, list, record, and prior-art instead of
-    /// dropping stated lines (ADR-434).
+    /// dropping stated lines (ADR-434). Workspace-bound:
+    /// outside a workspace it refuses with next_action
+    /// init_workspace and creates nothing (ADR-486).
     IncidentRecord {
         /// Stable short name, unique in the store
         #[arg(long)]
@@ -486,6 +490,8 @@ enum Command {
         json: bool,
     },
     /// List recorded incidents (ADR-427), newest first.
+    /// Workspace-bound: outside a workspace it refuses
+    /// with next_action init_workspace (ADR-486).
     IncidentList {
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -502,6 +508,9 @@ enum Command {
     /// (ADR-433), as does an incident store or lesson
     /// file that cannot state itself coherently instead
     /// of recording or certifying no drift (ADR-440).
+    /// Workspace-bound: outside a workspace it refuses
+    /// with next_action init_workspace and creates
+    /// nothing, --record included (ADR-486).
     ArchiveBaseline {
         /// Record the current archive as the baseline
         #[arg(long)]
@@ -1215,6 +1224,23 @@ fn resolve_under_root(root: Option<&Path>, path: &Path) -> PathBuf {
     va_core::state::resolve_under_stated_root(root, path)
 }
 
+/// ADR-486: the archive commands are workspace-bound on
+/// every surface. The human CLI sat them in the
+/// no-workspace bucket beside repomap and orient, so
+/// outside a workspace `incident-record` and
+/// `archive-baseline --record` created a partial `.ai/`
+/// that then refused `init .`, and the read-only twins
+/// certified an empty archive in a directory that was
+/// never a workspace. The agent and MCP twins already
+/// refuse with next_action init_workspace and create
+/// nothing; this binds the human CLI to the same root.
+fn archive_workspace_root(start: &Path, json: bool) -> Result<PathBuf, ExitCode> {
+    match Workspace::discover(start) {
+        Some(root) => Ok(root),
+        None => Err(no_workspace_error(start, json)),
+    }
+}
+
 fn real_main() -> ExitCode {
     let cli = parse_cli();
     if let Some(code) = global_flag_refusal(&cli) {
@@ -1320,7 +1346,10 @@ fn real_main() -> ExitCode {
             return run_orient(&root, &request, cli.json || *json);
         }
         Some(Command::PriorArt { query, json }) => {
-            let root = Workspace::discover(&start).unwrap_or(start);
+            let root = match archive_workspace_root(&start, cli.json || *json) {
+                Ok(root) => root,
+                Err(code) => return code,
+            };
             return run_prior_art(&root, query, cli.json || *json);
         }
         Some(Command::IncidentRecord {
@@ -1331,7 +1360,10 @@ fn real_main() -> ExitCode {
             regression_guard,
             json,
         }) => {
-            let root = Workspace::discover(&start).unwrap_or(start);
+            let root = match archive_workspace_root(&start, cli.json || *json) {
+                Ok(root) => root,
+                Err(code) => return code,
+            };
             let entry = va_harness::incident::IncidentEntry {
                 date: va_harness::incident::today(),
                 signature: signature.clone(),
@@ -1370,7 +1402,10 @@ fn real_main() -> ExitCode {
         Some(Command::IncidentList { json }) => {
             // ADR-465: no stated argument can fail here, so a
             // store that cannot bind is inspect at exit 1.
-            let root = Workspace::discover(&start).unwrap_or(start);
+            let root = match archive_workspace_root(&start, cli.json || *json) {
+                Ok(root) => root,
+                Err(code) => return code,
+            };
             return match va_harness::incident::list_incidents(&root) {
                 Ok(doc) => {
                     va_agent::commands::print_incident_doc(&doc, cli.json || *json);
@@ -1383,7 +1418,10 @@ fn real_main() -> ExitCode {
             // ADR-465: the stated --record flag cannot fail,
             // so an archive that cannot bind is inspect at
             // exit 1, not fix_arguments.
-            let root = Workspace::discover(&start).unwrap_or(start);
+            let root = match archive_workspace_root(&start, cli.json || *json) {
+                Ok(root) => root,
+                Err(code) => return code,
+            };
             return match va_harness::prior_art::archive_baseline(&root, *record) {
                 Ok(doc) => {
                     va_agent::commands::print_archive_baseline_doc(&doc, cli.json || *json);

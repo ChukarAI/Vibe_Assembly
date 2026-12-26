@@ -1340,6 +1340,73 @@ fn archive_surface_argument_refusals_name_fix_arguments_not_inspect() {
 }
 
 #[test]
+fn archive_commands_outside_a_workspace_refuse_and_create_nothing() {
+    // ADR-486: the human CLI archive commands sat in the
+    // no-workspace bucket beside repomap and orient, while
+    // the agent and MCP twins are workspace-bound. Outside a
+    // workspace `incident-record` and `archive-baseline
+    // --record` created a partial `.ai/` holding only the
+    // incident store or baseline, after which `init .`
+    // refused over the existing `.ai/` and doctor failed the
+    // missing contract files: a first-touch trap with no
+    // exit but moving the directory aside by hand. The
+    // read-only twins certified an empty archive, zero
+    // incidents, and no baseline in a directory that was
+    // never a workspace. All four now refuse with
+    // next_action init_workspace and create nothing, as the
+    // agent and MCP surfaces already did.
+    let base = std::env::temp_dir().join(format!(
+        "va-archive-outside-workspace-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for args in [
+        vec!["prior-art", "--query", "quantum telescope", "--json"],
+        vec!["incident-list", "--json"],
+        vec!["archive-baseline", "--json"],
+        vec!["archive-baseline", "--record", "--json"],
+        vec![
+            "incident-record",
+            "--signature",
+            "sig",
+            "--symptom",
+            "s",
+            "--root-cause",
+            "r",
+            "--verified-fix",
+            "f",
+            "--regression-guard",
+            "g",
+            "--json",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(&args)
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run vibe-assembly");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stdout}");
+        assert_eq!(
+            json_of(&stdout)["next_action"],
+            "init_workspace",
+            "{args:?}: {stdout}"
+        );
+        assert!(
+            !base.join(".ai").exists(),
+            "{args:?} created a partial .ai/"
+        );
+    }
+    // The refusal leaves the directory initialisable: the
+    // prescribed next step binds.
+    let (ok, out, err) = run_cli(&base, &["init", "."]);
+    assert!(ok, "init . after refusal failed: {out} {err}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn help_and_version_refuse_stated_trailing_arguments_instead_of_dropping_them() {
     // ADR-455: clap answers --help and --version the moment it
     // reaches them and never validates what follows, so
