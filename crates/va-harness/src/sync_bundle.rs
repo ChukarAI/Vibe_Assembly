@@ -2680,6 +2680,7 @@ mod tests {
         append_message(&target, "chat-alpha", &message(ChatRole::User, "mine", 600)).unwrap();
         let mut local_run = RunRecord::new("run-alpha", "different task", "code");
         local_run.status = RunStatus::Error;
+        local_run.finished_at_ms = Some(local_run.started_at_ms);
         save_record(&target, &local_run).unwrap();
         std::fs::create_dir_all(target.join("src")).unwrap();
         std::fs::write(target.join("src/main.rs"), "fn other() {}\n").unwrap();

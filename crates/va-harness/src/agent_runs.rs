@@ -720,6 +720,40 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
         }
         _ => {}
     }
+    // ADR-514: the record's times must state one history,
+    // as plan records already must (ADR-300). The writer
+    // stamps created and started together, never moves
+    // started on resume, and sets finished_at_ms at every
+    // terminal write (finalize and cancel-finalize alike);
+    // a crafted terminal record with no finish validated
+    // clean and the savings meter dropped it silently,
+    // neither an entry nor an excluded count, and a record
+    // finished before it started stated a history no
+    // writer could have left. The heartbeat stays
+    // unjudged: it is liveness, not history.
+    if record.started_at_ms < record.created_at_ms {
+        return Err(format!(
+            "run record started_at_ms {} is before created_at_ms {}; \
+             a run starts when it is created or later; refusing",
+            record.started_at_ms, record.created_at_ms
+        ));
+    }
+    if record.status.is_terminal() && record.finished_at_ms.is_none() {
+        return Err(format!(
+            "run record is `{}` but carries no finished_at_ms; \
+             every terminal write stamps its finish; refusing",
+            record.status.as_str()
+        ));
+    }
+    if let Some(finished) = record.finished_at_ms {
+        if finished < record.started_at_ms {
+            return Err(format!(
+                "run record finished_at_ms {finished} is before started_at_ms {}; \
+                 a run finishes when it started or later; refusing",
+                record.started_at_ms
+            ));
+        }
+    }
     if record.files_touched.len() > RUN_RECORD_MAX_FILES_TOUCHED {
         return Err(format!(
             "run record lists {} touched files, over the {RUN_RECORD_MAX_FILES_TOUCHED} cap; refusing",
@@ -3881,6 +3915,7 @@ mod tests {
         failed.stop_reason = Some(StopReason::UpstreamUnavailable);
         failed.failure_category = Some(FailureCategory::Transport);
         failed.error = Some("upstream down".to_string());
+        failed.finished_at_ms = Some(failed.started_at_ms);
         save_record(&root, &failed).unwrap();
         let summary = summarize_run(&root, "run-cat-failed").unwrap();
         assert_eq!(summary.failure_category, Some(FailureCategory::Transport));
@@ -3910,7 +3945,7 @@ mod tests {
         let base = || RunRecord::new("run-shape", "task", "code");
         let mut cases: Vec<(RunRecord, &str)> = Vec::new();
         let mut r = base();
-        r.finished_at_ms = Some(1);
+        r.finished_at_ms = Some(r.created_at_ms);
         cases.push((r, "running"));
         let mut r = base();
         r.stop_reason = Some(StopReason::BudgetExhausted);
@@ -3927,34 +3962,34 @@ mod tests {
         cases.push((r, "interrupted"));
         let mut r = base();
         r.status = RunStatus::Ok;
-        r.finished_at_ms = Some(1);
+        r.finished_at_ms = Some(r.created_at_ms);
         r.error = Some("boom".to_string());
         cases.push((r, "ok"));
         let mut r = base();
         r.status = RunStatus::Ok;
-        r.finished_at_ms = Some(1);
+        r.finished_at_ms = Some(r.created_at_ms);
         r.stop_reason = Some(StopReason::BudgetExhausted);
         r.budget_kind = Some(BudgetKind::Cost);
         cases.push((r, "ok"));
         let mut r = base();
         r.status = RunStatus::Ok;
-        r.finished_at_ms = Some(1);
+        r.finished_at_ms = Some(r.created_at_ms);
         r.failure_category = Some(FailureCategory::Transport);
         cases.push((r, "ok"));
         let mut r = base();
         r.status = RunStatus::Error;
-        r.finished_at_ms = Some(1);
+        r.finished_at_ms = Some(r.created_at_ms);
         r.stop_reason = Some(StopReason::Complete);
         cases.push((r, "complete"));
         let mut r = base();
         r.status = RunStatus::Error;
-        r.finished_at_ms = Some(1);
+        r.finished_at_ms = Some(r.created_at_ms);
         r.stop_reason = Some(StopReason::Other);
         r.budget_kind = Some(BudgetKind::Steps);
         cases.push((r, "budget_kind"));
         let mut r = base();
         r.status = RunStatus::Cancelled;
-        r.finished_at_ms = Some(1);
+        r.finished_at_ms = Some(r.created_at_ms);
         r.budget_kind = Some(BudgetKind::Deadline);
         cases.push((r, "budget_kind"));
         for (record, needle) in &cases {
@@ -3977,13 +4012,13 @@ mod tests {
         assert!(validate_record_shape(&base()).is_ok());
         let mut r = base();
         r.status = RunStatus::Ok;
-        r.finished_at_ms = Some(1);
+        r.finished_at_ms = Some(r.created_at_ms);
         assert!(validate_record_shape(&r).is_ok());
         r.stop_reason = Some(StopReason::Complete);
         assert!(validate_record_shape(&r).is_ok());
         let mut r = base();
         r.status = RunStatus::Error;
-        r.finished_at_ms = Some(1);
+        r.finished_at_ms = Some(r.created_at_ms);
         r.error = Some("cost cap".to_string());
         r.stop_reason = Some(StopReason::BudgetExhausted);
         r.budget_kind = Some(BudgetKind::Cost);
@@ -3991,7 +4026,7 @@ mod tests {
         assert!(validate_record_shape(&r).is_ok());
         let mut r = base();
         r.status = RunStatus::Cancelled;
-        r.finished_at_ms = Some(1);
+        r.finished_at_ms = Some(r.created_at_ms);
         r.error = Some("cancelled by operator".to_string());
         r.error_kind = Some("cancelled".to_string());
         assert!(validate_record_shape(&r).is_ok());
@@ -4062,6 +4097,71 @@ mod tests {
         r.cost_state = CostState::Unknown;
         r.measured_cost_micros = None;
         r.unknown_cost_calls = None;
+        assert!(validate_record_shape(&r).is_ok());
+    }
+
+    #[test]
+    fn run_record_times_must_state_one_history() {
+        // ADR-514: plan records refuse a finish before their
+        // creation (ADR-300) and run records refuse terminal
+        // fields beside a running status (ADR-298), but the
+        // run record's own times were never judged: a crafted
+        // terminal record with no finished_at_ms validated
+        // clean and the savings meter dropped it silently
+        // (neither an entry nor an excluded count), and a
+        // record finished before it started stated a history
+        // no writer could have left. The writer stamps
+        // created and started together, never moves started,
+        // and sets finished_at_ms at every terminal write
+        // (finalize and cancel-finalize alike).
+        let base = || {
+            let mut r = RunRecord::new("run-time-shape", "task", "code");
+            r.created_at_ms = 2_000;
+            r.started_at_ms = 2_000;
+            r.last_heartbeat_ms = 2_000;
+            r
+        };
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        // Terminal with no finish time.
+        let mut r = base();
+        r.status = RunStatus::Ok;
+        cases.push((r, "finished_at_ms"));
+        let mut r = base();
+        r.status = RunStatus::Cancelled;
+        r.error = Some("cancelled by operator".to_string());
+        r.error_kind = Some("cancelled".to_string());
+        cases.push((r, "finished_at_ms"));
+        // Finished before it started.
+        let mut r = base();
+        r.status = RunStatus::Ok;
+        r.finished_at_ms = Some(1_999);
+        cases.push((r, "finished_at_ms"));
+        // Started before it was created.
+        let mut r = base();
+        r.started_at_ms = 1_999;
+        cases.push((r, "started_at_ms"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-time-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: fresh running, terminal finishing at or
+        // after its start, and the cancel-finalized shape.
+        assert!(validate_record_shape(&base()).is_ok());
+        let mut r = base();
+        r.status = RunStatus::Ok;
+        r.finished_at_ms = Some(2_000);
+        assert!(validate_record_shape(&r).is_ok());
+        r.finished_at_ms = Some(3_000);
+        r.stop_reason = Some(StopReason::Complete);
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.status = RunStatus::Cancelled;
+        r.finished_at_ms = Some(3_000);
+        r.error = Some("cancelled by operator".to_string());
+        r.error_kind = Some("cancelled".to_string());
         assert!(validate_record_shape(&r).is_ok());
     }
 
@@ -4381,6 +4481,7 @@ mod tests {
         let mut record = RunRecord::new("run-legacy", "do a thing", "code");
         record.status = RunStatus::Ok;
         record.files_touched = vec!["src/a.rs".to_string()];
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         // Inject unknown fields at the top level and nested.
         let path = record_path(&root, "run-legacy");
@@ -4656,6 +4757,7 @@ mod tests {
         record.status = RunStatus::Error;
         record.stop_reason = Some(StopReason::UpstreamUnavailable);
         record.patches = 2;
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         save_checkpoint_session(&root, "run-upstream", &checkpoint_session()).unwrap();
         let (reason, _, resumable, action, detail) = derive_run_next_action(&root, &record, now);
@@ -4679,6 +4781,7 @@ mod tests {
         // the patched work before any fresh run.
         let mut record = RunRecord::new("run-upstream-lost", "do a thing", "code");
         record.status = RunStatus::Error;
+        record.finished_at_ms = Some(record.started_at_ms);
         record.stop_reason = Some(StopReason::UpstreamUnavailable);
         record.patches = 1;
         save_record(&root, &record).unwrap();
@@ -4702,6 +4805,7 @@ mod tests {
         // after the preflight passes.
         let mut record = RunRecord::new("run-upstream-pre", "do a thing", "code");
         record.status = RunStatus::RouterUnreachable;
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         let (reason, _, resumable, action, detail) = derive_run_next_action(&root, &record, now);
         assert_eq!(reason, StopReason::UpstreamUnavailable);
@@ -4897,6 +5001,7 @@ mod tests {
             .insert("code".to_string(), "model-x".to_string());
         record.files_touched = vec!["src/a.rs".to_string(), "src/b.rs".to_string()];
         record.duration_ms = 1234;
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         append_event(
             &root,
@@ -4941,6 +5046,7 @@ mod tests {
         let root = temp_root("summary-baseline");
         let mut record = RunRecord::new("run-base", "do a thing", "code");
         record.status = RunStatus::Ok;
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         append_event(
             &root,
@@ -5003,6 +5109,7 @@ mod tests {
         let root = temp_root("summary-usage");
         let mut record = RunRecord::new("run-usage", "do a thing", "code");
         record.status = RunStatus::Ok;
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         for (role, system, user, completion, latency) in [
             ("boss", 100u64, 900u64, 50u64, 200u64),
@@ -5051,6 +5158,7 @@ mod tests {
         // events — unknown, and the line says so.
         let mut old = RunRecord::new("run-old-usage", "old", "code");
         old.status = RunStatus::Ok;
+        old.finished_at_ms = Some(old.started_at_ms);
         save_record(&root, &old).unwrap();
         let old_summary = summarize_run(&root, "run-old-usage").unwrap();
         assert_eq!(old_summary.model_calls, None);
@@ -5067,6 +5175,7 @@ mod tests {
         // recorded empty map is known zero, not unknown.
         let mut rec_only = RunRecord::new("run-rec-usage", "rec", "code");
         rec_only.status = RunStatus::Ok;
+        rec_only.finished_at_ms = Some(rec_only.started_at_ms);
         rec_only.usage_by_role = Some(BTreeMap::new());
         save_record(&root, &rec_only).unwrap();
         let rec_summary = summarize_run(&root, "run-rec-usage").unwrap();
@@ -5083,6 +5192,7 @@ mod tests {
         let root = temp_root("summary-receipts");
         let mut record = RunRecord::new("run-receipts", "do a thing", "code");
         record.status = RunStatus::Ok;
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         let receipt =
             |step: u32, outcome: &str, priced: u64, unknown: u64, measured: Option<u64>| {
@@ -5220,6 +5330,7 @@ mod tests {
         // The summary must state unknown — not $0.
         let mut old = RunRecord::new("run-pre-receipt", "old", "code");
         old.status = RunStatus::Ok;
+        old.finished_at_ms = Some(old.started_at_ms);
         old.cost_state = CostState::Unknown;
         old.measured_cost_micros = None;
         old.unknown_cost_calls = None;
@@ -5271,6 +5382,7 @@ mod tests {
         let root = temp_root("receipt-incoherence");
         let mut record = RunRecord::new("run-receipt-forge", "do a thing", "code");
         record.status = RunStatus::Ok;
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         let honest = SliceReceipt {
             step: 1,
@@ -5577,6 +5689,7 @@ mod tests {
         record.status = RunStatus::Error;
         record.error = Some("cost cap exceeded for role `code`".to_string());
         record.error_kind = Some("cost_cap_exceeded".to_string());
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         // A checkpoint exists, so this failed run genuinely is
         // resumable (ADR-040) and the open item may say so.
@@ -5612,6 +5725,7 @@ mod tests {
         record.status = RunStatus::Error;
         record.error = Some("cost cap exceeded for role `code`".to_string());
         record.error_kind = Some("cost_cap_exceeded".to_string());
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         let summary = summarize_run(&root, "run-fail").unwrap();
         // The status alone says resumable, but resume would refuse —
@@ -5656,6 +5770,7 @@ mod tests {
             session_head: Some(1),
             at_ms: 10,
         });
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         // The record lists a checkpoint, but the session file is gone
         // (deleted, or its best-effort write failed) — resume refuses,
@@ -5671,6 +5786,7 @@ mod tests {
         let mut record = RunRecord::new("run-fail", "do a thing", "code");
         record.status = RunStatus::Error;
         record.error = Some("boom".to_string());
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         save_checkpoint_session(&root, "run-fail", &checkpoint_session()).unwrap();
         let summary = summarize_run(&root, "run-fail").unwrap();
@@ -5690,6 +5806,7 @@ mod tests {
         record.status = RunStatus::Ok;
         record.duration_ms = 1234;
         record.resumes = 2;
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         append_event(
             &root,
@@ -5918,6 +6035,7 @@ mod tests {
         let mut record = RunRecord::new(run_id, "change things", "code");
         record.status = RunStatus::Ok;
         record.files_touched = files.iter().map(|f| f.to_string()).collect();
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(root, &record).unwrap();
     }
 
@@ -6131,6 +6249,9 @@ mod tests {
         let make = |id: &str, finished: u64, usage: Option<BTreeMap<String, RolePromptUsage>>| {
             let mut record = RunRecord::new(id, "task", "code");
             record.status = RunStatus::Ok;
+            record.created_at_ms = finished;
+            record.started_at_ms = finished;
+            record.last_heartbeat_ms = finished;
             record.finished_at_ms = Some(finished);
             record.usage_by_role = usage;
             save_record(&root, &record).unwrap();

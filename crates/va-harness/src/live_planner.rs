@@ -25988,6 +25988,9 @@ mod tests {
         // Seed the prior run that fixed this exact error.
         let mut prior = crate::agent_runs::RunRecord::new("run-prior", "Fix CLI", "code");
         prior.status = crate::agent_runs::RunStatus::Ok;
+        prior.created_at_ms = 1_700_000_000_000;
+        prior.started_at_ms = 1_700_000_000_000;
+        prior.last_heartbeat_ms = 1_700_000_000_000;
         prior.finished_at_ms = Some(1_700_000_000_000);
         crate::agent_runs::save_record(&root, &prior).unwrap();
         let core = crate::experience::failure_core(&invented_api_failure().detail);
@@ -32350,6 +32353,9 @@ mod tests {
             StopReason::RefusalExhausted => RunStatus::Refused,
             _ => RunStatus::Error,
         };
+        record.created_at_ms = finished_at_ms;
+        record.started_at_ms = finished_at_ms;
+        record.last_heartbeat_ms = finished_at_ms;
         record.finished_at_ms = Some(finished_at_ms);
         record.stop_reason = Some(stop_reason);
         record.patches = 2;

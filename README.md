@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1685 tests in the workspace (1683 passing locally; the 2
+**Current status:** 1686 tests in the workspace (1684 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -46,7 +46,7 @@ savings meter whose saved figure is an *estimate* under a named
 baseline method (context-transfer proxy: direct-Boss baseline estimated
 as measured Boss bytes + measured coder bytes; tokens at bytes/4),
 never presented as measured usage; runs without recorded usage are
-excluded and counted. A run record whose cost fields state two stories at once (measured beside unpriced calls, a partial cost with no measured floor, an unknown cost carrying a measured sum) refuses on load and save naming the state, as an incoherent slice receipt already does (ADR-513). If a coder seat runs the exact Boss model,
+excluded and counted. A run record whose cost fields state two stories at once (measured beside unpriced calls, a partial cost with no measured floor, an unknown cost carrying a measured sum) refuses on load and save naming the state, as an incoherent slice receipt already does (ADR-513). A run record whose times state no single history (started before created, terminal with no finish, finished before started) refuses the same way naming the field (ADR-514). If a coder seat runs the exact Boss model,
 doctor and the summary warn that saving is minimal for that seat.
 Deterministic offline A/B (ADR-437; same task and workspace per
 shape, measured bytes, pinned by test so this table cannot go stale
@@ -1534,7 +1534,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1685 tests (1683 passing locally; 2 pre-existing sandbox
+Current workspace: **1686 tests (1684 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

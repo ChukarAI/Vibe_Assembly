@@ -2604,6 +2604,9 @@ mod tests {
             StopReason::RefusalExhausted => RunStatus::Refused,
             _ => RunStatus::Error,
         };
+        record.created_at_ms = finished_at_ms;
+        record.started_at_ms = finished_at_ms;
+        record.last_heartbeat_ms = finished_at_ms;
         record.finished_at_ms = Some(finished_at_ms);
         record.stop_reason = Some(stop_reason);
         record

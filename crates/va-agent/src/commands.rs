@@ -5985,6 +5985,7 @@ mod tests {
         record.duration_ms = 1234;
         record.error = Some("cost cap exceeded for role `code`".to_string());
         record.error_kind = Some("cost_cap_exceeded".to_string());
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         {
             let mut session = Session::new();
@@ -6034,6 +6035,7 @@ mod tests {
         let root = temp_root("show-receipts");
         let mut record = RunRecord::new("run-show-receipts", "do a thing", "code");
         record.status = RunStatus::Error;
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         append_event(
             &root,
@@ -6199,6 +6201,7 @@ mod tests {
         let mut record = RunRecord::new("run-cli-diff", "change a", "code");
         record.status = RunStatus::Ok;
         record.files_touched = vec!["a.txt".to_string()];
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         let mut store = va_harness::agent_runs::SnapshotStore::load(&root, "run-cli-diff");
         assert!(store.record_first_touch(std::path::Path::new("a.txt"), "old\n"));
@@ -6240,6 +6243,7 @@ mod tests {
         let mut record = RunRecord::new("run-show3", "do a thing", "code");
         record.status = RunStatus::Error;
         record.error = Some("boom".to_string());
+        record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         let summary = summarize_run(&root, "run-show3").unwrap();
         let story = format_run_story(&record, &summary);
