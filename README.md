@@ -1211,6 +1211,19 @@ measured 22/52 and recall 22/26 before the stem (four tasks at
 confidence `none`) and precision 26/45 with recall 26/26 after; the
 corpus test pins those counts exactly. The original six tasks
 measured precision 9/36 before the ADR-423 matcher and 9/10 after.
+On a real-repo corpus (ADR-489: 19 tasks with known correct files
+over snapshots of this repo and three sibling repos in Rust and
+Python, 4000-byte step 0), file precision measured 11/83 and recall
+11/24 before, and precision 21/106 with recall 21/24 after: shown
+incident edges are capped at 3 per entry (omissions counted, never
+silent) so edges stop eating half the chunk, selection admits at
+most 2 entries per file before filling in rank order, test files
+rank after source of the same match class unless the query states
+a test token, a token matching the file path itself weighs double
+a symbol-segment hit, and a generic short symbol name mentioned by
+task words (`run`) no longer dominates ranking. Abbreviation
+synonyms (`authentication` for `auth.rs`, `protocol` for
+`proto.rs`) still miss; that limit is stated, not papered over.
 
 ```bash
 vibe-assembly-agent orient --query "how does routing work" --budget-bytes 20000 --json

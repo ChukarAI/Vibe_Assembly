@@ -872,8 +872,20 @@ pub const ORIENT_MAX_SEEN_IDS: usize = 10_000;
 pub const ORIENT_MAX_STEP: usize = 1_000;
 /// Incident edges shown per revealed entry, exact/resolved
 /// first. Past the cap the omission is counted in the
-/// document, never silent.
-pub const ORIENT_MAX_EDGES_PER_ENTRY: usize = 12;
+/// document, never silent. ADR-489 (wave 404) lowered the
+/// cap from 12 to 3 after the real-repo corpus measured
+/// shown edges eating about half the step budget (11 edges
+/// beside 5 entries on one 4000-byte step), starving the
+/// file/symbol map the budget was stated for; omitted
+/// incident edges stay counted in the document.
+pub const ORIENT_MAX_EDGES_PER_ENTRY: usize = 3;
+/// Entries per file admitted in the first selection pass
+/// (ADR-489, wave 404): the real-repo corpus measured whole
+/// chunks spent on many symbols of a few wrong files while
+/// the named file never revealed, so selection first admits
+/// at most this many entries per file in rank order, then a
+/// second pass fills the remaining chunk in rank order.
+pub const ORIENT_FIRST_PASS_PER_FILE: usize = 2;
 /// Query words that state the question, not the code
 /// (ADR-423, wave 338): filtered before matching so `how
 /// does routing work` seeds on `routing`, not on every
@@ -1112,6 +1124,52 @@ pub(crate) fn orient_stem(word: &str) -> String {
     stem
 }
 
+/// Whether a display path is a test file (ADR-489, wave
+/// 403): a `tests`/`test`/`__tests__` path segment, or a
+/// file name starting `test_`/`test-` or ending
+/// `_test`/`-test`/`.test`/`.spec` before its extension.
+/// The real-repo corpus measured test files crowding the
+/// source file a task named out of the step chunk, so test
+/// entries rank after source entries of the same match
+/// class unless the query itself states a test token.
+pub(crate) fn orient_is_test_file(display: &str) -> bool {
+    let mut segments = display.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segments.peek().is_some() {
+            if matches!(segment, "tests" | "test" | "__tests__") {
+                return true;
+            }
+        } else {
+            let stem = segment.rsplit_once('.').map_or(segment, |(stem, _)| stem);
+            if stem == "tests"
+                || stem == "test"
+                || stem.starts_with("test_")
+                || stem.starts_with("test-")
+                || stem.ends_with("_test")
+                || stem.ends_with("-test")
+                || stem.ends_with(".test")
+                || stem.ends_with(".spec")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a task-mentioned symbol name is distinctive
+/// enough to rank above every query match (ADR-489, wave
+/// 403): a name with a separator, a camelCase transition,
+/// or at least six characters. The real-repo corpus
+/// measured generic short names (`run`, `parse`) mentioned
+/// by ordinary task words filling the whole chunk ahead of
+/// the rare-token file the task named; a weak mention still
+/// counts as a query match and states reason
+/// `task_mentioned`, it just does not dominate ranking.
+pub(crate) fn orient_mentioned_strong(name: &str) -> bool {
+    name.len() >= 6 || name.contains('_') || name.chars().any(|ch| ch.is_uppercase())
+}
+
 fn undouble(stem: &mut String) {
     let bytes = stem.as_bytes();
     if bytes.len() >= 2
@@ -1247,6 +1305,8 @@ impl RepoMap {
             file_path: PathBuf,
             mentioned: bool,
             query_match: bool,
+            test_file: bool,
+            path_tokens: BTreeSet<String>,
             matched_tokens: BTreeSet<String>,
         }
         let mut ranked: Vec<Ranked> = Vec::new();
@@ -1304,6 +1364,8 @@ impl RepoMap {
                         file_path: path.clone(),
                         mentioned: false,
                         query_match: path_match,
+                        test_file: orient_is_test_file(&display),
+                        path_tokens: path_tokens.clone(),
                         matched_tokens: path_tokens.clone(),
                     });
                 }
@@ -1352,6 +1414,8 @@ impl RepoMap {
                         file_path: path.clone(),
                         mentioned,
                         query_match,
+                        test_file: orient_is_test_file(&display),
+                        path_tokens: path_tokens.clone(),
                         matched_tokens,
                     });
                 }
@@ -1387,7 +1451,18 @@ impl RepoMap {
                 .iter()
                 .map(|token| {
                     let df = token_df.get(token.as_str()).copied().unwrap_or(1) as f64;
-                    (1.0 + total_entries as f64 / df).ln()
+                    let idf = (1.0 + total_entries as f64 / df).ln();
+                    // ADR-489: a token matching the file path
+                    // itself (pairing.rs, receipt.rs) weighs
+                    // double a symbol-segment hit: the corpus
+                    // measured two common symbol tokens
+                    // outranking the one rare path token that
+                    // names the file the task is about.
+                    if item.path_tokens.contains(token) {
+                        idf * 2.0
+                    } else {
+                        idf
+                    }
                 })
                 .sum();
             item.entry.match_strength = rounded6(strength);
@@ -1440,10 +1515,14 @@ impl RepoMap {
                 item.entry.score = rounded6(score);
             }
         }
+        // ADR-489: test files rank after source of the same
+        // match class unless the query states a test token.
+        let query_wants_tests = query_tokens.contains("test");
         ranked.sort_by(|a, b| {
-            b.mentioned
-                .cmp(&a.mentioned)
+            (b.mentioned && orient_mentioned_strong(&b.entry.symbol))
+                .cmp(&(a.mentioned && orient_mentioned_strong(&a.entry.symbol)))
                 .then(b.query_match.cmp(&a.query_match))
+                .then((a.test_file && !query_wants_tests).cmp(&(b.test_file && !query_wants_tests)))
                 .then(b.entry.match_strength.total_cmp(&a.entry.match_strength))
                 .then(b.entry.score.total_cmp(&a.entry.score))
                 .then(b.entry.degree.cmp(&a.entry.degree))
@@ -1596,36 +1675,56 @@ impl RepoMap {
         let admit_graph_rank = !confident || !unseen_matched;
         let mut used = 0usize;
         let mut selected: Vec<usize> = Vec::new();
+        let mut selected_set: BTreeSet<usize> = BTreeSet::new();
+        let mut per_file_selected: BTreeMap<PathBuf, usize> = BTreeMap::new();
         let mut shown_edges: BTreeSet<usize> = BTreeSet::new();
-        for (index, item) in ranked.iter().enumerate() {
-            if seen_id_set.contains(item.entry.id.as_str())
-                || seen_file_set.contains(&item.file_path)
-            {
-                continue;
+        // ADR-489: two selection passes. Pass 0 admits at
+        // most ORIENT_FIRST_PASS_PER_FILE entries per file so
+        // one wrong file cannot spend the whole chunk on its
+        // symbols; pass 1 fills what remains in rank order.
+        for pass in 0..2 {
+            for (index, item) in ranked.iter().enumerate() {
+                if selected_set.contains(&index)
+                    || seen_id_set.contains(item.entry.id.as_str())
+                    || seen_file_set.contains(&item.file_path)
+                {
+                    continue;
+                }
+                if pass == 0
+                    && per_file_selected.get(&item.file_path).copied().unwrap_or(0)
+                        >= ORIENT_FIRST_PASS_PER_FILE
+                {
+                    continue;
+                }
+                if !admit_graph_rank && !item.mentioned && !item.query_match {
+                    continue;
+                }
+                let new_edges: Vec<usize> = incident[index]
+                    .iter()
+                    .copied()
+                    .filter(|edge| !shown_edges.contains(edge))
+                    .take(ORIENT_MAX_EDGES_PER_ENTRY)
+                    .collect();
+                let cost = entry_cost[index]
+                    + new_edges.iter().map(|edge| edge_cost[*edge]).sum::<usize>();
+                let limit = if selected.is_empty() {
+                    remaining_total
+                } else {
+                    step_bytes.min(remaining_total)
+                };
+                if used + cost > limit {
+                    continue; // a shorter later entry may still fit
+                }
+                used += cost;
+                shown_edges.extend(new_edges);
+                selected.push(index);
+                selected_set.insert(index);
+                *per_file_selected.entry(item.file_path.clone()).or_default() += 1;
             }
-            if !admit_graph_rank && !item.mentioned && !item.query_match {
-                continue;
-            }
-            let new_edges: Vec<usize> = incident[index]
-                .iter()
-                .copied()
-                .filter(|edge| !shown_edges.contains(edge))
-                .take(ORIENT_MAX_EDGES_PER_ENTRY)
-                .collect();
-            let cost =
-                entry_cost[index] + new_edges.iter().map(|edge| edge_cost[*edge]).sum::<usize>();
-            let limit = if selected.is_empty() {
-                remaining_total
-            } else {
-                step_bytes.min(remaining_total)
-            };
-            if used + cost > limit {
-                continue; // a shorter later entry may still fit
-            }
-            used += cost;
-            shown_edges.extend(new_edges);
-            selected.push(index);
         }
+        // Entries reveal in rank order regardless of the
+        // pass that admitted them.
+        selected.sort_unstable();
         let unseen_total = ranked
             .iter()
             .filter(|item| {
@@ -6162,6 +6261,68 @@ mod edge_tests {
         // before the stem measured precision 22/52 and
         // recall 22/26, four tasks at confidence `none`.
         assert_eq!((tp, fp, fn_), (26, 19, 0));
+    }
+
+    #[test]
+    fn orient_real_repo_corpus_losses_stay_fixed() {
+        // ADR-489, wave 404: the losses the real-repo corpus
+        // measured (19 tasks over Assembly, Router, Local,
+        // and Radar snapshots at a 4000-byte step: precision
+        // 11/83, recall 11/24 before). Generic short symbol
+        // names mentioned by task words (`run`) filled the
+        // chunk, test files crowded out source, shown edges
+        // ate about half the budget, and many symbols of a
+        // few wrong files spent it all. This fixture pins
+        // each fix deterministically; the corpus numbers
+        // themselves live in the ADR, not in this test.
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(
+            Path::new("src/receipt.rs"),
+            "pub fn render_receipt() {}\npub fn receipt_cost_label() {}\npub fn unknown_cost() {}\n",
+        );
+        for name in ["engine", "tournament", "desktop", "planner"] {
+            map.add_file(
+                Path::new(&format!("src/{name}.rs")),
+                "pub fn run() {}\npub fn run_step() {}\npub fn run_loop() {}\n",
+            );
+        }
+        map.add_file(
+            Path::new("tests/receipt_test.rs"),
+            "pub fn receipt_rendered_cost_unknown() {}\npub fn run() {}\n",
+        );
+        let doc = map
+            .orient(&orient_request(
+                "where are run receipts rendered with cost unknown",
+                4_000,
+            ))
+            .unwrap();
+        assert_eq!(
+            doc.files_revealed.first().map(String::as_str),
+            Some("src/receipt.rs"),
+            "rare path token must lead: {:?}",
+            doc.files_revealed
+        );
+        assert!(
+            doc.exact_edges.len() + doc.ambiguous_edges.len()
+                <= ORIENT_MAX_EDGES_PER_ENTRY * doc.entries.len(),
+            "edge cap binds: {doc:?}"
+        );
+        // A query stating tests admits test files first-class.
+        let doc = map
+            .orient(&orient_request("receipt test rendered", 4_000))
+            .unwrap();
+        assert!(
+            doc.files_revealed
+                .contains(&"tests/receipt_test.rs".to_string()),
+            "{:?}",
+            doc.files_revealed
+        );
+        assert!(orient_is_test_file("crates/x/src/driver/tests.rs"));
+        assert!(orient_is_test_file("tests/test_pipeline.py"));
+        assert!(!orient_is_test_file("src/contest.rs"));
+        assert!(!orient_mentioned_strong("run"));
+        assert!(orient_mentioned_strong("receipt"));
+        assert!(orient_mentioned_strong("run_step"));
     }
 
     #[test]
