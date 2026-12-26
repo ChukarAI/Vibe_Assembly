@@ -2193,6 +2193,45 @@ fn event_completion_totals_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-526: a `BudgetDowngrade` event states a trigger
+/// that could fire, as it must already name its role
+/// and both models and switch to a different one
+/// (ADR-522, ADR-524). The one writer
+/// (`maybe_budget_downgrade`, ADR-064) fires only for
+/// the code/debug roles — boss/judge/chat/agent are
+/// never downgraded — only on measured spend at or
+/// past 80% of a nonzero run-wide cap and below the
+/// cap itself, where `check_caps` refuses instead,
+/// and stamps basis `pricing` or `chain_order`, so
+/// any other role, spend, cap, or basis is a shape
+/// no writer leaves; a crafted log stating a boss
+/// downgrade at zero spend under a zero cap on an
+/// invented basis read clean, the digest counted and
+/// detailed it, and the sink persisted its to_model
+/// as the sticky fallback a resume seeds for a role
+/// the budget never downgrades. The exact 80%
+/// boundary and a spend one micro-dollar under the
+/// cap bind as before.
+fn event_downgrade_trigger_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::BudgetDowngrade {
+            role,
+            spent_micros,
+            cap_micros,
+            basis,
+            ..
+        } => {
+            matches!(role.as_str(), "code" | "debug")
+                && *cap_micros > 0
+                && *spent_micros > 0
+                && spent_micros < cap_micros
+                && u128::from(*spent_micros) * 5 >= u128::from(*cap_micros) * 4
+                && matches!(basis.as_str(), "pricing" | "chain_order")
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2218,6 +2257,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-523: never persist a Completion event whose
     // totals do not contain its cost.
     if !event_completion_totals_coherent(event) {
+        return;
+    }
+    // ADR-526: never persist a BudgetDowngrade event
+    // whose stated trigger could never fire.
+    if !event_downgrade_trigger_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2323,12 +2367,18 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // not contain its cost is corrupt the same
             // way, never summed as measured spend beside
             // totals stating less.
+            // ADR-526: a BudgetDowngrade event whose
+            // stated trigger could never fire is corrupt
+            // the same way, never counted as a budget
+            // switch or persisted as a sticky fallback
+            // for a role the budget never downgrades.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
                     && event_role_model_naming_coherent(&event)
                     && event_switch_moves_coherent(&event)
                     && event_completion_totals_coherent(&event)
+                    && event_downgrade_trigger_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -5862,6 +5912,94 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-switch-same-model").unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(skipped, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn budget_downgrade_event_must_state_a_trigger_that_could_fire() {
+        // ADR-526: the trigger-shape twin of ADR-522/524.
+        // The BudgetDowngrade naming and switch identity
+        // now refuse a blank role or model and a switch
+        // that never moved, but the trigger the event
+        // states was judged nowhere, so a crafted log
+        // stating a boss downgrade at zero spend under a
+        // zero cap on a basis no writer stamps read
+        // clean: the digest counted and detailed it, and
+        // the sink persisted its to_model as the sticky
+        // fallback a resume seeds for a role the budget
+        // never downgrades. The one writer fires only
+        // for code/debug, only on measured spend at or
+        // past 80% of a nonzero run-wide cap and below
+        // the cap itself, and stamps basis `pricing` or
+        // `chain_order` (ADR-064), so any other role,
+        // spend, cap, or basis is a shape no writer
+        // leaves. The exact 80% boundary and a spend one
+        // micro-dollar under the cap bind as before.
+        let root = temp_root("event-downgrade-trigger");
+        let downgrade = |role: &str, spent_micros: u64, cap_micros: u64, basis: &str| {
+            AgentEvent::new(
+                "run-downgrade-trigger",
+                1,
+                11,
+                AgentEventKind::BudgetDowngrade {
+                    role: role.to_string(),
+                    from_model: "model-x".to_string(),
+                    to_model: "model-y".to_string(),
+                    spent_micros,
+                    cap_micros,
+                    basis: basis.to_string(),
+                },
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: eleven triggers no
+        // writer could leave beside three stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            downgrade("boss", 800, 1_000, "pricing"),
+            downgrade("judge", 800, 1_000, "pricing"),
+            downgrade("chat", 800, 1_000, "chain_order"),
+            downgrade("coder", 800, 1_000, "pricing"),
+            downgrade("code", 0, 1_000, "pricing"),
+            downgrade("code", 800, 0, "pricing"),
+            downgrade("code", 799, 1_000, "pricing"),
+            downgrade("code", 1_000, 1_000, "pricing"),
+            downgrade("debug", 1_500, 1_000, "chain_order"),
+            downgrade("code", 800, 1_000, "banana"),
+            downgrade("code", 800, 1_000, " pricing"),
+            downgrade("code", 800, 1_000, "pricing"),
+            downgrade("debug", 999, 1_000, "chain_order"),
+            downgrade("debug", 4, 5, "pricing"),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-downgrade-trigger"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-downgrade-trigger").unwrap();
+        assert_eq!(events.len(), 3, "only the stated triggers bind");
+        assert_eq!(
+            skipped, 11,
+            "the impossible triggers are skipped and counted"
+        );
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-downgrade-trigger",
+            &downgrade("boss", 800, 1_000, "pricing"),
+        );
+        append_event(
+            &root,
+            "run-downgrade-trigger",
+            &downgrade("code", 100, 1_000, "pricing"),
+        );
+        let (events, skipped) = read_events(&root, "run-downgrade-trigger").unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(skipped, 11);
         let _ = std::fs::remove_dir_all(&root);
     }
 
