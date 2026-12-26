@@ -886,6 +886,16 @@ impl ExperienceStore {
         // the one repeatable field.
         let mut seen: Vec<&'static str> = Vec::new();
         let mut incoherent = false;
+        // ADR-487: a contiguous block of structured fields
+        // stated before any heading is one orphan lesson no
+        // reader binds, counted once as dropped instead of
+        // reading as an absent store; the header preamble
+        // prose states no lesson and stays unjudged.
+        let mut orphan_field_block = false;
+        // Past the entry cap the heading already counted
+        // its entry as dropped; its field lines belong to
+        // that count, never to a second orphan count.
+        let mut skipping_capped_entry = false;
         let finish = |current: &mut Option<ExperienceEntry>,
                       seen: &mut Vec<&'static str>,
                       incoherent: &mut bool,
@@ -920,14 +930,17 @@ impl ExperienceStore {
                     &mut entries,
                     &mut dropped,
                 );
+                orphan_field_block = false;
                 if entries.len() >= EXPERIENCE_MAX_ENTRIES {
                     // Past the cap the entry is dropped, not
                     // stored; keep scanning so the checked
                     // load counts every stated entry it
                     // would not report (ADR-396).
                     dropped += 1;
+                    skipping_capped_entry = true;
                     continue;
                 }
+                skipping_capped_entry = false;
                 let (date, scope) = rest.split_once(" - ").unwrap_or((rest, ""));
                 let (language, domain) = scope.split_once(" / ").unwrap_or((scope, ""));
                 current = Some(ExperienceEntry {
@@ -942,10 +955,23 @@ impl ExperienceStore {
                 });
                 continue;
             }
+            let trimmed = line.trim();
             let Some(entry) = current.as_mut() else {
+                if skipping_capped_entry {
+                    continue;
+                }
+                if trimmed.starts_with("- **") {
+                    if !orphan_field_block {
+                        dropped += 1;
+                        orphan_field_block = true;
+                    }
+                } else {
+                    // Preamble prose (the store header) or a
+                    // blank line closes any orphan block.
+                    orphan_field_block = false;
+                }
                 continue;
             };
-            let trimmed = line.trim();
             let field = |name: &'static str,
                          value: &str,
                          seen: &mut Vec<&'static str>,
@@ -985,8 +1011,13 @@ impl ExperienceStore {
                 if let Some(v) = field("Rationale", v, &mut seen, &mut incoherent) {
                     entry.rationale = v;
                 }
-            } else if trimmed.starts_with("- **") {
-                // A structured field the writer never states.
+            } else if !trimmed.is_empty() {
+                // ADR-487: a structured field the writer
+                // never states, or any stray line inside the
+                // entry that no reader binds, drops the
+                // entry whole instead of reporting the
+                // lesson beside a stated line it ignored,
+                // the incident-store shape (ADR-434).
                 incoherent = true;
             }
         }
@@ -2246,6 +2277,78 @@ mod tests {
         std::fs::create_dir_all(ExperienceStore::path_for(&root)).unwrap();
         let error = ExperienceStore::load_checked(&root).unwrap_err();
         assert!(error.contains("EXPERIENCE.md"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checked_experience_load_refuses_orphan_fields_and_stray_entry_lines() {
+        // ADR-487: parse bound only lines inside a `### `
+        // entry, so a lesson stated as structured fields
+        // with no heading (the shape a hand edit or a
+        // truncated write leaves) dropped silently and the
+        // audit surfaces certified zero lessons, and a
+        // stray line inside an entry that no reader binds
+        // dropped beside a lesson reported whole. The
+        // incident store refuses both shapes (ADR-434);
+        // the checked experience load now refuses them as
+        // incoherent entries, while the header preamble
+        // and the lenient prompt-history load stay as
+        // they were.
+        let root = temp_root("experience-orphan");
+        std::fs::create_dir_all(root.join(".ai")).unwrap();
+        let honest = "# EXPERIENCE\n\nDurable lessons.\n\n\
+            ### 2026-12-22 - rust / workspace\n\
+            - **Signature:** `sig`\n- **Candidate:** invariant\n\
+            - **Lesson:** clone before moving\n- **Rationale:** evidence won\n";
+        std::fs::write(ExperienceStore::path_for(&root), honest).unwrap();
+        assert_eq!(
+            ExperienceStore::load_checked(&root)
+                .unwrap()
+                .entries()
+                .len(),
+            1
+        );
+        // Orphan structured fields alone: no heading, so no
+        // lesson binds, and zero is not a clean store.
+        std::fs::write(
+            ExperienceStore::path_for(&root),
+            "- **Signature:** `sig`\n- **Candidate:** invariant\n\
+             - **Lesson:** clone before moving\n- **Rationale:** evidence won\n",
+        )
+        .unwrap();
+        let error = ExperienceStore::load_checked(&root).unwrap_err();
+        assert!(error.contains("1 incoherent lesson entry"), "{error}");
+        assert!(ExperienceStore::load(&root).entries().is_empty());
+        // Orphan fields beside a coherent entry refuse the
+        // partial store instead of reporting the coherent
+        // remainder as the whole.
+        std::fs::write(
+            ExperienceStore::path_for(&root),
+            format!("- **Lesson:** orphan lesson\n\n{honest}"),
+        )
+        .unwrap();
+        let error = ExperienceStore::load_checked(&root).unwrap_err();
+        assert!(error.contains("1 incoherent lesson entry"), "{error}");
+        assert_eq!(ExperienceStore::load(&root).entries().len(), 1);
+        // A stray line inside an entry that no reader binds
+        // drops the entry whole on the checked load.
+        std::fs::write(
+            ExperienceStore::path_for(&root),
+            format!("{honest}stray note no reader binds\n"),
+        )
+        .unwrap();
+        let error = ExperienceStore::load_checked(&root).unwrap_err();
+        assert!(error.contains("1 incoherent lesson entry"), "{error}");
+        assert!(ExperienceStore::load(&root).entries().is_empty());
+        // The coherent store alone binds again.
+        std::fs::write(ExperienceStore::path_for(&root), honest).unwrap();
+        assert_eq!(
+            ExperienceStore::load_checked(&root)
+                .unwrap()
+                .entries()
+                .len(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

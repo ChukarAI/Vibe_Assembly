@@ -771,7 +771,7 @@ enum ComputerUseCommand {
 #[derive(Subcommand)]
 enum HarnessCommand {
     /// Show the six harness surfaces, active overlays, and EXPERIENCE.md lessons;
-    /// an overlay or experience file that cannot bind (wrong name, suffix, or folder) refuses instead of reporting pristine or zero lessons
+    /// an overlay or experience file that cannot bind (wrong name, suffix, or folder) refuses instead of reporting pristine or zero lessons, as does a lesson stated as orphan fields with no heading or an entry carrying a stray line no reader binds (ADR-487)
     Inspect {
         /// Task id whose overlays to load (default: base only)
         #[arg(long)]
