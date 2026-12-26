@@ -2098,6 +2098,34 @@ fn event_role_model_naming_coherent(event: &AgentEvent) -> bool {
         && models.iter().all(|model| !model.trim().is_empty())
 }
 
+/// ADR-523: a `Completion` event's cost trio states one
+/// history, as the record's per-role spend must not
+/// outspend its total (ADR-516). The planner seeds the
+/// run total from the base record's cost and the
+/// per-role spend from its `cost_by_role` (whose sum
+/// ADR-516 bounds by that cost) and adds each priced
+/// attempt to both, saturating alike, before stamping
+/// the event, so `cost_micros` never exceeds
+/// `role_total_cost_micros` and the role total never
+/// exceeds `total_cost_micros`. A crafted log stating
+/// a 900 micro-dollar completion inside role and run
+/// totals of zero read clean: the digest's receipt
+/// accumulator summed the 900 as measured spend while
+/// the replayed log certified the totals as $0. A
+/// priced-at-zero attempt and a resume-seeded total
+/// above this segment's role spend bind as before.
+fn event_completion_totals_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::Completion {
+            cost_micros,
+            total_cost_micros,
+            role_total_cost_micros,
+            ..
+        } => cost_micros <= role_total_cost_micros && role_total_cost_micros <= total_cost_micros,
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2113,6 +2141,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // or FallbackUsed/BudgetDowngrade event the loader
     // would skip as nameless.
     if !event_role_model_naming_coherent(event) {
+        return;
+    }
+    // ADR-523: never persist a Completion event whose
+    // totals do not contain its cost.
+    if !event_completion_totals_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2210,10 +2243,15 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // role or no model is corrupt the same way,
             // never aggregated into this run's usage, spend,
             // savings split, or sticky-switch detail.
+            // ADR-523: a Completion event whose totals do
+            // not contain its cost is corrupt the same
+            // way, never summed as measured spend beside
+            // totals stating less.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
                     && event_role_model_naming_coherent(&event)
+                    && event_completion_totals_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -5529,6 +5567,77 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-switch-name").unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(skipped, 8);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completion_event_totals_must_contain_their_cost() {
+        // ADR-523: the event twin of ADR-516. The record's
+        // per-role spend now refuses to outspend its
+        // total, but the Completion event's own cost trio
+        // (cost_micros, role_total_cost_micros,
+        // total_cost_micros) was judged by no boundary, so
+        // a crafted log stating a 900 micro-dollar coder
+        // completion inside a role total and a run total
+        // of zero read clean: the digest's receipt
+        // accumulator summed the 900 as measured spend
+        // while the replayed log certified the totals as
+        // $0, two cost stories at once. The planner seeds
+        // the run total from the base record's cost and
+        // the per-role spend from its cost_by_role (whose
+        // sum ADR-516 bounds by that cost) and adds each
+        // priced attempt to both before stamping the
+        // event, saturating alike, so cost never exceeds
+        // the role total and the role total never exceeds
+        // the run total; a priced-at-zero attempt and a
+        // resume-seeded total above this segment's role
+        // spend bind as before.
+        let root = temp_root("event-completion-totals");
+        let completion = |cost: u64, total: u64, role_total: u64| {
+            AgentEvent::new(
+                "run-completion-totals",
+                1,
+                10,
+                AgentEventKind::Completion {
+                    role: "code".to_string(),
+                    model: "model-x".to_string(),
+                    cost_micros: cost,
+                    total_cost_micros: total,
+                    role_total_cost_micros: role_total,
+                },
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: three incoherent
+        // trios beside four stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            completion(900, 0, 0),
+            completion(900, 900, 100),
+            completion(100, 500, 900),
+            completion(900, 900, 900),
+            completion(0, 0, 0),
+            completion(100, 5_000, 100),
+            completion(100, 5_000, 4_900),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-completion-totals"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-completion-totals").unwrap();
+        assert_eq!(events.len(), 4, "only the coherent trios bind");
+        assert_eq!(skipped, 3, "the incoherent trios are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-completion-totals", &completion(900, 0, 0));
+        append_event(&root, "run-completion-totals", &completion(100, 500, 900));
+        let (events, skipped) = read_events(&root, "run-completion-totals").unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(skipped, 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 
