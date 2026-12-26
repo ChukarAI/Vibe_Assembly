@@ -348,7 +348,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Output the hash-anchored repository symbol map
+    /// Output the hash-anchored repository symbol map (a
+    /// secret-denylisted file is never indexed or listed,
+    /// ADR-485; the skip is counted in the stale reason)
     Repomap {
         /// Maximum token budget for the map output (default
         /// 2048; text rendering only, refused beside --json)
@@ -364,7 +366,8 @@ enum Command {
         json: bool,
     },
     /// Output the dependency graph (import/call edges, ADR-082;
-    /// cycles + dead-code candidates, ADR-100)
+    /// cycles + dead-code candidates, ADR-100; a
+    /// secret-denylisted file is never indexed, ADR-485)
     Graph {
         /// Emit machine-readable JSON (nodes, edges, groups,
         /// dead_candidates, cycles)

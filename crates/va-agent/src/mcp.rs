@@ -700,7 +700,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_repomap",
-            "description": "Generate a compact, hash-anchored repository symbol map within a token budget. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Generate a compact, hash-anchored repository symbol map within a token budget. A secret-denylisted file is never indexed or listed (ADR-485); the skip is counted in the stale reason. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -2027,6 +2027,7 @@ struct SkipCounts {
     symlinks: usize,
     non_utf8: usize,
     past_depth: usize,
+    secret: usize,
 }
 
 impl SkipCounts {
@@ -2042,6 +2043,12 @@ impl SkipCounts {
             parts.push(format!(
                 "{} directorie(s) past depth {MAX_GRAPH_DEPTH} not walked",
                 self.past_depth
+            ));
+        }
+        if self.secret > 0 {
+            parts.push(format!(
+                "{} secret-denylisted path(s) not indexed (ADR-042)",
+                self.secret
             ));
         }
         if parts.is_empty() {
@@ -2117,6 +2124,27 @@ fn collect_indexable_into(
             continue;
         }
         let path = entry.path();
+        // ADR-485: the scan is a listing surface like blocks
+        // and patch, which refuse a secret-denylisted file as
+        // never listed; indexing one printed its signature
+        // lines (a stated const literal among them) through
+        // repomap, graph, and orient, and into model context.
+        // A denylisted directory is not walked at all. The
+        // skip is counted and stated, never named, so the map
+        // claims no completeness it does not have.
+        if let Ok(rel) = path.strip_prefix(root) {
+            if crate::is_secret_path(rel) {
+                // Only a path the scan could have indexed (a
+                // directory it would walk, an indexable source
+                // file) counts against completeness; a `.env`
+                // was never indexable, and counting it would
+                // mark every ordinary map incomplete.
+                if file_type.is_dir() || is_indexable_source(&path) {
+                    skips.secret += 1;
+                }
+                continue;
+            }
+        }
         if file_type.is_dir() {
             if file_name.starts_with('.') && file_name != ".ai" {
                 continue;
@@ -6367,6 +6395,58 @@ mod edge_tests {
         let graph = map.graph(&[]);
         assert_eq!(graph.generation, 3);
         assert!(graph.updated_at_ms > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_never_indexes_secret_denylisted_files() {
+        let root = std::env::temp_dir().join(format!(
+            "va-secret-graph-{}-{}",
+            std::process::id(),
+            graph_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn inside() {}\n").unwrap();
+        // The ADR-042 survivor shape: code that manages secrets
+        // is ordinary source and stays indexed.
+        std::fs::write(root.join("src/secrets_manager.rs"), "pub fn manage() {}\n").unwrap();
+        std::fs::write(
+            root.join("secret.rs"),
+            "pub const API_KEY: &str = \"supersecretvalue123\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("credentials.py"),
+            "TOKEN = \"supersecretvalue123\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("secrets/inner.rs"), "pub fn buried() {}\n").unwrap();
+        std::fs::write(root.join(".env"), "TOKEN=supersecretvalue123\n").unwrap();
+        let mut map = RepoMap::scan(&root);
+        let keys: Vec<String> = map
+            .files
+            .keys()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(keys, ["src/lib.rs", "src/secrets_manager.rs"], "{keys:?}");
+        assert!(map.find_symbols("API_KEY").is_empty());
+        assert!(map.find_symbols("buried").is_empty());
+        let rendered = format!("{:?}", map.files);
+        assert!(!rendered.contains("supersecretvalue123"), "{rendered}");
+        let stale = map.stale_reason.clone().unwrap_or_default();
+        assert!(stale.contains("3 secret-denylisted path(s)"), "{stale}");
+        // A secret file appearing later never enters on refresh.
+        std::fs::write(root.join("src/token.rs"), "pub fn ordinary() {}\n").unwrap();
+        std::fs::write(
+            root.join("api_secret.rs"),
+            "pub const K: &str = \"supersecretvalue123\";\n",
+        )
+        .unwrap();
+        map.refresh_incremental();
+        assert!(map.files.contains_key(Path::new("src/token.rs")));
+        assert!(!map.files.contains_key(Path::new("api_secret.rs")));
         let _ = std::fs::remove_dir_all(&root);
     }
 
