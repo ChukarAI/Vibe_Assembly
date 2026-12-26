@@ -754,6 +754,35 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
             ));
         }
     }
+    // ADR-515: the per-role usage must state the calls
+    // behind its bytes, as the cost trio and the record
+    // times now agree (ADR-513, ADR-514). The writer
+    // creates a role entry only as it counts the attempt
+    // (ADR-075), so a stated role states at least one
+    // call, and its slowest attempt never exceeds the
+    // summed latency (ADR-111); a crafted record stating
+    // zero calls beside megabytes of coder bytes validated
+    // clean and the savings meter certified the invented
+    // bytes as estimated savings. Unrecorded usage and
+    // recorded-empty usage bind as before.
+    if let Some(by_role) = &record.usage_by_role {
+        for (role, usage) in by_role {
+            if usage.calls == 0 {
+                return Err(format!(
+                    "run record usage_by_role states role `{role}` with 0 calls; \
+                     a stated role states the attempts behind its bytes; refusing"
+                ));
+            }
+            if usage.latency_ms_max > usage.latency_ms_total {
+                return Err(format!(
+                    "run record usage_by_role role `{role}` latency_ms_max {} \
+                     exceeds latency_ms_total {}; the slowest attempt is part \
+                     of the summed latency; refusing",
+                    usage.latency_ms_max, usage.latency_ms_total
+                ));
+            }
+        }
+    }
     if record.files_touched.len() > RUN_RECORD_MAX_FILES_TOUCHED {
         return Err(format!(
             "run record lists {} touched files, over the {RUN_RECORD_MAX_FILES_TOUCHED} cap; refusing",
@@ -4162,6 +4191,72 @@ mod tests {
         r.finished_at_ms = Some(3_000);
         r.error = Some("cancelled by operator".to_string());
         r.error_kind = Some("cancelled".to_string());
+        assert!(validate_record_shape(&r).is_ok());
+    }
+
+    #[test]
+    fn run_record_usage_must_state_calls_behind_its_bytes() {
+        // ADR-515: the cost trio and the record times now
+        // agree (ADR-513, ADR-514), but the per-role usage
+        // the savings meter aggregates was never judged: a
+        // crafted record stating zero calls beside megabytes
+        // of coder bytes validated clean and the meter
+        // certified the invented bytes as estimated savings.
+        // The writer creates a role entry only as it counts
+        // the attempt (ADR-075), so every stated role states
+        // at least one call, and its slowest attempt never
+        // exceeds the summed latency (ADR-111).
+        let usage = |calls: u64, system: u64, completion: u64, total: u64, max: u64| {
+            let mut map = BTreeMap::new();
+            map.insert(
+                "code".to_string(),
+                RolePromptUsage {
+                    calls,
+                    system_bytes: system,
+                    user_bytes: 0,
+                    completion_bytes: completion,
+                    latency_ms_total: total,
+                    latency_ms_max: max,
+                },
+            );
+            map
+        };
+        let base = || RunRecord::new("run-usage-shape", "task", "code");
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        // Bytes with no call behind them.
+        let mut r = base();
+        r.usage_by_role = Some(usage(0, 1_000_000, 0, 0, 0));
+        cases.push((r, "code"));
+        let mut r = base();
+        r.usage_by_role = Some(usage(0, 0, 500, 0, 0));
+        cases.push((r, "code"));
+        // A stated role that never called at all.
+        let mut r = base();
+        r.usage_by_role = Some(usage(0, 0, 0, 0, 0));
+        cases.push((r, "code"));
+        // Slowest attempt slower than every attempt summed.
+        let mut r = base();
+        r.usage_by_role = Some(usage(2, 100, 10, 50, 80));
+        cases.push((r, "latency"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-usage-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: unrecorded usage, recorded-empty usage
+        // (provably no wire attempt), coherent usage, and
+        // pre-ADR-111 usage with latency unrecorded.
+        assert!(validate_record_shape(&base()).is_ok());
+        let mut r = base();
+        r.usage_by_role = Some(BTreeMap::new());
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.usage_by_role = Some(usage(2, 100, 10, 80, 50));
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.usage_by_role = Some(usage(1, 100, 10, 0, 0));
         assert!(validate_record_shape(&r).is_ok());
     }
 
