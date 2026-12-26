@@ -3876,6 +3876,97 @@ fn agent_doctor_and_up_fail_violated_ticket_contract_instead_of_certifying_it() 
 }
 
 #[test]
+fn up_fails_duplicate_current_state_singletons_and_misplaced_trajectory() {
+    // ADR-505 hostile hunt: `up` judged the ticket
+    // contract (ADR-503) and every stated model file
+    // (ADR-502) but not the two stated-state censuses both
+    // doctors judge beside them: a current_state.md
+    // stating Blockers twice (ADR-499) and a session
+    // trajectory stated where no loader binds it
+    // (ADR-484) each answered `up --json` ready at exit 0
+    // with next_action start_router_or_offline_mock while
+    // status exited 2 on the singleton ambiguity and both
+    // doctors failed each shape by name. Seeded state and
+    // an absent trajectory stay ready; each stated shape
+    // that cannot bind fails `up` by name.
+    let base = std::env::temp_dir().join(format!("va-up-stated-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let state_path = base.join(".ai/current_state.md");
+    let pristine = std::fs::read_to_string(&state_path).unwrap();
+
+    // Survivor: seeded singletons, no trajectory stated.
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(doc.get("current_state_singletons").is_none(), "{stdout}");
+    assert!(doc.get("stated_session_trajectory").is_none(), "{stdout}");
+
+    // A second stated Blockers fails `up` by name.
+    std::fs::write(
+        &state_path,
+        format!("{pristine}- **Blockers:** second stated blocker.\n"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        doc["next_action"], "fix_current_state_singletons",
+        "{stdout}"
+    );
+    assert_eq!(
+        doc["current_state_singletons"]["status"], "invalid_configuration",
+        "{stdout}"
+    );
+    assert!(
+        doc["current_state_singletons"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("`Blockers` stated 2 times")),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli_env(&base, &["up"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("NOT READY"), "{stdout}");
+    assert!(stdout.contains("Blockers"), "{stdout}");
+    std::fs::write(&state_path, &pristine).unwrap();
+
+    // A trajectory stated where no loader binds it fails
+    // the same way.
+    std::fs::write(base.join(".ai/session.json"), "{}\n").unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["next_action"], "fix_session_trajectory", "{stdout}");
+    assert_eq!(
+        doc["stated_session_trajectory"]["status"], "invalid_configuration",
+        "{stdout}"
+    );
+    assert!(
+        doc["stated_session_trajectory"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains(".ai/session.json")),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli_env(&base, &["up"], &[]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("NOT READY"), "{stdout}");
+    assert!(stdout.contains(".ai/session.json"), "{stdout}");
+    std::fs::remove_file(base.join(".ai/session.json")).unwrap();
+
+    // Survivor again once every stated shape binds.
+    let (code, stdout, stderr) = run_cli_env(&base, &["up", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(doc.get("current_state_singletons").is_none(), "{stdout}");
+    assert!(doc.get("stated_session_trajectory").is_none(), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn doctors_fail_misplaced_session_trajectory_instead_of_certifying_it() {
     // ADR-484 hostile hunt: a session trajectory stated
     // where no loader binds it refused on the checked

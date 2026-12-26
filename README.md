@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1676 tests in the workspace (1674 passing locally; the 2
+**Current status:** 1677 tests in the workspace (1675 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -626,8 +626,13 @@ case-variant, hyphen, backup, or `.json` name, cannot bind where it
 sits: the checked session surfaces refuse naming the stated file
 instead of reading an empty session beside it (ADR-482), both
 doctors fail it naming the stated file instead of certifying the
-workspace healthy beside it, and no persist plants a canonical file
-next to it.
+workspace healthy beside it, `up` fails it the same way
+(`fix_session_trajectory`, ADR-505), and no persist plants a
+canonical file next to it. A current-state singleton (Blockers,
+Active Milestone) stated more than once in `.ai/current_state.md`
+fails `up` the same way (`fix_current_state_singletons`, ADR-505)
+instead of certifying readiness over stated state status and both
+doctors refuse.
 A core contract file stated at the workspace root, or under a hyphen,
 case-variant, or backup name inside `.ai/`, cannot bind where it sits:
 status states it as a violation and both doctors and `up` fail naming
@@ -1181,10 +1186,10 @@ cannot bind, which fails naming the stated file; both doctors and up
 judge it),
 `stated_session_trajectory` (only when a stated session trajectory
 cannot bind where it sits, which fails naming the stated file; both
-doctors judge it),
+doctors and up judge it),
 `current_state_singletons` (only when .ai/current_state.md states
 Blockers or Active Milestone more than once, which fails naming
-the field; both doctors judge it and status reports it as a
+the field; both doctors and up judge it and status reports it as a
 contract violation),
 `ticket_contract_consistent` (only when .ai/active_task.md is
 missing beside a stated .ai/ or its ticket contract is violated,
@@ -1396,7 +1401,7 @@ produces them:
 | --- | --- |
 | run result, `runs` rows, `status`, run summary | `resume`, `resume_with_different_model`, `fix_task_then_resume`, `raise_budget_then_resume`, `inspect`, `none_complete` |
 | `doctor` | `init_workspace`, `inspect`, `fix_doctor_check`, `fix_doctor_probe`, `doctor_probe`, `run_task` |
-| `up` | `none_live`, `fix_router_endpoint`, `fix_core_contract_files`, `fix_ticket_contract`, `fix_model_files`, `fix_per_mode_model_files`, `fix_prompt_registries`, `fix_run_configuration`, `fix_local_offer_record`, `fix_local_configuration`, `accept_local_or_start_router`, `start_router_or_offline_mock` |
+| `up` | `none_live`, `fix_router_endpoint`, `fix_core_contract_files`, `fix_ticket_contract`, `fix_current_state_singletons`, `fix_session_trajectory`, `fix_model_files`, `fix_per_mode_model_files`, `fix_prompt_registries`, `fix_run_configuration`, `fix_local_offer_record`, `fix_local_configuration`, `accept_local_or_start_router`, `start_router_or_offline_mock` |
 | `runs` list | `run_task`, `list_runs`, `inspect_run` |
 | plan create/run/step/status/cancel | `run_plan`, `wait`, `submit_step`, `inspect`, `none` |
 | MCP error `data` | `fix_request`, `fix_arguments`, `inspect`, `list_tools`, `call_known_method`, `init_workspace` |
@@ -1509,7 +1514,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1676 tests (1674 passing locally; 2 pre-existing sandbox
+Current workspace: **1677 tests (1675 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
