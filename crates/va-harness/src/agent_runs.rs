@@ -607,6 +607,28 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
     if !valid_run_id(&record.run_id) {
         return Err(format!("invalid run id `{}`", record.run_id));
     }
+    // ADR-521: the record states a canonical mode and a
+    // task, as a plan step already must (ADR-300). The
+    // writer stamps the record from the parsed mode's
+    // canonical name (`ExecutionMode::as_str`) and refuses
+    // an empty task before any record exists, so an
+    // unknown mode, an alias the argument parser accepts
+    // (`coder`, `site`), a padded or upper-case mode, and
+    // a blank task are shapes no writer leaves; a crafted
+    // record stating mode `banana` validated clean,
+    // list/status/result certified it verbatim, and only
+    // resume refused it, late and by another name. A
+    // stated task binds with the caller's own padding.
+    if !matches!(record.mode.as_str(), "code" | "web" | "chat" | "debug") {
+        return Err(format!(
+            "run record mode `{}` is not a canonical mode; \
+             a run states code|web|chat|debug; refusing",
+            record.mode
+        ));
+    }
+    if record.task.trim().is_empty() {
+        return Err("run record task is blank; a run states the task it ran; refusing".to_string());
+    }
     // ADR-298: the terminal fields must agree with the
     // stored status the way the writer leaves them. Start
     // and resume clear finished_at/stop_reason/budget_kind/
@@ -4532,6 +4554,55 @@ mod tests {
             .insert("code".to_string(), " model-x ".to_string());
         r.fallback_models
             .insert("code".to_string(), "model-y".to_string());
+        assert!(validate_record_shape(&r).is_ok());
+    }
+
+    #[test]
+    fn run_record_must_state_a_canonical_mode_and_a_task() {
+        // ADR-521: the identity twin of the plan step
+        // vocabulary ADR-300 judges. A plan step stating an
+        // unknown or non-canonical mode refuses on load,
+        // but the run record's own mode and task were
+        // judged nowhere: a crafted record stating mode
+        // `banana` (or the alias `coder`, or a padded
+        // ` code`) validated clean, list/status/result
+        // certified the stated mode verbatim, and only
+        // resume refused it, late and by another name; a
+        // blank task certified a run of nothing. The writer
+        // stamps the record from the parsed mode's
+        // canonical name and refuses an empty task before
+        // any record exists, so both shapes are ones no
+        // writer leaves; the four canonical modes and a
+        // stated task (padding and all, as the caller
+        // wrote it) bind as before.
+        let base = || RunRecord::new("run-mode-shape", "task", "code");
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        for mode in ["banana", "coder", "site", " code", "CODE", ""] {
+            let mut r = base();
+            r.mode = mode.to_string();
+            cases.push((r, "mode"));
+        }
+        for task in ["", "   "] {
+            let mut r = base();
+            r.task = task.to_string();
+            cases.push((r, "task"));
+        }
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-mode-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: every canonical mode, and a task
+        // stated with the caller's own padding.
+        for mode in ["code", "web", "chat", "debug"] {
+            let mut r = base();
+            r.mode = mode.to_string();
+            assert!(validate_record_shape(&r).is_ok(), "{mode}");
+        }
+        let mut r = base();
+        r.task = "  fix the thing  ".to_string();
         assert!(validate_record_shape(&r).is_ok());
     }
 
