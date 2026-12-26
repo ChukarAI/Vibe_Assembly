@@ -2307,6 +2307,41 @@ fn event_downgrade_trigger_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-529: a `CostExceeded` event states a trigger
+/// that could fire, as a `BudgetDowngrade` event now
+/// must (ADR-526). The one writer (`check_caps`) fires
+/// only on a nonzero cap the measured spend has
+/// reached or passed — the run-wide cap and the role
+/// cap both guard on `cap > 0` and `spent >= cap` —
+/// stamps scope `run` or `role`, and names the role
+/// whose completion the cap refused, so any other
+/// spend, cap, scope, or stated blank or padded role
+/// is a shape no writer leaves; a crafted log stating
+/// a cost-cap trip at zero spend under a zero cap, on
+/// a scope no writer stamps, for no role read clean,
+/// and the digest counted it and stated a cost-cap
+/// trip that could never fire. A spend exactly at the
+/// cap, a spend past it, and an unstated role beside
+/// a stated trigger bind as before.
+fn event_cost_exceeded_trigger_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::CostExceeded {
+            role,
+            spent_micros,
+            cap_micros,
+            scope,
+        } => {
+            *cap_micros > 0
+                && spent_micros >= cap_micros
+                && matches!(scope.as_str(), "run" | "role")
+                && role
+                    .as_ref()
+                    .is_none_or(|role| !role.trim().is_empty() && role.trim() == role.as_str())
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2337,6 +2372,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-526: never persist a BudgetDowngrade event
     // whose stated trigger could never fire.
     if !event_downgrade_trigger_coherent(event) {
+        return;
+    }
+    // ADR-529: never persist a CostExceeded event
+    // whose stated trigger could never fire.
+    if !event_cost_exceeded_trigger_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2447,6 +2487,9 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // the same way, never counted as a budget
             // switch or persisted as a sticky fallback
             // for a role the budget never downgrades.
+            // ADR-529: a CostExceeded event whose stated
+            // trigger could never fire is corrupt the
+            // same way, never counted as a cost-cap trip.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -2454,6 +2497,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_switch_moves_coherent(&event)
                     && event_completion_totals_coherent(&event)
                     && event_downgrade_trigger_coherent(&event)
+                    && event_cost_exceeded_trigger_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -6214,6 +6258,87 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-downgrade-trigger").unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(skipped, 11);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cost_exceeded_event_must_state_a_trigger_that_could_fire() {
+        // ADR-529: the trigger-shape twin of ADR-526. The
+        // BudgetDowngrade trigger now refuses a shape no
+        // writer could leave, but the CostExceeded trigger
+        // beside it was judged nowhere, so a crafted log
+        // stating a cost-cap trip at zero spend under a
+        // zero cap, on a scope no writer stamps, for no
+        // role read clean: the digest counted it and
+        // stated a cost-cap trip that could never fire.
+        // The one writer (`check_caps`) fires only on a
+        // nonzero cap the measured spend has reached or
+        // passed, stamps scope `run` or `role`, and names
+        // the role whose completion the cap refused, so
+        // any other spend, cap, scope, or stated blank or
+        // padded role is a shape no writer leaves. A
+        // spend exactly at the cap, a spend past it, and
+        // an unstated role beside a stated trigger bind
+        // as before.
+        let root = temp_root("event-cost-exceeded-trigger");
+        let exceeded = |role: Option<&str>, spent_micros: u64, cap_micros: u64, scope: &str| {
+            AgentEvent::new(
+                "run-cost-exceeded-trigger",
+                1,
+                11,
+                AgentEventKind::CostExceeded {
+                    role: role.map(str::to_string),
+                    spent_micros,
+                    cap_micros,
+                    scope: scope.to_string(),
+                },
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: seven triggers no
+        // writer could leave beside three stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            exceeded(Some("code"), 0, 0, "run"),
+            exceeded(Some("code"), 999, 1_000, "run"),
+            exceeded(Some("code"), 0, 1_000, "role"),
+            exceeded(Some("code"), 1_000, 1_000, "banana"),
+            exceeded(Some("code"), 1_000, 1_000, " run"),
+            exceeded(Some(""), 1_000, 1_000, "run"),
+            exceeded(Some(" code"), 1_000, 1_000, "role"),
+            exceeded(Some("code"), 1_000, 1_000, "run"),
+            exceeded(Some("debug"), 1_500, 1_000, "role"),
+            exceeded(None, 1_000, 1_000, "run"),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-cost-exceeded-trigger"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-cost-exceeded-trigger").unwrap();
+        assert_eq!(events.len(), 3, "only the stated triggers bind");
+        assert_eq!(
+            skipped, 7,
+            "the impossible triggers are skipped and counted"
+        );
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-cost-exceeded-trigger",
+            &exceeded(Some("code"), 0, 0, "run"),
+        );
+        append_event(
+            &root,
+            "run-cost-exceeded-trigger",
+            &exceeded(Some("code"), 1_000, 1_000, "banana"),
+        );
+        let (events, skipped) = read_events(&root, "run-cost-exceeded-trigger").unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(skipped, 7);
         let _ = std::fs::remove_dir_all(&root);
     }
 
