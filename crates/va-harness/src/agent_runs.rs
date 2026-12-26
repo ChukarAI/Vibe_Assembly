@@ -810,6 +810,63 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
             record.cost_micros
         ));
     }
+    // ADR-519: the role naming each per-role entry must
+    // state a role, as the spend and usage it names must
+    // agree above (ADR-515, ADR-516). The writer keys
+    // every map by a canonical role name (planner role
+    // literals, the role map's normalized keys, the
+    // Router assignment's canonical modes) and states
+    // only usable model ids, so a blank or padded key
+    // and a blank model are shapes no writer leaves; a
+    // crafted record stating its coder spend under a
+    // blank role validated clean, and a resume seeded
+    // the per-role cap lookup by the canonical name,
+    // which the blank entry never matches, so the stated
+    // spend evaded the per-role cap it was recorded
+    // under. A stated non-canonical role name and a
+    // padded model id the Router stated verbatim bind
+    // as before: only the blank naming refuses.
+    for (name, roles) in [
+        (
+            "cost_by_role",
+            record.cost_by_role.keys().collect::<Vec<_>>(),
+        ),
+        ("models_used", record.models_used.keys().collect::<Vec<_>>()),
+        (
+            "fallback_models",
+            record.fallback_models.keys().collect::<Vec<_>>(),
+        ),
+        (
+            "usage_by_role",
+            record
+                .usage_by_role
+                .as_ref()
+                .map(|by_role| by_role.keys().collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
+    ] {
+        for role in roles {
+            if role.trim().is_empty() || role.trim() != role.as_str() {
+                return Err(format!(
+                    "run record {name} states role `{role}`; \
+                     a per-role entry names its role; refusing"
+                ));
+            }
+        }
+    }
+    for (name, models) in [
+        ("models_used", &record.models_used),
+        ("fallback_models", &record.fallback_models),
+    ] {
+        for (role, model) in models {
+            if model.trim().is_empty() {
+                return Err(format!(
+                    "run record {name} states no model for role `{role}`; \
+                     a stated role states the model it used; refusing"
+                ));
+            }
+        }
+    }
     if record.files_touched.len() > RUN_RECORD_MAX_FILES_TOUCHED {
         return Err(format!(
             "run record lists {} touched files, over the {RUN_RECORD_MAX_FILES_TOUCHED} cap; refusing",
@@ -4345,6 +4402,104 @@ mod tests {
         // A priced-at-zero role entry states no spend.
         let mut r = base();
         r.cost_by_role.insert("code".to_string(), 0);
+        assert!(validate_record_shape(&r).is_ok());
+    }
+
+    #[test]
+    fn run_record_role_maps_must_name_a_role_and_a_model() {
+        // ADR-519: the per-role spend must not outspend its
+        // total (ADR-516) and the per-role usage must state
+        // its calls (ADR-515), but the role naming those
+        // entries was never judged: a crafted record stating
+        // its coder spend under a blank (or padded) role
+        // validated clean, the digest certified spend by no
+        // role, and a resume seeded the per-role cap lookup
+        // by the canonical role name, which the blank entry
+        // never matches, so the stated spend evaded the
+        // per-role cap it was recorded under. The same blank
+        // naming in usage_by_role, models_used, and
+        // fallback_models certified bytes, a model, and a
+        // sticky fallback for no role, and a blank model
+        // value certified no model for a stated role. The
+        // writer keys every map by a canonical role name
+        // (planner role literals, the role map's normalized
+        // keys, the Router assignment's canonical modes)
+        // and states only usable model ids, so a blank or
+        // padded key and a blank model are shapes no writer
+        // leaves; a non-canonical but stated role name and
+        // a padded model id the Router stated verbatim bind
+        // as before.
+        let base = || RunRecord::new("run-role-name-shape", "task", "code");
+        let usage = |role: &str| {
+            let mut map = BTreeMap::new();
+            map.insert(
+                role.to_string(),
+                RolePromptUsage {
+                    calls: 1,
+                    system_bytes: 100,
+                    user_bytes: 0,
+                    completion_bytes: 10,
+                    latency_ms_total: 5,
+                    latency_ms_max: 5,
+                },
+            );
+            map
+        };
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        // Spend stated under no role, and under a padded
+        // role the cap lookup never names.
+        let mut r = base();
+        r.cost_micros = 900;
+        r.cost_by_role.insert(String::new(), 900);
+        cases.push((r, "cost_by_role"));
+        let mut r = base();
+        r.cost_micros = 900;
+        r.cost_by_role.insert(" code".to_string(), 900);
+        cases.push((r, "cost_by_role"));
+        // Usage stated under no role.
+        let mut r = base();
+        r.usage_by_role = Some(usage(""));
+        cases.push((r, "usage_by_role"));
+        let mut r = base();
+        r.usage_by_role = Some(usage("code "));
+        cases.push((r, "usage_by_role"));
+        // A model stated for no role, and no model stated
+        // for a role.
+        let mut r = base();
+        r.models_used.insert(String::new(), "model-x".to_string());
+        cases.push((r, "models_used"));
+        let mut r = base();
+        r.models_used.insert("code".to_string(), "  ".to_string());
+        cases.push((r, "models_used"));
+        // A sticky fallback stated for no role, and a blank
+        // fallback model a resume would seed.
+        let mut r = base();
+        r.fallback_models
+            .insert(" ".to_string(), "model-x".to_string());
+        cases.push((r, "fallback_models"));
+        let mut r = base();
+        r.fallback_models.insert("code".to_string(), String::new());
+        cases.push((r, "fallback_models"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-role-name-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: canonical roles in every map, a stated
+        // non-canonical role name (the event-derived shape
+        // earlier records carry), and a padded model id
+        // stated verbatim.
+        assert!(validate_record_shape(&base()).is_ok());
+        let mut r = base();
+        r.cost_micros = 900;
+        r.cost_by_role.insert("coder".to_string(), 900);
+        r.usage_by_role = Some(usage("coder"));
+        r.models_used
+            .insert("code".to_string(), " model-x ".to_string());
+        r.fallback_models
+            .insert("code".to_string(), "model-y".to_string());
         assert!(validate_record_shape(&r).is_ok());
     }
 
