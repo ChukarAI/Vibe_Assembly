@@ -662,6 +662,41 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
                 record.files_touched.join(", ")
             ));
         }
+        // ADR-527: the same one ask bounds the rest of
+        // the record's shape. Chat never resumes, so
+        // its segment starts from a fresh base: the
+        // writer stamps steps 1 on an answered ask and
+        // 0 on a failed one, the resume counter only
+        // increments on a path chat is refused from,
+        // and the baseline decision is stated
+        // `skipped`, which the sink never persists, so
+        // the recorded gate_baseline stays absent; a
+        // crafted chat record stating forty steps,
+        // three resumes, and a captured baseline
+        // validated clean and list/status/result
+        // certified one read-only ask as a resumed
+        // multi-step run that captured the gate. The
+        // write modes state the same steps, resumes,
+        // and baseline as before.
+        if record.steps > 1 {
+            return Err(format!(
+                "run record mode is `chat` but steps is {}; \
+                 a chat run is one ask and states at most one step; refusing",
+                record.steps
+            ));
+        }
+        if record.resumes > 0 {
+            return Err(format!(
+                "run record mode is `chat` but resumes is {}; \
+                 a chat run is one ask and never resumes; refusing",
+                record.resumes
+            ));
+        }
+        if record.gate_baseline.is_some() {
+            return Err("run record mode is `chat` but gate_baseline is recorded; \
+                 a chat run runs no gate and captures no baseline; refusing"
+                .to_string());
+        }
     }
     // ADR-298: the terminal fields must agree with the
     // stored status the way the writer leaves them. Start
@@ -4850,6 +4885,81 @@ mod tests {
             r.verifications = 3;
             r.judge_rejections = 2;
             r.files_touched = vec!["src/lib.rs".to_string()];
+            assert!(validate_record_shape(&r).is_ok(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn chat_run_record_must_state_one_ask_no_resume_no_baseline() {
+        // ADR-527: the one-ask twin of ADR-525. The chat
+        // record now refuses write counters and touched
+        // files, but the rest of its one-ask shape was
+        // judged nowhere: a crafted record stating mode
+        // `chat` with forty steps, three resumes, and a
+        // captured gate baseline validated clean, and
+        // list/status/result certified a single read-only
+        // ask as a resumed multi-step run that captured
+        // the gate. Chat never resumes, so its segment
+        // starts from a fresh base: the writer stamps
+        // steps 1 on an answered ask and 0 on a failed
+        // one, the resume counter only ever increments
+        // on a path chat is refused from, and the
+        // baseline decision is stated `skipped`, which
+        // the sink never persists, so the recorded
+        // baseline stays absent; a stated step count
+        // past one, a resume, or a captured baseline is
+        // a shape no writer leaves. The write modes
+        // state the same steps, resumes, and baseline
+        // as before.
+        let base = || RunRecord::new("run-chat-ask", "task", "chat");
+        let captured = || GateBaseline {
+            source: BaselineSource::Captured,
+            commands: vec![
+                "cargo check --all-targets".to_string(),
+                "cargo test".to_string(),
+            ],
+            failing_tests: vec!["m::tests::pre_existing".to_string()],
+            failing_test_fingerprints: Default::default(),
+            check_signature: None,
+            test_signature: None,
+            duration_ms: 10,
+            fingerprint: "a".repeat(64),
+            detail: "captured".to_string(),
+        };
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        let mut r = base();
+        r.steps = 40;
+        cases.push((r, "steps"));
+        let mut r = base();
+        r.steps = 2;
+        cases.push((r, "steps"));
+        let mut r = base();
+        r.resumes = 3;
+        cases.push((r, "resumes"));
+        let mut r = base();
+        r.gate_baseline = Some(captured());
+        cases.push((r, "gate_baseline"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-chat-ask");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: a stated chat record at zero steps
+        // (failed ask) and one step (answered ask), and
+        // every write mode stating the steps, resumes,
+        // and captured baseline a segment there can
+        // leave.
+        assert!(validate_record_shape(&base()).is_ok());
+        let mut r = base();
+        r.steps = 1;
+        assert!(validate_record_shape(&r).is_ok());
+        for mode in ["code", "web", "debug"] {
+            let mut r = RunRecord::new("run-chat-ask", "task", mode);
+            r.steps = 40;
+            r.resumes = 3;
+            r.gate_baseline = Some(captured());
             assert!(validate_record_shape(&r).is_ok(), "{mode}");
         }
     }
