@@ -3502,10 +3502,16 @@ fn misplaced_session_trajectory_refuses_instead_of_reading_as_empty() {
         );
         assert_eq!(code, 1, "{stated}: {stdout} {stderr}");
         assert!(stdout.contains(stated), "{stated}: {stdout}");
-        assert!(
-            !base.join(".ai/session.jsonl").exists(),
-            "{stated}: canonical planted beside stated trajectory"
-        );
+        // On a case-insensitive filesystem (Windows) the
+        // case-variant stated file IS the canonical path, so
+        // existence there is the stated file itself, not a
+        // planted canonical (ADR-495 CI fix).
+        if !stated.eq_ignore_ascii_case(".ai/session.jsonl") {
+            assert!(
+                !base.join(".ai/session.jsonl").exists(),
+                "{stated}: canonical planted beside stated trajectory"
+            );
+        }
         std::fs::remove_file(base.join(stated)).unwrap();
     }
 
