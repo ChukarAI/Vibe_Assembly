@@ -599,6 +599,20 @@ fn run_doctor_checks_with_assignment(
         ));
     }
 
+    // 2f. Stated session trajectory binds (ADR-484): a
+    // trajectory stated where no loader binds it fails
+    // here by name, the way the checked session surfaces
+    // refuse it (ADR-482). The check rides only when a
+    // stated trajectory cannot bind, so a clean report
+    // keeps its shape.
+    if let Some(error) = va_core::state::misplaced_session_file_error(root) {
+        checks.push(DoctorCheck::fail(
+            "stated_session_trajectory",
+            error,
+            "move the stated trajectory to .ai/session.jsonl, or remove it, then re-run `vibe-assembly-agent doctor --json`",
+        ));
+    }
+
     // 3. Caps set. The default run-wide cap is $1.00; an explicit 0
     // means unlimited spend, which is worth a warning, not silence.
     if roles.limits.max_cost_micros == 0 {

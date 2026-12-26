@@ -2489,6 +2489,16 @@ fn run_doctor(
         ));
     }
 
+    // ADR-484: a session trajectory stated where no loader
+    // binds it fails here naming the stated file, the way
+    // the checked session surfaces refuse it (ADR-482),
+    // never a healthy verdict beside stated history. The
+    // check appears only when one cannot bind, so a clean
+    // report keeps its exact shape.
+    if let Some(error) = va_core::state::misplaced_session_file_error(root) {
+        checks.push((false, "stated session trajectory binds".to_string(), error));
+    }
+
     // Single-writer lockfile check
     match check_task_lock(root) {
         va_core::lock::LockStatus::Held(info) => checks.push((

@@ -3599,3 +3599,87 @@ fn up_refuses_unreadable_local_offer_record_instead_of_certifying_ready() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn doctors_fail_misplaced_session_trajectory_instead_of_certifying_it() {
+    // ADR-484 hostile hunt: a session trajectory stated
+    // where no loader binds it refused on the checked
+    // session surfaces (ADR-482) but both doctors still
+    // certified the workspace healthy beside it (human
+    // doctor failures 0 at exit 0, agent doctor no session
+    // check at all), because neither doctor judged the
+    // stated trajectory, so a cold agent pre-flighting
+    // with doctor was sent onward over stated history the
+    // next session read would refuse. An absent trajectory
+    // and a generic root session.json stay passes; a
+    // stated trajectory that cannot bind fails both
+    // doctors by name.
+    let base = std::env::temp_dir().join(format!("va-doctor-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, stdout, stderr) = run_cli_env(&base, &["init", "."], &[]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+
+    // Survivor: no trajectory stated anywhere, and a
+    // generic root session.json is not Assembly state.
+    std::fs::write(base.join("session.json"), "{}\n").unwrap();
+    let (code, stdout, _) = run_cli_env(&base, &["doctor", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+    assert!(!stdout.contains("stated session trajectory"), "{stdout}");
+    std::fs::remove_file(base.join("session.json")).unwrap();
+
+    for stated in ["session.jsonl", ".ai/session.jsonl.bak"] {
+        std::fs::write(base.join(stated), "garbage\n").unwrap();
+
+        // The human doctor fails it by name.
+        let (code, stdout, stderr) = run_cli_env(&base, &["doctor", "--json"], &[]);
+        assert_eq!(code, 2, "{stated}: {stdout} {stderr}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["failures"], 1, "{stated}: {stdout}");
+        assert_eq!(
+            doc["next_action"], "fix_doctor_checks",
+            "{stated}: {stdout}"
+        );
+        let session = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "stated session trajectory binds")
+            .expect("session check present");
+        assert_eq!(session["ok"], false, "{stated}: {stdout}");
+        assert!(
+            session["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains(stated) && d.contains(".ai/session.jsonl")),
+            "{stated}: {stdout}"
+        );
+
+        // The agent doctor fails the same stated file.
+        let (code, stdout, stderr) = run_cli_env(&base, &["agent", "doctor", "--json"], &[]);
+        assert_eq!(code, 1, "{stated}: {stdout} {stderr}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let session = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "stated_session_trajectory")
+            .expect("session check present");
+        assert_eq!(session["status"], "fail", "{stated}: {stdout}");
+        assert!(
+            session["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains(stated)),
+            "{stated}: {stdout}"
+        );
+
+        std::fs::remove_file(base.join(stated)).unwrap();
+    }
+
+    // Survivor again once the stated file is gone.
+    let (code, stdout, _) = run_cli_env(&base, &["doctor", "--json"], &[]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

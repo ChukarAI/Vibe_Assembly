@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1657 tests in the workspace (1655 passing locally; the 2
+**Current status:** 1658 tests in the workspace (1656 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -606,8 +606,10 @@ live in `.ai/EXPERIENCE.md`; the trajectory DAG lives in `.ai/session.jsonl`.
 A trajectory stated at the workspace root, or inside `.ai/` under a
 case-variant, hyphen, backup, or `.json` name, cannot bind where it
 sits: the checked session surfaces refuse naming the stated file
-instead of reading an empty session beside it (ADR-482), and no
-persist plants a canonical file next to it.
+instead of reading an empty session beside it (ADR-482), both
+doctors fail it naming the stated file instead of certifying the
+workspace healthy beside it, and no persist plants a canonical file
+next to it.
 A core contract file stated at the workspace root, or under a hyphen,
 case-variant, or backup name inside `.ai/`, cannot bind where it sits:
 status states it as a violation and both doctors and `up` fail naming
@@ -1141,6 +1143,9 @@ doctors and up judge it),
 `stated_per_mode_model_files` (only when a stated per-mode model pin
 cannot bind, which fails naming the stated file; both doctors and up
 judge it),
+`stated_session_trajectory` (only when a stated session trajectory
+cannot bind where it sits, which fails naming the stated file; both
+doctors judge it),
 `caps_set`,
 `depth_sane`, `gate_scope` (which
 workspace members the canonical gate covers), `gate_toolchain` (the
@@ -1411,7 +1416,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1657 tests (1655 passing locally; 2 pre-existing sandbox
+Current workspace: **1658 tests (1656 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
