@@ -16,7 +16,7 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
-**Current status:** 1688 tests in the workspace (1686 passing locally; the 2
+**Current status:** 1689 tests in the workspace (1687 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1142,7 +1142,7 @@ caller can adapt between steps. A plan is validated fail-closed (unknown
 role, empty task, unknown mode, duplicate step id, empty or >50-step plan,
 unknown JSON fields — all rejected with structured errors) and persisted in
 the run registry (`.ai/agent_runs/<plan-id>.plan.json`), so it survives
-across calls. A persisted plan stated at the workspace root, directly
+across calls. A persisted plan whose steps state files the plan's own `files_touched` does not state, or carrying a blank file entry, refuses on load and save naming the step and file (ADR-517). A persisted plan stated at the workspace root, directly
 in `.ai/`, or under a backup or case-variant name in the registry
 cannot bind where it sits: plan commands refuse naming the stated
 file and the runs list states it, never a bare no-plan verdict:
@@ -1534,7 +1534,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1688 tests (1686 passing locally; 2 pre-existing sandbox
+Current workspace: **1689 tests (1687 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

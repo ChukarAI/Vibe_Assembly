@@ -355,6 +355,43 @@ fn validate_plan_shape(plan: &PlanRecord) -> Result<(), String> {
             return Err(format!("plan files_touched lists `{file}` twice"));
         }
     }
+    // ADR-517: the plan's files must state every step's
+    // files, as its total must sum the steps' costs
+    // above. The writer appends each step result's and
+    // caller outcome's files to the plan list as it
+    // records the step, so a stated step file is always
+    // stated at plan level; a crafted plan whose done
+    // step touched src/a.rs beside a plan stating no
+    // files touched loaded clean and plan status/result
+    // certified the empty list. The plan list may hold
+    // more than the steps state (append-only across a
+    // retry that supersedes a step's files), so this is
+    // a subset bound, not equality. A blank entry names
+    // no file, as the outcome boundary already refuses.
+    for file in &plan.files_touched {
+        if file.trim().is_empty() {
+            return Err(
+                "plan files_touched carries a blank entry; a blank entry names no file".to_string(),
+            );
+        }
+    }
+    for step in &plan.steps {
+        for file in &step.files_touched {
+            if file.trim().is_empty() {
+                return Err(format!(
+                    "step `{}` files_touched carries a blank entry; a blank entry names no file",
+                    step.id
+                ));
+            }
+            if !plan.files_touched.contains(file) {
+                return Err(format!(
+                    "step `{}` touched `{file}` but plan files_touched does not state it; \
+                     the plan list states every step's files",
+                    step.id
+                ));
+            }
+        }
+    }
     let status_name = match plan.status {
         PlanStatus::Pending => "pending",
         PlanStatus::Running => "running",
@@ -2184,6 +2221,102 @@ mod tests {
         for value in &survivors {
             write(value);
             load_plan(&root, "plan-coherence")
+                .unwrap_or_else(|e| panic!("survivor {value}: {}", e.message));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_files_must_state_every_step_file() {
+        // ADR-517: plan steps must sum to the plan total
+        // (ADR-300), but the plan's files_touched was never
+        // judged against the steps': a crafted plan whose
+        // done step touched src/a.rs beside a plan stating
+        // no files touched loaded clean, and plan status /
+        // result certified the empty list a Boss reads to
+        // learn what changed. The writer appends every
+        // step result's and caller outcome's files to the
+        // plan list as it records the step, so every stated
+        // step file is stated at plan level; the plan list
+        // may hold more (a retry supersedes a step's files,
+        // the plan list is append-only), which is why this
+        // is a subset bound, not equality. A blank entry
+        // names no file: the outcome boundary already
+        // refuses one.
+        let root = temp_root();
+        let base = serde_json::json!({
+            "plan_id": "plan-files",
+            "status": "pending",
+            "steps": [
+                {"id": "step-1", "role": "code", "task": "one", "status": "done",
+                 "files_touched": ["src/a.rs"]},
+                {"id": "step-2", "role": "code", "task": "two", "status": "pending"}
+            ],
+            "created_at_ms": 1000,
+            "total_cost_micros": 0,
+            "files_touched": ["src/a.rs"]
+        });
+        let write = |value: &serde_json::Value| {
+            let path = plan_path(&root, "plan-files");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, value.to_string()).unwrap();
+        };
+        let mut cases: Vec<(serde_json::Value, &str)> = Vec::new();
+        let mut case = |mutate: &dyn Fn(&mut serde_json::Value), needle: &'static str| {
+            let mut value = base.clone();
+            mutate(&mut value);
+            cases.push((value, needle));
+        };
+        // Done step touched a file the plan never states.
+        case(&|v| v["files_touched"] = serde_json::json!([]), "src/a.rs");
+        // One of two step files missing at plan level.
+        case(
+            &|v| v["steps"][0]["files_touched"] = serde_json::json!(["src/a.rs", "src/b.rs"]),
+            "src/b.rs",
+        );
+        // A blank entry names no file, at either level.
+        case(
+            &|v| {
+                v["steps"][0]["files_touched"] = serde_json::json!([""]);
+                v["files_touched"] = serde_json::json!([""]);
+            },
+            "blank",
+        );
+        case(
+            &|v| v["files_touched"] = serde_json::json!(["src/a.rs", "  "]),
+            "blank",
+        );
+        for (value, needle) in &cases {
+            write(value);
+            let err = load_plan(&root, "plan-files").unwrap_err();
+            assert!(
+                err.message.contains(needle),
+                "case {value}: {} (want {needle})",
+                err.message
+            );
+        }
+        // Survivors: the exact union, the append-only
+        // superset a retry leaves, a caller outcome's
+        // duplicate step entry, and a needs-caller retry
+        // still stating its failed attempt's files.
+        let mut survivors: Vec<serde_json::Value> = vec![base.clone()];
+        let mut survivor = |mutate: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = base.clone();
+            mutate(&mut value);
+            survivors.push(value);
+        };
+        survivor(&|v| v["files_touched"] = serde_json::json!(["src/old.rs", "src/a.rs"]));
+        survivor(&|v| {
+            v["steps"][0]["files_touched"] = serde_json::json!(["src/a.rs", "src/a.rs"]);
+        });
+        survivor(&|v| {
+            v["status"] = "awaiting_caller".into();
+            v["steps"][0]["status"] = "needs_caller".into();
+            v["steps"][1]["status"] = "pending".into();
+        });
+        for value in &survivors {
+            write(value);
+            load_plan(&root, "plan-files")
                 .unwrap_or_else(|e| panic!("survivor {value}: {}", e.message));
         }
         let _ = std::fs::remove_dir_all(&root);
