@@ -877,8 +877,12 @@ pub const ORIENT_MAX_STEP: usize = 1_000;
 /// shown edges eating about half the step budget (11 edges
 /// beside 5 entries on one 4000-byte step), starving the
 /// file/symbol map the budget was stated for; omitted
-/// incident edges stay counted in the document.
-pub const ORIENT_MAX_EDGES_PER_ENTRY: usize = 3;
+/// incident edges stay counted in the document. ADR-543
+/// (wave 458) lowered it to 2: at cap 3 shown edges still
+/// spent the chunk ahead of a correct file inside the
+/// strength band (pairing.rs), and cap 1 measured worse
+/// precision than cap 2 on the same corpus.
+pub const ORIENT_MAX_EDGES_PER_ENTRY: usize = 2;
 /// Entries per file admitted in the first selection pass
 /// (ADR-489, wave 404): the real-repo corpus measured whole
 /// chunks spent on many symbols of a few wrong files while
@@ -886,6 +890,28 @@ pub const ORIENT_MAX_EDGES_PER_ENTRY: usize = 3;
 /// at most this many entries per file in rank order, then a
 /// second pass fills the remaining chunk in rank order.
 pub const ORIENT_FIRST_PASS_PER_FILE: usize = 2;
+/// Fraction of the strongest unseen match strength an entry
+/// must reach to reveal in the same orientation step
+/// (ADR-543, wave 458): the real-repo corpus measured the
+/// correct file at match_strength 10-25 while the chunk
+/// filled with single-common-token files at strength 3-8, so
+/// file precision was 21/106 at recall 21/24. A step now
+/// reveals the strong band; weaker matches stay ranked for
+/// the next expansion step, whose floor is recomputed over
+/// the then-unseen entries, so expansion still reaches
+/// every entry and graph-rank padding (strength 0) reveals
+/// only once no matched entry remains unseen. A
+/// task-mentioned entry is exempt: the task named it.
+pub const ORIENT_STEP_STRENGTH_FLOOR_RATIO: f64 = 0.4;
+/// Entries per file admitted in one orientation step
+/// (ADR-543, wave 458): the second selection pass filled
+/// the chunk with more symbols of the strongest files
+/// (auth.rs, offers.py), so a weaker correct file inside
+/// the strength band never revealed at step 0; capping
+/// one step at this many entries per file spends the
+/// chunk on the next files instead, and expansion
+/// reveals the capped file's remaining symbols.
+pub const ORIENT_MAX_ENTRIES_PER_FILE_STEP: usize = 3;
 /// Query words that state the question, not the code
 /// (ADR-423, wave 338): filtered before matching so `how
 /// does routing work` seeds on `routing`, not on every
@@ -1112,6 +1138,14 @@ pub(crate) fn orient_stem(word: &str) -> String {
     }
     if stem.len() >= 6 && stem.ends_with("er") {
         stem.truncate(stem.len() - 2);
+        // ADR-543: `verifier` stems to `verifi` while
+        // `verifying` stems to `verify`; restore the `y`
+        // the agent noun turned into `i` (carrier/carry,
+        // supplier/supply) so the two bind.
+        if stem.len() > 4 && stem.ends_with('i') {
+            stem.truncate(stem.len() - 1);
+            stem.push('y');
+        }
     }
     if stem.len() > 4 && stem.ends_with("es") {
         stem.truncate(stem.len() - 2);
@@ -1168,6 +1202,32 @@ pub(crate) fn orient_is_test_file(display: &str) -> bool {
 /// `task_mentioned`, it just does not dominate ranking.
 pub(crate) fn orient_mentioned_strong(name: &str) -> bool {
     name.len() >= 6 || name.contains('_') || name.chars().any(|ch| ch.is_uppercase())
+}
+
+/// Whether a query token and a path/symbol segment (both
+/// already `orient_stem` forms) match as abbreviation and
+/// expansion (ADR-543, wave 458): one is a prefix of the
+/// other, the shorter is at least four characters, and the
+/// longer extends it by at least three, so `authentication`
+/// binds `auth`, `protocol` binds `proto`, `configuration`
+/// binds `config`, and a stated `auth` binds an
+/// `authentication` segment, while short prefixes (`cat`
+/// for `category`, `dir` for `directory`) and near-length
+/// neighbours sharing a prefix (`portal`/`port`,
+/// `format`/`form`, `signal`/`sign`) never match. The
+/// real-repo corpus measured abbreviation synonyms as its
+/// only two recall misses (21/24). An abbreviation symbol
+/// segment weighs half an exact symbol hit; an
+/// abbreviation filename segment keeps the filename
+/// weight, since the filename is the evidence either way
+/// and half weight left proto.rs below the step floor.
+pub(crate) fn orient_abbrev_match(query_token: &str, segment: &str) -> bool {
+    let (shorter, longer) = if query_token.len() <= segment.len() {
+        (query_token, segment)
+    } else {
+        (segment, query_token)
+    };
+    shorter.len() >= 4 && longer.len() >= shorter.len() + 3 && longer.starts_with(shorter)
 }
 
 fn undouble(stem: &mut String) {
@@ -1306,8 +1366,13 @@ impl RepoMap {
             mentioned: bool,
             query_match: bool,
             test_file: bool,
-            path_tokens: BTreeSet<String>,
-            matched_tokens: BTreeSet<String>,
+            /// Matched query token to evidence weight
+            /// (ADR-543): exact filename segment 2, exact
+            /// directory or symbol segment 1, abbreviation
+            /// filename segment 2, abbreviation symbol
+            /// segment 0.5; a token keeps its strongest
+            /// evidence.
+            matched_weights: BTreeMap<String, f64>,
         }
         let mut ranked: Vec<Ranked> = Vec::new();
         for (path, file) in &self.files {
@@ -1315,16 +1380,44 @@ impl RepoMap {
                 continue;
             }
             let display = crate::display_rel_path(path);
-            let path_segments: BTreeSet<String> = orient_segments(&display)
+            let (dir_part, file_part) = match display.rsplit_once('/') {
+                Some((dir, file)) => (dir, file),
+                None => ("", display.as_str()),
+            };
+            let filename_segments: BTreeSet<String> = orient_segments(file_part)
                 .into_iter()
                 .map(|segment| orient_stem(&segment))
                 .collect();
-            let path_tokens: BTreeSet<String> = query_tokens
-                .iter()
-                .filter(|token| path_segments.contains(*token))
-                .cloned()
+            let dir_segments: BTreeSet<String> = orient_segments(dir_part)
+                .into_iter()
+                .map(|segment| orient_stem(&segment))
                 .collect();
-            let path_match = !path_tokens.is_empty();
+            let path_match = query_tokens
+                .iter()
+                .any(|token| filename_segments.contains(token) || dir_segments.contains(token));
+            // File-level evidence every entry of this file
+            // carries: the filename names the file, a
+            // directory segment only places it, so an exact
+            // directory token weighs a symbol hit, not double
+            // (ADR-543; ADR-489 weighed the whole path
+            // double, and same-directory siblings filled the
+            // corpus chunk on the shared directory token).
+            let mut file_weights: BTreeMap<String, f64> = BTreeMap::new();
+            for token in &query_tokens {
+                let weight = if filename_segments.contains(token) {
+                    2.0
+                } else if dir_segments.contains(token) {
+                    1.0
+                } else if filename_segments
+                    .iter()
+                    .any(|segment| orient_abbrev_match(token, segment))
+                {
+                    2.0
+                } else {
+                    continue;
+                };
+                file_weights.insert(token.clone(), weight);
+            }
             // ADR-438: the `.ai/` contract is owned by the
             // archive surfaces (prior-art, incidents,
             // baseline); orientation reveals the file/symbol
@@ -1352,10 +1445,10 @@ impl RepoMap {
                             line: block.start_line,
                             block_range: (block.start_line, block.end_line),
                             block_short_hash: short_hash(block.hash),
-                            reason: if path_match {
-                                "query_match".to_string()
-                            } else {
+                            reason: if file_weights.is_empty() {
                                 "graph_rank".to_string()
+                            } else {
+                                "query_match".to_string()
                             },
                             score: 0.0,
                             match_strength: 0.0,
@@ -1363,10 +1456,9 @@ impl RepoMap {
                         },
                         file_path: path.clone(),
                         mentioned: false,
-                        query_match: path_match,
+                        query_match: !file_weights.is_empty(),
                         test_file: orient_is_test_file(&display),
-                        path_tokens: path_tokens.clone(),
-                        matched_tokens: path_tokens.clone(),
+                        matched_weights: file_weights.clone(),
                     });
                 }
             } else {
@@ -1376,14 +1468,22 @@ impl RepoMap {
                         .into_iter()
                         .map(|segment| orient_stem(&segment))
                         .collect();
-                    let mut matched_tokens = path_tokens.clone();
-                    matched_tokens.extend(
-                        query_tokens
+                    let mut matched_weights = file_weights.clone();
+                    for token in &query_tokens {
+                        let weight = if symbol_segments.contains(token) {
+                            1.0
+                        } else if symbol_segments
                             .iter()
-                            .filter(|token| symbol_segments.contains(*token))
-                            .cloned(),
-                    );
-                    let query_match = !matched_tokens.is_empty();
+                            .any(|segment| orient_abbrev_match(token, segment))
+                        {
+                            0.5
+                        } else {
+                            continue;
+                        };
+                        let slot = matched_weights.entry(token.clone()).or_insert(0.0);
+                        *slot = slot.max(weight);
+                    }
+                    let query_match = !matched_weights.is_empty();
                     ranked.push(Ranked {
                         entry: OrientEntry {
                             id: format!(
@@ -1415,8 +1515,7 @@ impl RepoMap {
                         mentioned,
                         query_match,
                         test_file: orient_is_test_file(&display),
-                        path_tokens: path_tokens.clone(),
-                        matched_tokens,
+                        matched_weights,
                     });
                 }
             }
@@ -1441,31 +1540,46 @@ impl RepoMap {
         let total_entries = ranked.len();
         let mut token_df: BTreeMap<String, usize> = BTreeMap::new();
         for item in &ranked {
-            for token in &item.matched_tokens {
+            for token in item.matched_weights.keys() {
                 *token_df.entry(token.clone()).or_default() += 1;
             }
         }
+        // ADR-543: a file whose symbols collectively match
+        // many query tokens is likelier the named file than
+        // one entry matching two rare tokens in a long test
+        // name; strength scales with the file's distinct
+        // matched-token coverage.
+        let mut file_coverage: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        for item in &ranked {
+            file_coverage
+                .entry(item.file_path.clone())
+                .or_default()
+                .extend(item.matched_weights.keys().cloned());
+        }
         for item in ranked.iter_mut() {
+            // ADR-489: a token matching the filename itself
+            // (pairing.rs, receipt.rs) weighs double a
+            // symbol-segment hit: the corpus measured two
+            // common symbol tokens outranking the one rare
+            // path token that names the file the task is
+            // about. ADR-543 narrows the double weight to
+            // the filename (see matched_weights), and raises
+            // inverse document frequency to the 1.5 power so
+            // one rare token (protocol) is not outweighed by
+            // several common ones (hub, node, message).
             let strength: f64 = item
-                .matched_tokens
+                .matched_weights
                 .iter()
-                .map(|token| {
+                .map(|(token, weight)| {
                     let df = token_df.get(token.as_str()).copied().unwrap_or(1) as f64;
-                    let idf = (1.0 + total_entries as f64 / df).ln();
-                    // ADR-489: a token matching the file path
-                    // itself (pairing.rs, receipt.rs) weighs
-                    // double a symbol-segment hit: the corpus
-                    // measured two common symbol tokens
-                    // outranking the one rare path token that
-                    // names the file the task is about.
-                    if item.path_tokens.contains(token) {
-                        idf * 2.0
-                    } else {
-                        idf
-                    }
+                    (1.0 + total_entries as f64 / df).ln().powf(1.5) * weight
                 })
                 .sum();
-            item.entry.match_strength = rounded6(strength);
+            let coverage = file_coverage
+                .get(&item.file_path)
+                .map_or(1, |tokens| tokens.len());
+            item.entry.match_strength =
+                rounded6(strength * (1.0 + 0.12 * coverage.saturating_sub(1) as f64));
         }
         let rarest_df = token_df.values().copied().min().unwrap_or(0);
         let narrow_cap = (total_entries / 20).max(10);
@@ -1518,9 +1632,39 @@ impl RepoMap {
         // ADR-489: test files rank after source of the same
         // match class unless the query states a test token.
         let query_wants_tests = query_tokens.contains("test");
+        // ADR-543: a task-mentioned generic noun (`provider`
+        // in six files) ranked ahead of every query match
+        // however weak its own match strength, filling the
+        // chunk before the named file; a strong mention now
+        // also states at least a quarter of the strongest
+        // match strength, and a weaker mention ranks by its
+        // strength like any query match while still stating
+        // reason `task_mentioned`.
+        let best_strength = ranked
+            .iter()
+            .map(|item| item.entry.match_strength)
+            .fold(0.0f64, f64::max);
+        let mentioned_strong = |item: &Ranked| {
+            // A module file (`lib.rs`, `mod.rs`, `index.*`)
+            // re-exports the mentioned name; the definition
+            // file is the one the task is about.
+            let stem = item
+                .entry
+                .file
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .split('.')
+                .next()
+                .unwrap_or_default();
+            item.mentioned
+                && orient_mentioned_strong(&item.entry.symbol)
+                && item.entry.match_strength >= best_strength * 0.25
+                && !matches!(stem, "lib" | "mod" | "index")
+        };
         ranked.sort_by(|a, b| {
-            (b.mentioned && orient_mentioned_strong(&b.entry.symbol))
-                .cmp(&(a.mentioned && orient_mentioned_strong(&a.entry.symbol)))
+            mentioned_strong(b)
+                .cmp(&mentioned_strong(a))
                 .then(b.query_match.cmp(&a.query_match))
                 .then((a.test_file && !query_wants_tests).cmp(&(b.test_file && !query_wants_tests)))
                 .then(b.entry.match_strength.total_cmp(&a.entry.match_strength))
@@ -1678,48 +1822,79 @@ impl RepoMap {
         let mut selected_set: BTreeSet<usize> = BTreeSet::new();
         let mut per_file_selected: BTreeMap<PathBuf, usize> = BTreeMap::new();
         let mut shown_edges: BTreeSet<usize> = BTreeSet::new();
+        // ADR-543: a step reveals the strong band of the
+        // unseen matches (at least
+        // ORIENT_STEP_STRENGTH_FLOOR_RATIO of the strongest
+        // unseen strength); weaker entries stay for the next
+        // expansion, whose floor drops to their band. If no
+        // strong-band entry fits the remaining budget at
+        // all, selection retries without the floor so a
+        // tiny budget still reveals the best entry it can
+        // hold instead of nothing.
+        let best_unseen_strength = ranked
+            .iter()
+            .filter(|item| {
+                !seen_id_set.contains(item.entry.id.as_str())
+                    && !seen_file_set.contains(&item.file_path)
+                    && (item.mentioned || item.query_match)
+            })
+            .map(|item| item.entry.match_strength)
+            .fold(0.0f64, f64::max);
+        let strength_floor = best_unseen_strength * ORIENT_STEP_STRENGTH_FLOOR_RATIO;
         // ADR-489: two selection passes. Pass 0 admits at
         // most ORIENT_FIRST_PASS_PER_FILE entries per file so
         // one wrong file cannot spend the whole chunk on its
         // symbols; pass 1 fills what remains in rank order.
-        for pass in 0..2 {
-            for (index, item) in ranked.iter().enumerate() {
-                if selected_set.contains(&index)
-                    || seen_id_set.contains(item.entry.id.as_str())
-                    || seen_file_set.contains(&item.file_path)
-                {
-                    continue;
+        for apply_floor in [true, false] {
+            for pass in 0..2 {
+                for (index, item) in ranked.iter().enumerate() {
+                    if selected_set.contains(&index)
+                        || seen_id_set.contains(item.entry.id.as_str())
+                        || seen_file_set.contains(&item.file_path)
+                    {
+                        continue;
+                    }
+                    let per_file_cap = if pass == 0 {
+                        ORIENT_FIRST_PASS_PER_FILE
+                    } else {
+                        ORIENT_MAX_ENTRIES_PER_FILE_STEP
+                    };
+                    if per_file_selected.get(&item.file_path).copied().unwrap_or(0) >= per_file_cap
+                    {
+                        continue;
+                    }
+                    if !admit_graph_rank && !item.mentioned && !item.query_match {
+                        continue;
+                    }
+                    if apply_floor && !item.mentioned && item.entry.match_strength < strength_floor
+                    {
+                        continue;
+                    }
+                    let new_edges: Vec<usize> = incident[index]
+                        .iter()
+                        .copied()
+                        .filter(|edge| !shown_edges.contains(edge))
+                        .take(ORIENT_MAX_EDGES_PER_ENTRY)
+                        .collect();
+                    let cost = entry_cost[index]
+                        + new_edges.iter().map(|edge| edge_cost[*edge]).sum::<usize>();
+                    let limit = if selected.is_empty() {
+                        remaining_total
+                    } else {
+                        step_bytes.min(remaining_total)
+                    };
+                    if used + cost > limit {
+                        continue; // a shorter later entry may still fit
+                    }
+                    used += cost;
+                    shown_edges.extend(new_edges);
+                    selected.push(index);
+                    selected_set.insert(index);
+                    *per_file_selected.entry(item.file_path.clone()).or_default() += 1;
                 }
-                if pass == 0
-                    && per_file_selected.get(&item.file_path).copied().unwrap_or(0)
-                        >= ORIENT_FIRST_PASS_PER_FILE
-                {
-                    continue;
-                }
-                if !admit_graph_rank && !item.mentioned && !item.query_match {
-                    continue;
-                }
-                let new_edges: Vec<usize> = incident[index]
-                    .iter()
-                    .copied()
-                    .filter(|edge| !shown_edges.contains(edge))
-                    .take(ORIENT_MAX_EDGES_PER_ENTRY)
-                    .collect();
-                let cost = entry_cost[index]
-                    + new_edges.iter().map(|edge| edge_cost[*edge]).sum::<usize>();
-                let limit = if selected.is_empty() {
-                    remaining_total
-                } else {
-                    step_bytes.min(remaining_total)
-                };
-                if used + cost > limit {
-                    continue; // a shorter later entry may still fit
-                }
-                used += cost;
-                shown_edges.extend(new_edges);
-                selected.push(index);
-                selected_set.insert(index);
-                *per_file_selected.entry(item.file_path.clone()).or_default() += 1;
+            }
+            if !selected.is_empty() {
+                break;
             }
         }
         // Entries reveal in rank order regardless of the
@@ -6532,10 +6707,19 @@ mod edge_tests {
             fn_ += correct.len() - hits;
         }
         // Measured after numbers, pinned exactly: precision
-        // 26/45, recall 26/26. The same expanded corpus
-        // before the stem measured precision 22/52 and
-        // recall 22/26, four tasks at confidence `none`.
-        assert_eq!((tp, fp, fn_), (26, 19, 0));
+        // 26/45, recall 26/26 after the stem; the same
+        // expanded corpus before the stem measured precision
+        // 22/52 and recall 22/26, four tasks at confidence
+        // `none`. ADR-543 (abbreviation match, filename-only
+        // double weight, rare-token emphasis, strong-band
+        // step floor, per-file step cap, file token
+        // coverage) measures precision 23/26 and recall
+        // 23/26 on this fixture: three correct files state
+        // one common token and fall below the step floor,
+        // revealing on expansion instead, while the
+        // real-repo corpus precision rises 21/106 to 23/88
+        // and recall 21/24 to 23/24 (see ADR-543).
+        assert_eq!((tp, fp, fn_), (23, 3, 3));
     }
 
     #[test]
@@ -6598,6 +6782,138 @@ mod edge_tests {
         assert!(!orient_mentioned_strong("run"));
         assert!(orient_mentioned_strong("receipt"));
         assert!(orient_mentioned_strong("run_step"));
+    }
+
+    #[test]
+    fn orient_abbreviation_prefix_binds_and_near_prefixes_do_not() {
+        // ADR-543, wave 458: abbreviation synonyms were the
+        // real-repo corpus's only recall misses
+        // (authentication for auth.rs, protocol for
+        // proto.rs at recall 21/24). A guarded prefix match
+        // binds them; short prefixes and near-length
+        // neighbours sharing a prefix never match.
+        for (query, segment) in [
+            ("authenticat", "auth"),
+            ("protocol", "proto"),
+            ("configurat", "config"),
+            ("quantizat", "quant"),
+            ("authorizat", "auth"),
+            ("auth", "authenticat"),
+            ("sync", "synchronizat"),
+        ] {
+            assert!(orient_abbrev_match(query, segment), "{query} {segment}");
+        }
+        for (query, segment) in [
+            ("portal", "port"),
+            ("format", "form"),
+            ("signal", "sign"),
+            ("category", "cat"),
+            ("directory", "dir"),
+            ("environment", "env"),
+            ("auth", "auth"),
+            ("test", "test"),
+            ("node", "nodes"),
+        ] {
+            assert!(!orient_abbrev_match(query, segment), "{query} {segment}");
+        }
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(
+            Path::new("src/auth.rs"),
+            "pub fn verify_token() {}\npub fn check_session() {}\n",
+        );
+        map.add_file(
+            Path::new("src/proto.rs"),
+            "pub struct Node {}\npub struct ResultMsg {}\npub struct JoinRequest {}\n",
+        );
+        map.add_file(
+            Path::new("src/transport.rs"),
+            "pub fn send_message() {}\npub fn hub_link() {}\n",
+        );
+        map.add_file(Path::new("src/hub.rs"), "pub fn node_count() {}\n");
+        map.add_file(Path::new("src/node.rs"), "pub fn hub_count() {}\n");
+        map.add_file(
+            Path::new("src/port.rs"),
+            "pub fn port_open() {}\npub fn port_close() {}\n",
+        );
+        let doc = map
+            .orient(&orient_request(
+                "transport protocol messages between hub and node",
+                4_000,
+            ))
+            .unwrap();
+        assert!(
+            doc.files_revealed.contains(&"src/proto.rs".to_string()),
+            "protocol must bind proto.rs: {:?}",
+            doc.files_revealed
+        );
+        let doc = map
+            .orient(&orient_request("authentication token verification", 4_000))
+            .unwrap();
+        assert_eq!(
+            doc.files_revealed.first().map(String::as_str),
+            Some("src/auth.rs"),
+            "authentication must bind auth.rs first: {:?}",
+            doc.files_revealed
+        );
+        // A near-length prefix neighbour is not a match: no
+        // entry of port.rs may state a query match for
+        // `portal`.
+        let doc = map.orient(&orient_request("portal", 4_000)).unwrap();
+        assert!(
+            doc.entries
+                .iter()
+                .filter(|entry| entry.file == "src/port.rs")
+                .all(|entry| entry.match_strength == 0.0),
+            "portal must not prefix-match port: {doc:?}"
+        );
+    }
+
+    #[test]
+    fn orient_step_reveals_strong_band_then_expands_to_weaker() {
+        // ADR-543, wave 458: file precision on the real-repo
+        // corpus was 21/106 because the step chunk filled
+        // with single-common-token files far weaker than the
+        // named file. A step reveals the strong band;
+        // expansion recomputes the floor over the unseen
+        // entries and reaches the weaker band.
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(
+            Path::new("src/receipt.rs"),
+            "pub fn render_receipt() {}\npub fn receipt_cost_unknown() {}\n",
+        );
+        for index in 0..12 {
+            map.add_file(
+                Path::new(&format!("src/other_{index}.rs")),
+                "pub fn cost_label() {}\npub fn cost_value() {}\n",
+            );
+        }
+        let first = map
+            .orient(&orient_request("receipt rendered cost unknown", 20_000))
+            .unwrap();
+        assert_eq!(
+            first.files_revealed,
+            vec!["src/receipt.rs".to_string()],
+            "step 0 reveals the strong band only: {:?}",
+            first.files_revealed
+        );
+        assert_eq!(first.next_action, "expand", "{first:?}");
+        let second = map
+            .orient(&OrientRequest {
+                step: 1,
+                spent_bytes: first.receipt.cumulative_bytes,
+                seen_ids: first.seen_ids.clone(),
+                ..orient_request("receipt rendered cost unknown", 20_000)
+            })
+            .unwrap();
+        assert!(
+            second.files_revealed.len() > 1
+                && second
+                    .files_revealed
+                    .iter()
+                    .all(|file| file.starts_with("src/other_")),
+            "expansion reaches the weaker band: {:?}",
+            second.files_revealed
+        );
     }
 
     #[test]

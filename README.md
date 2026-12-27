@@ -1298,9 +1298,21 @@ saying no slice exists.
 path/symbol segments are compared on a deterministic light stem, so
 `routing` binds `router`, `taxes` binds `tax`, and short tokens
 (`tax`, `api`, `jwt`, `sql`, `css`) seed matching instead of being
-dropped. Each entry states `match_strength`, the inverse
-document frequency summed over its matched query tokens, so a rare
-token outweighs a common one. Every document states
+dropped. A guarded abbreviation prefix match binds
+`authentication` to `auth.rs` and `protocol` to `proto.rs`
+(shorter side at least four characters, longer side extending it
+by at least three, so `portal` never binds `port` and `cat` never
+binds `category`). Each entry states `match_strength`, the
+inverse document frequency to the 1.5 power summed over its
+matched query tokens with evidence weights (exact filename
+segment double, exact directory or symbol segment single,
+abbreviation filename segment double, abbreviation symbol segment
+half), so one rare token outweighs several common ones. A step
+reveals the strong band of the unseen matches (at least 40% of
+the strongest unseen strength; a task-mentioned entry is exempt);
+weaker matches stay ranked for the next expansion step, whose
+floor drops to their band, so expansion still reaches every
+entry. Every document states
 `match_confidence` (`high` | `low` | `none`) with its measured basis:
 high confidence (a narrow matched set through at least one rare token)
 reveals matched entries without graph-rank padding, while low/none
@@ -1311,22 +1323,34 @@ instead of a confidently wrong narrow one. On the fixture corpus of
 twenty tasks with known correct files across Rust, TypeScript,
 Python, and Go shapes (4000-byte budget, step 0), file precision
 measured 22/52 and recall 22/26 before the stem (four tasks at
-confidence `none`) and precision 26/45 with recall 26/26 after; the
-corpus test pins those counts exactly. The original six tasks
+confidence `none`), precision 26/45 with recall 26/26 after the
+stem, and precision 23/26 with recall 23/26 after ADR-543
+(three correct files fall below the step floor and reveal on
+expansion); the corpus test pins those counts exactly. The original six tasks
 measured precision 9/36 before the ADR-423 matcher and 9/10 after.
 On a real-repo corpus (ADR-489: 19 tasks with known correct files
 over snapshots of this repo and three sibling repos in Rust and
 Python, 4000-byte step 0), file precision measured 11/83 and recall
 11/24 before, and precision 21/106 with recall 21/24 after: shown
-incident edges are capped at 3 per entry (omissions counted, never
+incident edges are capped at 2 per entry since ADR-543, 3 under
+ADR-489 (omissions counted, never
 silent) so edges stop eating half the chunk, selection admits at
 most 2 entries per file before filling in rank order, test files
 rank after source of the same match class unless the query states
 a test token, a token matching the file path itself weighs double
 a symbol-segment hit, and a generic short symbol name mentioned by
-task words (`run`) no longer dominates ranking. Abbreviation
-synonyms (`authentication` for `auth.rs`, `protocol` for
-`proto.rs`) still miss; that limit is stated, not papered over.
+task words (`run`) no longer dominates ranking. Re-measured on
+the same corpus (ADR-543) after the abbreviation match, the
+filename-only double weight, the rare-token emphasis, the
+strong-band step floor, the per-file step cap, the edge cap
+of 2, and file token coverage: precision 23/88 with recall
+23/24 (the one remaining miss, transport.rs, ranks below
+hub.rs and proto.rs entries matching more query tokens). An
+expanded corpus of 12 further tasks over the same snapshots
+measured precision 9/71 and recall 9/12 before, and precision
+12/62 with recall 12/12 after. The corpora are local snapshots,
+not a public benchmark, and precision is file-level at step 0
+only; that limit is stated, not papered over.
 
 ```bash
 vibe-assembly-agent orient --query "how does routing work" --budget-bytes 20000 --json
