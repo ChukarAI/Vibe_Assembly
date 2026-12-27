@@ -5096,6 +5096,11 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     // before its terminal record write; the record is the
     // fallback when the log is missing/older.
     let mut event_usage: BTreeMap<String, RolePromptUsage> = BTreeMap::new();
+    // ADR-553: the spend floors the Completion receipts
+    // state — the highest per-role total and the highest
+    // run total any surviving receipt carries.
+    let mut receipt_role_spend: BTreeMap<String, u64> = BTreeMap::new();
+    let mut receipt_total_floor: u64 = 0;
     // ADR-143: slice receipts from the log, plus a whole-log
     // accumulator as the cost-honesty fallback for runs recorded
     // before receipts existed (and for a tail that died before
@@ -5196,6 +5201,16 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                     }
                 }
             }
+            AgentEventKind::Completion {
+                role,
+                total_cost_micros,
+                role_total_cost_micros,
+                ..
+            } => {
+                let floor = receipt_role_spend.entry(role.clone()).or_default();
+                *floor = (*floor).max(*role_total_cost_micros);
+                receipt_total_floor = receipt_total_floor.max(*total_cost_micros);
+            }
             AgentEventKind::DeadlineWarning { .. } => deadline_warnings += 1,
             AgentEventKind::CompletionReview { .. } => completion_reviews += 1,
             AgentEventKind::BudgetDowngrade {
@@ -5226,6 +5241,34 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     } else {
         record.usage_by_role.clone()
     };
+    // ADR-553: the digest spend never lags its own
+    // receipts. The record's per-role map copies in only
+    // at a checkpoint or finished step and the terminal
+    // write stamps the planner total without restamping
+    // the map (a chat run checkpoints no step at all), so
+    // the stated map and, beside a mid-run snapshot or a
+    // death after a receipt appended, the stated total
+    // lag the log by writer design — but stating the lag
+    // verbatim beside receipts stating higher totals
+    // certified spend the run's own log disproves. Each
+    // receipt's role total is a floor on that role's
+    // spend (the planner seeds the role from the base
+    // record and adds every priced attempt before
+    // stamping; a parallel group's receipt states its
+    // own seeded share, so the highest stated total
+    // floors, never the last), and its run total floors
+    // the digest total the same way. The floor raises,
+    // never lowers: a record ahead of its log (imported,
+    // a lost tail) keeps its stated spend, and a
+    // priced-at-zero receipt beside no stated entry
+    // states nothing new.
+    let mut cost_by_role = record.cost_by_role.clone();
+    for (role, floor) in &receipt_role_spend {
+        let stated = cost_by_role.entry(role.clone()).or_default();
+        *stated = (*stated).max(*floor);
+    }
+    cost_by_role.retain(|role, spent| *spent > 0 || record.cost_by_role.contains_key(role));
+    let cost_micros = record.cost_micros.max(receipt_total_floor);
     let usage_total = usage_by_role.as_ref().map(|by_role| {
         let mut total = RolePromptUsage::default();
         for usage in by_role.values() {
@@ -5444,9 +5487,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             "run meter shown: {meter_boss_lines} boss replan(s), {meter_escalation_lines} escalation(s), {meter_coder_lines} coder permission line(s)"
         ));
     }
-    if !record.cost_by_role.is_empty() {
-        let parts: Vec<String> = record
-            .cost_by_role
+    if !cost_by_role.is_empty() {
+        let parts: Vec<String> = cost_by_role
             .iter()
             .map(|(role, spent)| format!("{role} {spent} µ$"))
             .collect();
@@ -5698,8 +5740,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         patches: record.patches,
         verifications: record.verifications,
         judge_rejections: record.judge_rejections,
-        cost_micros: record.cost_micros,
-        cost_by_role: record.cost_by_role.clone(),
+        cost_micros,
+        cost_by_role,
         models_used: record.models_used.clone(),
         files_touched: record.files_touched.clone(),
         fallbacks_used,
@@ -7676,6 +7718,236 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-completion-totals").unwrap();
         assert_eq!(events.len(), 4);
         assert_eq!(skipped, 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_cost_by_role_must_not_lag_completion_receipts() {
+        // ADR-553: the digest twin of ADR-516/523. The
+        // record's per-role spend may lag its total
+        // (ADR-516 bounds, never equates) and each
+        // Completion receipt's trio must contain its cost
+        // (ADR-523), but the digest stated the record's
+        // lagging map verbatim beside receipts stating
+        // higher per-role totals, certifying the lag as
+        // the spend. The lag itself is a writer shape:
+        // the sink copies per-role spend into the record
+        // only at a checkpoint or finished step, the
+        // terminal write stamps the planner total without
+        // restamping the map, and a chat run checkpoints
+        // no step at all, so priced calls after the last
+        // checkpoint (a completion review, the whole chat
+        // answer) leave the record behind its own log.
+        // The receipt is the floor the digest may not
+        // state below: the planner seeds each role from
+        // the base record and adds every priced attempt
+        // before stamping role_total_cost_micros, and a
+        // parallel group's receipt states its own seeded
+        // share, so the highest stated role total is a
+        // floor on that role's spend, never an overstate.
+        // The digest total floors the same way at the
+        // highest stated receipt total. A record ahead
+        // of its log (an imported record,
+        // a lost log tail) keeps its stated spend: the
+        // floor raises, never lowers.
+        let root = temp_root("summary-cost-by-role");
+        let completion = |run_id: &str, role: &str, cost: u64, total: u64, role_total: u64| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::Completion {
+                    role: role.to_string(),
+                    model: "model-x".to_string(),
+                    cost_micros: cost,
+                    total_cost_micros: total,
+                    role_total_cost_micros: role_total,
+                },
+            )
+        };
+        // Seed one terminal record beside its log, the
+        // way a stranger checkout seeds both files.
+        let seed =
+            |run_id: &str, cost_micros: u64, stated: &[(&str, u64)], events: Vec<AgentEvent>| {
+                let mut record = RunRecord::new(run_id, "task", "code");
+                record.status = RunStatus::Ok;
+                record.finished_at_ms = Some(record.started_at_ms);
+                record.cost_micros = cost_micros;
+                record.cost_by_role = stated
+                    .iter()
+                    .map(|(role, spent)| (role.to_string(), *spent))
+                    .collect();
+                save_record(&root, &record).unwrap();
+                std::fs::create_dir_all(runs_dir(&root)).unwrap();
+                let lines: Vec<String> = events.iter().map(|event| event.to_json_line()).collect();
+                std::fs::write(
+                    events_path(&root, run_id),
+                    if lines.is_empty() {
+                        String::new()
+                    } else {
+                        lines.join("\n") + "\n"
+                    },
+                )
+                .unwrap();
+                summarize_run(&root, run_id).unwrap()
+            };
+        let stated = |summary: &RunSummary| {
+            summary
+                .cost_by_role
+                .iter()
+                .map(|(role, spent)| (role.clone(), *spent))
+                .collect::<Vec<_>>()
+        };
+        let expect = |pairs: &[(&str, u64)]| {
+            pairs
+                .iter()
+                .map(|(role, spent)| (role.to_string(), *spent))
+                .collect::<Vec<_>>()
+        };
+        let mut shapes: Vec<(Vec<(String, u64)>, Vec<(String, u64)>, u64, u64)> = Vec::new();
+        // A chat run: no step checkpointed, the record
+        // states no per-role spend beside its receipt.
+        let summary = seed(
+            "run-cost-chat",
+            900,
+            &[],
+            vec![completion("run-cost-chat", "chat", 900, 900, 900)],
+        );
+        let chat_lines = summary.lines.clone();
+        shapes.push((
+            stated(&summary),
+            expect(&[("chat", 900)]),
+            summary.cost_micros,
+            900,
+        ));
+        // Priced calls after the last checkpoint: the
+        // record states the checkpoint map, the receipts
+        // state the finished spend.
+        let summary = seed(
+            "run-cost-lag",
+            1_000,
+            &[("boss", 100), ("code", 100)],
+            vec![
+                completion("run-cost-lag", "boss", 100, 100, 100),
+                completion("run-cost-lag", "code", 900, 1_000, 900),
+            ],
+        );
+        shapes.push((
+            stated(&summary),
+            expect(&[("boss", 100), ("code", 900)]),
+            summary.cost_micros,
+            1_000,
+        ));
+        // Parallel groups replay in group order, each
+        // receipt stating its own seeded share, so the
+        // later receipt states less: the floor is the
+        // highest stated total, never the last.
+        let summary = seed(
+            "run-cost-parallel",
+            1_000,
+            &[("code", 300)],
+            vec![
+                completion("run-cost-parallel", "code", 700, 700, 700),
+                completion("run-cost-parallel", "code", 300, 300, 300),
+            ],
+        );
+        shapes.push((
+            stated(&summary),
+            expect(&[("code", 700)]),
+            summary.cost_micros,
+            1_000,
+        ));
+        // A role stated only by its receipts beside a
+        // role the record states.
+        let summary = seed(
+            "run-cost-union",
+            1_000,
+            &[("boss", 100)],
+            vec![completion("run-cost-union", "code", 900, 1_000, 900)],
+        );
+        shapes.push((
+            stated(&summary),
+            expect(&[("boss", 100), ("code", 900)]),
+            summary.cost_micros,
+            1_000,
+        ));
+        // The record total itself lags its receipts
+        // beside the map: a mid-run snapshot or a death
+        // after the receipt appended and before the next
+        // checkpoint saved. The digest total floors at
+        // the highest stated receipt total beside the
+        // per-role floor, never below either.
+        let summary = seed(
+            "run-cost-total-lag",
+            100,
+            &[],
+            vec![completion("run-cost-total-lag", "code", 900, 1_000, 900)],
+        );
+        shapes.push((
+            stated(&summary),
+            expect(&[("code", 900)]),
+            summary.cost_micros,
+            1_000,
+        ));
+        // Survivors bind as before: a record ahead of
+        // its log keeps its stated spend, a record with
+        // no receipts states its own map, a priced-at-
+        // zero receipt beside no stated entry states
+        // nothing new, and a receipt the loader skips
+        // as incoherent floors nothing.
+        let summary = seed(
+            "run-cost-ahead",
+            1_000,
+            &[("code", 900)],
+            vec![completion("run-cost-ahead", "code", 100, 100, 100)],
+        );
+        shapes.push((
+            stated(&summary),
+            expect(&[("code", 900)]),
+            summary.cost_micros,
+            1_000,
+        ));
+        let summary = seed("run-cost-no-log", 100, &[("code", 100)], Vec::new());
+        shapes.push((
+            stated(&summary),
+            expect(&[("code", 100)]),
+            summary.cost_micros,
+            100,
+        ));
+        let summary = seed(
+            "run-cost-zero",
+            0,
+            &[],
+            vec![completion("run-cost-zero", "chat", 0, 0, 0)],
+        );
+        shapes.push((stated(&summary), expect(&[]), summary.cost_micros, 0));
+        let summary = seed(
+            "run-cost-skipped",
+            100,
+            &[("code", 100)],
+            vec![completion("run-cost-skipped", "code", 900, 100, 900)],
+        );
+        assert_eq!(summary.events_skipped, 1);
+        shapes.push((
+            stated(&summary),
+            expect(&[("code", 100)]),
+            summary.cost_micros,
+            100,
+        ));
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted, cost, wanted_cost)| actual != wanted || cost != wanted_cost)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "digest spend lagging receipts: {lagging:?}"
+        );
+        assert!(
+            chat_lines
+                .iter()
+                .any(|line| line == "cost by role: chat 900 µ$"),
+            "lines: {chat_lines:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
