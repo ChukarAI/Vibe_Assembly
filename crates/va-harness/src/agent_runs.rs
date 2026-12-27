@@ -3317,6 +3317,202 @@ fn event_declared_structure_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-549: a step event states a step its writer
+/// took, as a declared-structure event states a
+/// declaration its writer made (ADR-548). The step
+/// events were judged nowhere beyond the started
+/// role (ADR-533), so a crafted log stating a step
+/// finished `banana` verified under a judge
+/// rejection, a `done` verified beside that same
+/// rejection or certified by a gate command with no
+/// tree, an abort that verified, a verify that
+/// failed beside the gate evidence only a pass
+/// stamps, and a slice checkpoint restored over no
+/// file (or refused over files it states) read
+/// clean, and the sink checkpointed the run record
+/// and minted the slice receipt from an ending no
+/// writer made. The writers stamp exactly the step
+/// shape: the action is the engine's own label
+/// (`done`, `abort: …`, `patch`/`rewrite` over a
+/// stated file, `hashline` over a stated file and
+/// anchored range, `verify` over a backticked
+/// command); a judge rejection rides only an
+/// unverified done/write ending and states its
+/// findings; an abort never verifies; gate evidence
+/// rides only a verified done or verify ending, a
+/// gate command never without its tree, and a
+/// verify ending's gate command is the command it
+/// ran; and a checkpoint restore states 1..=16
+/// files once each under the exact restored detail,
+/// or no files under the exact refusal detail (the
+/// planner's rollback contract, or one of the four
+/// incomplete-checkpoint reasons), so any other
+/// label, verified/judge/gate combination, file
+/// set, or detail is a shape no writer leaves. The
+/// envelope step and the gate tree's hash value
+/// state measured facts no boundary here
+/// re-derives.
+fn event_step_coherent(event: &AgentEvent) -> bool {
+    // The engine's `describe` label vocabulary: the
+    // class a stated action belongs to, or none.
+    fn action_class(action: &str) -> Option<&'static str> {
+        if action == "done" {
+            return Some("done");
+        }
+        if action.starts_with("abort: ") {
+            return Some("abort");
+        }
+        for (prefix, class) in [("patch ", "write"), ("rewrite ", "write")] {
+            if let Some(path) = action.strip_prefix(prefix) {
+                return (!path.trim().is_empty()).then_some(class);
+            }
+        }
+        if let Some(rest) = action.strip_prefix("hashline ") {
+            let anchor = |text: &str| {
+                let Some((line, hash)) = text.split_once('#') else {
+                    return false;
+                };
+                !line.is_empty()
+                    && line.chars().all(|c| c.is_ascii_digit())
+                    && hash.len() == 4
+                    && hash
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c))
+            };
+            let shaped = rest.rsplit_once(' ').is_some_and(|(path, range)| {
+                !path.trim().is_empty()
+                    && range
+                        .split_once('-')
+                        .is_some_and(|(start, end)| anchor(start) && anchor(end))
+            });
+            return shaped.then_some("write");
+        }
+        if let Some(command) = action
+            .strip_prefix("verify `")
+            .and_then(|rest| rest.strip_suffix('`'))
+        {
+            return (!command.trim().is_empty()).then_some("verify");
+        }
+        None
+    }
+    match &event.kind {
+        AgentEventKind::StepStarted { action, .. } => action_class(action).is_some(),
+        AgentEventKind::StepFinished {
+            action,
+            verified,
+            judge,
+            gate_command,
+            gate_tree,
+        } => {
+            let Some(class) = action_class(action) else {
+                return false;
+            };
+            let judge_stated = judge
+                .as_ref()
+                .is_none_or(|findings| !findings.trim().is_empty());
+            let gate_stated = gate_command
+                .as_ref()
+                .is_none_or(|command| !command.trim().is_empty())
+                && gate_tree
+                    .as_ref()
+                    .is_none_or(|tree| !tree.trim().is_empty())
+                && (gate_command.is_none() || gate_tree.is_some());
+            if !judge_stated || !gate_stated {
+                return false;
+            }
+            match class {
+                // An accepted Done carries no rejection;
+                // a rejected one states it and ends on
+                // no gate evidence.
+                "done" => {
+                    if *verified {
+                        judge.is_none()
+                    } else {
+                        judge.is_some() && gate_command.is_none() && gate_tree.is_none()
+                    }
+                }
+                "abort" => {
+                    !*verified && judge.is_none() && gate_command.is_none() && gate_tree.is_none()
+                }
+                // A write ending is the judge's verdict
+                // or a write failure; it ends on no gate
+                // evidence either way.
+                "write" => {
+                    (!*verified || judge.is_none()) && gate_command.is_none() && gate_tree.is_none()
+                }
+                // A verify ending is the gate's verdict;
+                // the evidence a terminal pass stamps
+                // names the command that ran.
+                "verify" => {
+                    judge.is_none()
+                        && if *verified {
+                            gate_command.as_ref().is_none_or(|command| {
+                                action
+                                    .strip_prefix("verify `")
+                                    .and_then(|rest| rest.strip_suffix('`'))
+                                    == Some(command.as_str())
+                            })
+                        } else {
+                            gate_command.is_none() && gate_tree.is_none()
+                        }
+                }
+                _ => false,
+            }
+        }
+        AgentEventKind::SliceCheckpointRestored {
+            files,
+            restored,
+            detail,
+        } => {
+            if *restored {
+                (1..=16).contains(&files.len())
+                    && files.iter().all(|file| !file.trim().is_empty())
+                    && files
+                        .iter()
+                        .enumerate()
+                        .all(|(index, file)| !files[..index].contains(file))
+                    && detail.as_str()
+                        == "files and transcript restored to slice-start for the escalated re-dispatch"
+            } else {
+                if !files.is_empty() {
+                    return false;
+                }
+                if detail.as_str()
+                    == "the planner holds its own rollback contract for the in-flight step"
+                {
+                    return true;
+                }
+                let Some(reason) = detail.strip_prefix("checkpoint incomplete: ") else {
+                    return false;
+                };
+                if reason == "the unverified window touched more than 16 files"
+                    || reason
+                        == "the unverified window's before-images exceed the 1048576-byte checkpoint cap"
+                {
+                    return true;
+                }
+                if let Some(path) = reason.strip_suffix(
+                    " is secret-looking; its before-image is withheld (ADR-042 denylist)",
+                ) {
+                    return !path.trim().is_empty();
+                }
+                let Some(stated) =
+                    reason.strip_suffix(" bytes, over the 262144-byte checkpoint file cap")
+                else {
+                    return false;
+                };
+                stated.rsplit_once(" is ").is_some_and(|(path, bytes)| {
+                    !path.trim().is_empty()
+                        && bytes
+                            .parse::<u64>()
+                            .is_ok_and(|count| count > 262_144 && count.to_string() == bytes)
+                })
+            }
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -3433,6 +3629,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-548: never persist a declared-structure
     // event stating a declaration no writer made.
     if !event_declared_structure_coherent(event) {
+        return;
+    }
+    // ADR-549: never persist a step event stating a
+    // step no writer took.
+    if !event_step_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -3598,6 +3799,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // stating a declaration no writer made
             // is corrupt the same way, never counted
             // as a declared slice spec.
+            // ADR-549: a step event stating a step
+            // no writer took is corrupt the same
+            // way, never checkpointed or receipted
+            // as an ending made.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -3622,6 +3827,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_run_terminal_coherent(&event)
                     && event_control_coherent(&event)
                     && event_declared_structure_coherent(&event)
+                    && event_step_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -6569,7 +6775,7 @@ mod tests {
             let mut f = std::fs::File::create(events_path(&root, "run-legacy")).unwrap();
             writeln!(
                 f,
-                "{{\"run_id\":\"run-legacy\",\"step\":1,\"at_ms\":5,\"type\":\"step_started\",\"action\":\"patch\",\"role\":\"code\",\"future_field\":true}}"
+                "{{\"run_id\":\"run-legacy\",\"step\":1,\"at_ms\":5,\"type\":\"step_started\",\"action\":\"patch src/a.rs\",\"role\":\"code\",\"future_field\":true}}"
             )
             .unwrap();
         }
@@ -9496,6 +9702,262 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-decl").unwrap();
         assert_eq!(events.len(), 16);
         assert_eq!(skipped, 30);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step_event_must_state_a_step_its_writer_took() {
+        // ADR-549: the step-ending twin of ADR-548. The
+        // declaration events now state declarations their
+        // writers made, but the step events beside them
+        // were judged nowhere beyond the started role
+        // (ADR-533), so a crafted log stating a step
+        // finished `banana` verified under a judge
+        // rejection, a `done` verified beside that same
+        // rejection or certified by a gate command with
+        // no tree, an abort that verified, a verify that
+        // failed beside the gate evidence only a pass
+        // stamps, and a slice checkpoint restored over
+        // no file (or refused over files it states)
+        // read clean, and the sink checkpointed the run
+        // record and minted the slice receipt from an
+        // ending no writer made. The writers stamp
+        // exactly the step shape: the action is the
+        // engine's own label (`done`, `abort: …`,
+        // `patch`/`rewrite` over a stated file,
+        // `hashline` over a stated file and anchored
+        // range, `verify` over a backticked command); a
+        // judge rejection rides only an unverified
+        // done/write ending and states its findings; an
+        // abort never verifies; gate evidence rides
+        // only a verified done or verify ending, a gate
+        // command never without its tree, and a verify
+        // ending's gate command is the command it ran;
+        // and a checkpoint restore states 1..=16 files
+        // once each under the exact restored detail, or
+        // no files under the exact refusal detail (the
+        // planner's rollback contract, or one of the
+        // four incomplete-checkpoint reasons). The
+        // envelope step and the gate tree's hash value
+        // state measured facts no boundary here
+        // re-derives.
+        let root = temp_root("event-step");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-step", 1, 11, kind);
+        let started = |action: &str| {
+            event(AgentEventKind::StepStarted {
+                action: action.to_string(),
+                role: Some("code".to_string()),
+            })
+        };
+        let finished = |action: &str,
+                        verified: bool,
+                        judge: Option<&str>,
+                        gate_command: Option<&str>,
+                        gate_tree: Option<&str>| {
+            event(AgentEventKind::StepFinished {
+                action: action.to_string(),
+                verified,
+                judge: judge.map(str::to_string),
+                gate_command: gate_command.map(str::to_string),
+                gate_tree: gate_tree.map(str::to_string),
+            })
+        };
+        let restored = |files: Vec<String>, restored: bool, detail: &str| {
+            event(AgentEventKind::SliceCheckpointRestored {
+                files,
+                restored,
+                detail: detail.to_string(),
+            })
+        };
+        let files = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let restored_detail =
+            "files and transcript restored to slice-start for the escalated re-dispatch";
+        let rollback_detail = "the planner holds its own rollback contract for the in-flight step";
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: thirty-two shapes
+        // no writer could leave beside twenty-five
+        // stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            started(""),
+            started("banana"),
+            started("patch "),
+            started("verify cargo test"),
+            started("hashline src/a.rs banana"),
+            started("done "),
+            finished("done", true, Some("judge rejected the diff"), None, None),
+            finished("done", false, None, None, None),
+            finished("done", false, Some(" "), None, None),
+            finished("done", true, None, Some("cargo test"), None),
+            finished("done", true, None, Some(" "), Some("treehash")),
+            finished("done", true, None, None, Some(" ")),
+            finished("abort: missing context", true, None, None, None),
+            finished(
+                "abort: missing context",
+                false,
+                Some("judge rejected the diff"),
+                None,
+                None,
+            ),
+            finished("abort: missing context", false, None, None, Some("treehash")),
+            finished(
+                "patch src/a.rs",
+                true,
+                Some("judge rejected the diff"),
+                None,
+                None,
+            ),
+            finished("patch src/a.rs", false, Some(" "), None, None),
+            finished(
+                "patch src/a.rs",
+                true,
+                None,
+                Some("cargo test"),
+                Some("treehash"),
+            ),
+            finished(
+                "verify `cargo test`",
+                false,
+                None,
+                Some("cargo test"),
+                Some("treehash"),
+            ),
+            finished(
+                "verify `cargo test`",
+                true,
+                None,
+                Some("cargo check"),
+                Some("treehash"),
+            ),
+            finished("verify `cargo test`", true, None, Some("cargo test"), None),
+            finished(
+                "verify `cargo test`",
+                true,
+                Some("judge rejected the diff"),
+                None,
+                None,
+            ),
+            finished("banana", true, None, None, None),
+            restored(vec![], true, restored_detail),
+            restored(files(&["src/a.rs", "src/a.rs"]), true, restored_detail),
+            restored(files(&["src/a.rs"]), true, "restored stuff"),
+            restored(
+                (0..17).map(|index| format!("src/f{index}.rs")).collect(),
+                true,
+                restored_detail,
+            ),
+            restored(files(&["src/a.rs"]), false, rollback_detail),
+            restored(vec![], false, "because reasons"),
+            restored(vec![], false, "checkpoint incomplete: "),
+            restored(
+                vec![],
+                false,
+                "checkpoint incomplete: src/a.rs is 100 bytes, over the 262144-byte checkpoint file cap",
+            ),
+            restored(
+                vec![],
+                false,
+                "checkpoint incomplete: src/a.rs is secret-looking",
+            ),
+            started("patch src/a.rs"),
+            started("verify `cargo test`"),
+            started("hashline src/a.rs 3#AB12-5#CD34"),
+            started("done"),
+            started("abort: missing context"),
+            finished(
+                "done",
+                true,
+                None,
+                Some("cargo test"),
+                Some("treehash"),
+            ),
+            finished("done", true, None, None, Some("treehash")),
+            finished("done", true, None, None, None),
+            finished(
+                "done",
+                false,
+                Some("[test-weakening] src/a.rs removed a test"),
+                None,
+                None,
+            ),
+            finished("abort: missing context", false, None, None, None),
+            finished("patch src/a.rs", true, None, None, None),
+            finished(
+                "patch src/a.rs",
+                false,
+                Some("[symbol-removal] src/a.rs removed `helper`"),
+                None,
+                None,
+            ),
+            finished("patch src/a.rs", false, None, None, None),
+            finished("rewrite src/a.rs", true, None, None, None),
+            finished(
+                "hashline src/a.rs 3#AB12-5#CD34",
+                false,
+                Some("[test-weakening] src/a.rs removed a test"),
+                None,
+                None,
+            ),
+            finished(
+                "verify `cargo test`",
+                true,
+                None,
+                Some("cargo test"),
+                Some("treehash"),
+            ),
+            finished("verify `cargo test`", false, None, None, None),
+            finished("verify `cargo check`", true, None, None, None),
+            restored(files(&["src/a.rs", "src/b.rs"]), true, restored_detail),
+            restored(vec![], false, rollback_detail),
+            restored(
+                vec![],
+                false,
+                "checkpoint incomplete: src/.env is secret-looking; its before-image is withheld (ADR-042 denylist)",
+            ),
+            restored(
+                vec![],
+                false,
+                "checkpoint incomplete: src/a.rs is 262145 bytes, over the 262144-byte checkpoint file cap",
+            ),
+            restored(
+                vec![],
+                false,
+                "checkpoint incomplete: the unverified window touched more than 16 files",
+            ),
+            restored(
+                vec![],
+                false,
+                "checkpoint incomplete: the unverified window's before-images exceed the 1048576-byte checkpoint cap",
+            ),
+            restored(
+                (0..16).map(|index| format!("src/f{index}.rs")).collect(),
+                true,
+                restored_detail,
+            ),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(events_path(&root, "run-step"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-step").unwrap();
+        assert_eq!(events.len(), 25, "only the stated steps bind");
+        assert_eq!(skipped, 32, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-step",
+            &finished("banana", true, None, None, None),
+        );
+        append_event(&root, "run-step", &restored(vec![], true, restored_detail));
+        let (events, skipped) = read_events(&root, "run-step").unwrap();
+        assert_eq!(events.len(), 25);
+        assert_eq!(skipped, 32);
         let _ = std::fs::remove_dir_all(&root);
     }
 
