@@ -5231,16 +5231,51 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             _ => {}
         }
     }
-    // ADR-111 usage source, in order: ModelCall events when
-    // any exist (most complete), else the record's recorded
-    // usage, else unknown (`None`) — a pre-ADR-111 run states
-    // unknown, never zero calls.
+    // ADR-111 usage sources: ModelCall events (the log is
+    // appended per attempt, so it covers a segment that
+    // died before its terminal record write) and the
+    // record's recorded usage; neither states usage for a
+    // pre-ADR-111 run, which reads unknown (`None`),
+    // never zero calls.
     let log_calls: u64 = event_usage.values().map(|u| u.calls).sum();
-    let usage_by_role: Option<BTreeMap<String, RolePromptUsage>> = if !event_usage.is_empty() {
-        Some(event_usage)
-    } else {
-        record.usage_by_role.clone()
-    };
+    // ADR-554: the digest usage never lags a stated
+    // source, as the digest spend never lags its
+    // receipts (ADR-553). Choosing the events whole
+    // whenever any ModelCall survived certified the
+    // log's smaller usage beside a record stating more
+    // attempts (an imported record beside a partial log,
+    // a lost log tail), dropped a role stated only by
+    // the record beside another role's events, and fed
+    // the savings split the smaller story. The planner
+    // counts each attempt before the wire and stamps
+    // the terminal record from that count, the sink
+    // accumulates the same attempts from their ModelCall
+    // events into checkpoint records, and both seed from
+    // the base record on resume, so honest sources agree
+    // or one is a prefix of the other and every stated
+    // field floors the attempts that happened. The
+    // summary usage is the per-role, per-field floor
+    // union of both sources, raising and never lowering
+    // either; a recorded empty map beside no events
+    // stays recorded zero, and unknown stays unknown
+    // only when neither source states usage.
+    let usage_by_role: Option<BTreeMap<String, RolePromptUsage>> =
+        match (&record.usage_by_role, event_usage.is_empty()) {
+            (None, true) => None,
+            (recorded, _) => {
+                let mut union = recorded.clone().unwrap_or_default();
+                for (role, event) in &event_usage {
+                    let stated = union.entry(role.clone()).or_default();
+                    stated.calls = stated.calls.max(event.calls);
+                    stated.system_bytes = stated.system_bytes.max(event.system_bytes);
+                    stated.user_bytes = stated.user_bytes.max(event.user_bytes);
+                    stated.completion_bytes = stated.completion_bytes.max(event.completion_bytes);
+                    stated.latency_ms_total = stated.latency_ms_total.max(event.latency_ms_total);
+                    stated.latency_ms_max = stated.latency_ms_max.max(event.latency_ms_max);
+                }
+                Some(union)
+            }
+        };
     // ADR-553: the digest spend never lags its own
     // receipts. The record's per-role map copies in only
     // at a checkpoint or finished step and the terminal
@@ -7804,7 +7839,8 @@ mod tests {
                 .map(|(role, spent)| (role.to_string(), *spent))
                 .collect::<Vec<_>>()
         };
-        let mut shapes: Vec<(Vec<(String, u64)>, Vec<(String, u64)>, u64, u64)> = Vec::new();
+        type SpendShape = (Vec<(String, u64)>, Vec<(String, u64)>, u64, u64);
+        let mut shapes: Vec<SpendShape> = Vec::new();
         // A chat run: no step checkpointed, the record
         // states no per-role spend beside its receipt.
         let summary = seed(
@@ -7948,6 +7984,236 @@ mod tests {
                 .any(|line| line == "cost by role: chat 900 µ$"),
             "lines: {chat_lines:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_usage_must_not_lag_record_or_model_call_events() {
+        // ADR-554: the usage twin of ADR-553. The digest
+        // spend now floors at its Completion receipts,
+        // but the digest usage still chose one source
+        // whole: any ModelCall event in the log replaced
+        // the record's usage outright (ADR-111), so a
+        // record stating more attempts than the surviving
+        // log — an imported record beside a partial log,
+        // a lost log tail, a segment whose events never
+        // landed — read as the log's smaller usage, a
+        // role stated only by the record vanished beside
+        // another role's events, and the savings split
+        // certified the smaller story. Neither source
+        // lags the other by writer design alone: the
+        // planner counts each attempt before the wire and
+        // stamps the terminal record from that count, the
+        // sink accumulates the same attempts from their
+        // ModelCall events into checkpoint records, and
+        // both seed from the base record on resume, so
+        // honest sources agree or one is a prefix of the
+        // other and every stated field is a floor on the
+        // attempts that happened. Fixed at the same
+        // digest boundary: the summary usage is the
+        // per-role, per-field floor union of record and
+        // events, raising and never lowering either;
+        // unknown stays unknown only when neither source
+        // states usage, and a recorded empty map beside
+        // no events stays recorded zero.
+        let root = temp_root("summary-usage-floor");
+        type UsageShape = Option<Vec<(String, [u64; 6])>>;
+        let usage = |calls: u64,
+                     system_bytes: u64,
+                     user_bytes: u64,
+                     completion_bytes: u64,
+                     latency_ms_total: u64,
+                     latency_ms_max: u64| RolePromptUsage {
+            calls,
+            system_bytes,
+            user_bytes,
+            completion_bytes,
+            latency_ms_total,
+            latency_ms_max,
+        };
+        let call = |run_id: &str,
+                    role: &str,
+                    system_bytes: u64,
+                    user_bytes: u64,
+                    completion_bytes: u64,
+                    latency_ms: u64| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: role.to_string(),
+                    model: "model-x".to_string(),
+                    system_bytes,
+                    user_bytes,
+                    completion_bytes,
+                    latency_ms,
+                    succeeded: true,
+                },
+            )
+        };
+        let seed = |run_id: &str,
+                    stated: Option<Vec<(&str, RolePromptUsage)>>,
+                    events: Vec<AgentEvent>| {
+            let mut record = RunRecord::new(run_id, "task", "code");
+            record.status = RunStatus::Ok;
+            record.finished_at_ms = Some(record.started_at_ms);
+            record.usage_by_role = stated.map(|pairs| {
+                pairs
+                    .into_iter()
+                    .map(|(role, usage)| (role.to_string(), usage))
+                    .collect()
+            });
+            save_record(&root, &record).unwrap();
+            std::fs::create_dir_all(runs_dir(&root)).unwrap();
+            let lines: Vec<String> = events.iter().map(|event| event.to_json_line()).collect();
+            std::fs::write(
+                events_path(&root, run_id),
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    lines.join("\n") + "\n"
+                },
+            )
+            .unwrap();
+            summarize_run(&root, run_id).unwrap()
+        };
+        let stated = |summary: &RunSummary| -> UsageShape {
+            summary.usage_by_role.as_ref().map(|by_role| {
+                by_role
+                    .iter()
+                    .map(|(role, usage)| {
+                        (
+                            role.clone(),
+                            [
+                                usage.calls,
+                                usage.system_bytes,
+                                usage.user_bytes,
+                                usage.completion_bytes,
+                                usage.latency_ms_total,
+                                usage.latency_ms_max,
+                            ],
+                        )
+                    })
+                    .collect()
+            })
+        };
+        let expect = |pairs: &[(&str, [u64; 6])]| -> UsageShape {
+            Some(
+                pairs
+                    .iter()
+                    .map(|(role, fields)| (role.to_string(), *fields))
+                    .collect(),
+            )
+        };
+        let mut shapes: Vec<(UsageShape, UsageShape)> = Vec::new();
+        // The record ahead of its surviving log: five
+        // recorded coder attempts beside one event.
+        let summary = seed(
+            "run-usage-record-ahead",
+            Some(vec![("code", usage(5, 1_000, 4_000, 500, 5_000, 2_000))]),
+            vec![call("run-usage-record-ahead", "code", 200, 800, 100, 1_000)],
+        );
+        let ahead_totals = (summary.model_calls, summary.prompt_bytes);
+        shapes.push((
+            stated(&summary),
+            expect(&[("code", [5, 1_000, 4_000, 500, 5_000, 2_000])]),
+        ));
+        // A role stated only by the record beside
+        // another role's events: the Boss seat must not
+        // vanish from the usage or the savings split.
+        let summary = seed(
+            "run-usage-role-union",
+            Some(vec![("boss", usage(2, 200, 1_800, 100, 400, 300))]),
+            vec![call("run-usage-role-union", "code", 200, 800, 100, 1_000)],
+        );
+        let savings_split = summary
+            .savings
+            .as_ref()
+            .map(|savings| (savings.boss_calls, savings.coder_calls));
+        shapes.push((
+            stated(&summary),
+            expect(&[
+                ("boss", [2, 200, 1_800, 100, 400, 300]),
+                ("code", [1, 200, 800, 100, 1_000, 1_000]),
+            ]),
+        ));
+        // Each source ahead on different fields: every
+        // field floors at the higher stated value.
+        let summary = seed(
+            "run-usage-field-floors",
+            Some(vec![("code", usage(5, 100, 100, 10, 100, 90))]),
+            vec![
+                call("run-usage-field-floors", "code", 500, 500, 100, 200),
+                call("run-usage-field-floors", "code", 500, 500, 100, 100),
+            ],
+        );
+        shapes.push((
+            stated(&summary),
+            expect(&[("code", [5, 1_000, 1_000, 200, 300, 200])]),
+        ));
+        // Survivors bind as before: events ahead of a
+        // checkpoint-lagged record, events beside no
+        // recorded usage, recorded usage beside no
+        // events, recorded empty beside no events,
+        // unknown beside neither, and a ModelCall the
+        // loader skips as nameless floors nothing.
+        let summary = seed(
+            "run-usage-events-ahead",
+            Some(vec![("code", usage(1, 100, 100, 10, 50, 50))]),
+            vec![
+                call("run-usage-events-ahead", "code", 200, 800, 100, 1_000),
+                call("run-usage-events-ahead", "code", 200, 800, 100, 500),
+            ],
+        );
+        shapes.push((
+            stated(&summary),
+            expect(&[("code", [2, 400, 1_600, 200, 1_500, 1_000])]),
+        ));
+        let summary = seed(
+            "run-usage-events-only",
+            None,
+            vec![call("run-usage-events-only", "code", 200, 800, 100, 1_000)],
+        );
+        shapes.push((
+            stated(&summary),
+            expect(&[("code", [1, 200, 800, 100, 1_000, 1_000])]),
+        ));
+        let summary = seed(
+            "run-usage-record-only",
+            Some(vec![("code", usage(3, 300, 700, 50, 900, 400))]),
+            Vec::new(),
+        );
+        shapes.push((
+            stated(&summary),
+            expect(&[("code", [3, 300, 700, 50, 900, 400])]),
+        ));
+        let summary = seed("run-usage-recorded-zero", Some(Vec::new()), Vec::new());
+        assert_eq!(summary.model_calls, Some(0));
+        shapes.push((stated(&summary), expect(&[])));
+        let summary = seed("run-usage-unknown", None, Vec::new());
+        assert_eq!(summary.model_calls, None);
+        shapes.push((stated(&summary), None));
+        let summary = seed(
+            "run-usage-skipped",
+            Some(vec![("code", usage(1, 100, 100, 10, 50, 50))]),
+            vec![call("run-usage-skipped", "", 9_000, 9_000, 900, 9_000)],
+        );
+        assert_eq!(summary.events_skipped, 1);
+        shapes.push((
+            stated(&summary),
+            expect(&[("code", [1, 100, 100, 10, 50, 50])]),
+        ));
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted)| actual != wanted)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "digest usage lagging a stated source: {lagging:?}"
+        );
+        assert_eq!(ahead_totals, (Some(5), Some(5_000)));
+        assert_eq!(savings_split, Some((2, 1)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
