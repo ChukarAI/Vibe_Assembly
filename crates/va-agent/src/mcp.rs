@@ -107,8 +107,8 @@ use va_harness::agent_run::{
     preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    derive_run_next_action, floored_cost_fields, floored_run_counters, load_record, now_ms,
-    read_events, read_run_lock, request_cancel, run_diff, summarize_run, CancelOutcome,
+    derive_run_next_action, floored_run_state, load_record, now_ms, read_events, read_run_lock,
+    request_cancel, run_diff, summarize_run, CancelOutcome,
 };
 use va_harness::chat_store::{
     append_message, conversation_path, create_conversation, list_conversations, load_conversation,
@@ -3808,12 +3808,14 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                             continue;
                         }
                     }
-                    // ADR-557: the row counters floor at
-                    // the same stated sources the digest
-                    // floors at, never the record verbatim
-                    // beside a digest stating more.
-                    let counters = floored_run_counters(r, record);
-                    let (cost_state, measured_cost_micros) = floored_cost_fields(record, &counters);
+                    // ADR-557/559: the row counters and
+                    // cost honesty floor at the same
+                    // stated sources the digest floors
+                    // at, never the record verbatim beside
+                    // a digest stating more.
+                    let (counters, honesty) = floored_run_state(r, record);
+                    let cost_state = honesty.cost_state;
+                    let measured_cost_micros = honesty.measured_cost_micros;
                     rows.push(json!({
                         "run_id": record.run_id,
                         "mode": record.mode,
@@ -3831,7 +3833,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         // is known (unknown is never $0).
                         "cost_state": cost_state.as_str(),
                         "measured_cost_micros": measured_cost_micros,
-                        "unknown_cost_calls": record.unknown_cost_calls,
+                        "unknown_cost_calls": honesty.unknown_cost_calls,
                         "created_at_ms": record.created_at_ms,
                         "resumes": record.resumes,
                     }));
@@ -3857,11 +3859,12 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 "status" => {
                     let record = load_record(r, &run_id).map_err(|e| agent_error_json(&e))?;
                     let mut doc = serde_json::to_value(&record).unwrap_or(Value::Null);
-                    // ADR-557: status states the floored
-                    // counters the digest states, not the
-                    // record verbatim beside a log stating
-                    // more; the record file is untouched.
-                    let counters = floored_run_counters(r, &record);
+                    // ADR-557/559: status states the
+                    // floored counters and cost honesty
+                    // the digest states, not the record
+                    // verbatim beside a log stating more;
+                    // the record file is untouched.
+                    let (counters, honesty) = floored_run_state(r, &record);
                     doc["steps"] = json!(counters.steps);
                     doc["current_step"] = json!(record.current_step.max(counters.steps));
                     doc["patches"] = json!(counters.patches);
@@ -3870,14 +3873,31 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     doc["cost_micros"] = json!(counters.cost_micros);
                     doc["duration_ms"] = json!(counters.duration_ms);
                     doc["files_touched"] = json!(counters.files_touched);
-                    let (cost_state, measured_cost_micros) =
-                        floored_cost_fields(&record, &counters);
+                    let cost_state = honesty.cost_state;
+                    let measured_cost_micros = honesty.measured_cost_micros;
                     doc["cost_state"] = json!(cost_state.as_str());
                     match measured_cost_micros {
                         Some(measured) => doc["measured_cost_micros"] = json!(measured),
                         None => {
                             if let Some(object) = doc.as_object_mut() {
                                 object.remove("measured_cost_micros");
+                            }
+                        }
+                    }
+                    match honesty.unknown_cost_calls {
+                        Some(unknown) => doc["unknown_cost_calls"] = json!(unknown),
+                        None => {
+                            if let Some(object) = doc.as_object_mut() {
+                                object.remove("unknown_cost_calls");
+                            }
+                        }
+                    }
+                    doc["cost_by_role"] = json!(honesty.cost_by_role);
+                    match &honesty.usage_by_role {
+                        Some(usage) => doc["usage_by_role"] = json!(usage),
+                        None => {
+                            if let Some(object) = doc.as_object_mut() {
+                                object.remove("usage_by_role");
                             }
                         }
                     }
@@ -7762,6 +7782,328 @@ mod tests {
         assert!(
             lagging.is_empty(),
             "list/status counters lagging a stated source: {lagging:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_run_list_and_status_honesty_must_not_lag_a_stated_source() {
+        // ADR-559: the list/status twin of ADR-558.
+        // The digest cost honesty floors at every
+        // stated source, but the list rows and the
+        // status document still stated the record's
+        // unknown_cost_calls, usage, and per-role
+        // spend verbatim beside floored counters, so
+        // the same run certified a measured cost with
+        // no unpriced call in the list while its own
+        // digest stated five, and status stated the
+        // checkpoint-lagged usage and role spend the
+        // log disproves. No source lags another by
+        // writer design alone (ADR-553/554/558): the
+        // planner counts each attempt before the wire
+        // and stamps the terminal record from that
+        // count, the sink mints each receipt from the
+        // ModelCall events it observed and stamps the
+        // record cost fields from the base segment
+        // plus those receipts, and a Completion
+        // receipt states the role and run totals its
+        // segment had spent, so every stated call
+        // count, unpriced count, measured sum, and
+        // role spend floors what happened. The floor
+        // raises, never lowers: a record ahead of its
+        // log, an honest complete run, and a run
+        // stating nothing read exactly as before.
+        use va_harness::agent_events::AgentEventKind;
+        use va_harness::agent_runs::{append_event, save_record, RunRecord, RunStatus};
+        use va_harness::live_planner::RolePromptUsage;
+        use va_harness::receipt::{CostState, SliceReceipt};
+        let root = mcp_temp_root("list-status-honesty-floor");
+        let call = |run_id: &str| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: "code".to_string(),
+                    model: "coder:free".to_string(),
+                    system_bytes: 100,
+                    user_bytes: 900,
+                    completion_bytes: 50,
+                    latency_ms: 300,
+                    succeeded: true,
+                },
+            )
+        };
+        let priced = |run_id: &str, micros: u64, total: u64| {
+            AgentEvent::new(
+                run_id,
+                1,
+                11,
+                AgentEventKind::Completion {
+                    role: "code".to_string(),
+                    model: "coder:free".to_string(),
+                    cost_micros: micros,
+                    total_cost_micros: total,
+                    role_total_cost_micros: total,
+                },
+            )
+        };
+        let receipt = |run_id: &str, calls: u64, priced_calls: u64, measured: Option<u64>| {
+            let unknown = calls - priced_calls;
+            AgentEvent::new(
+                run_id,
+                1,
+                12,
+                AgentEventKind::SliceReceipt {
+                    receipt: SliceReceipt {
+                        step: 1,
+                        action: "patch src/a.rs".to_string(),
+                        outcome: "unverified".to_string(),
+                        models: vec!["coder:free".to_string()],
+                        calls,
+                        failed_calls: 0,
+                        prompt_bytes: calls * 1_000,
+                        completion_bytes: calls * 50,
+                        boss_calls: 0,
+                        boss_prompt_bytes: 0,
+                        boss_completion_bytes: 0,
+                        coder_calls: calls,
+                        coder_prompt_bytes: calls * 1_000,
+                        coder_completion_bytes: calls * 50,
+                        latency_ms_total: calls * 300,
+                        latency_ms_max: 300,
+                        patches: 0,
+                        gate_command: None,
+                        gate_passed: None,
+                        gate_tree: None,
+                        cost_state: if unknown == 0 {
+                            CostState::Measured
+                        } else if priced_calls > 0 {
+                            CostState::Partial
+                        } else {
+                            CostState::Unknown
+                        },
+                        measured_cost_micros: measured,
+                        priced_calls,
+                        unknown_cost_calls: unknown,
+                        quota_signals: Vec::new(),
+                        detail: String::new(),
+                    },
+                },
+            )
+        };
+        // Seed one record beside its log. The record
+        // fields ride in one tuple: state, measured,
+        // unknown, cost, usage calls (`None` usage
+        // unrecorded), stated code-role spend.
+        let seed = |run_id: &str,
+                    fields: (CostState, Option<u64>, Option<u64>, u64, Option<u64>, u64),
+                    events: Vec<AgentEvent>| {
+            let mut record = RunRecord::new(run_id, "task", "code");
+            record.status = RunStatus::Ok;
+            record.finished_at_ms = Some(record.started_at_ms);
+            record.cost_state = fields.0;
+            record.measured_cost_micros = fields.1;
+            record.unknown_cost_calls = fields.2;
+            record.cost_micros = fields.3;
+            record.usage_by_role = fields.4.map(|calls| {
+                if calls == 0 {
+                    BTreeMap::new()
+                } else {
+                    BTreeMap::from([(
+                        "code".to_string(),
+                        RolePromptUsage {
+                            calls,
+                            ..Default::default()
+                        },
+                    )])
+                }
+            });
+            if fields.5 > 0 {
+                record.cost_by_role.insert("code".to_string(), fields.5);
+            }
+            save_record(&root, &record).unwrap();
+            for event in &events {
+                append_event(&root, run_id, event);
+            }
+        };
+        // Receipts ahead of the record: five receipted
+        // unpriced calls beside a record stating a
+        // measured cost and no unpriced call.
+        seed(
+            "run-row-receipts",
+            (CostState::Measured, Some(420), Some(0), 420, Some(1), 420),
+            vec![
+                call("run-row-receipts"),
+                priced("run-row-receipts", 420, 420),
+                receipt("run-row-receipts", 5, 0, None),
+            ],
+        );
+        // Log ahead of the record: three unpriced
+        // attempts beside a record stating measured
+        // zero and no usage at all.
+        seed(
+            "run-row-log",
+            (CostState::Measured, Some(0), Some(0), 0, Some(0), 0),
+            vec![
+                call("run-row-log"),
+                call("run-row-log"),
+                call("run-row-log"),
+            ],
+        );
+        // Role spend lagging its Completion receipt:
+        // the record states ten for the code role
+        // beside a receipt stating nine hundred.
+        seed(
+            "run-row-role-spend",
+            (CostState::Measured, Some(10), Some(0), 10, Some(1), 10),
+            vec![
+                call("run-row-role-spend"),
+                priced("run-row-role-spend", 900, 900),
+            ],
+        );
+        // Survivors bind as before: a record ahead of
+        // its log, an honest complete run, and a run
+        // stating nothing.
+        seed(
+            "run-row-record-ahead",
+            (CostState::Partial, Some(100), Some(4), 100, Some(5), 100),
+            vec![
+                call("run-row-record-ahead"),
+                priced("run-row-record-ahead", 420, 420),
+                receipt("run-row-record-ahead", 1, 1, Some(420)),
+            ],
+        );
+        seed(
+            "run-row-honest",
+            (CostState::Measured, Some(840), Some(0), 840, Some(2), 840),
+            vec![
+                call("run-row-honest"),
+                priced("run-row-honest", 420, 420),
+                call("run-row-honest"),
+                priced("run-row-honest", 420, 840),
+                receipt("run-row-honest", 2, 2, Some(840)),
+            ],
+        );
+        seed(
+            "run-row-nothing",
+            (CostState::Unknown, None, None, 0, None, 0),
+            Vec::new(),
+        );
+        type RowShape = (String, Option<u64>, Option<u64>);
+        type StatusShape = (String, Option<u64>, Option<u64>, Option<u64>, Option<u64>);
+        let listed = call_tool(&root, "vibe_assembly_agent_runs", json!({"action": "list"}));
+        let doc = tool_doc(&listed);
+        let row = |run_id: &str| -> RowShape {
+            let row = doc["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["run_id"] == run_id)
+                .unwrap_or_else(|| panic!("row {run_id}: {doc}"));
+            (
+                row["cost_state"].as_str().unwrap().to_string(),
+                row["measured_cost_micros"].as_u64(),
+                row["unknown_cost_calls"].as_u64(),
+            )
+        };
+        let status = |run_id: &str| -> StatusShape {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_agent_runs",
+                json!({"action": "status", "run_id": run_id}),
+            );
+            let doc = tool_doc(&resp);
+            (
+                doc["cost_state"].as_str().unwrap().to_string(),
+                doc["measured_cost_micros"].as_u64(),
+                doc["unknown_cost_calls"].as_u64(),
+                doc.get("usage_by_role").map(|by_role| {
+                    by_role
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .map(|usage| usage["calls"].as_u64().unwrap())
+                        .sum()
+                }),
+                doc["cost_by_role"]["code"].as_u64(),
+            )
+        };
+        let shapes: Vec<((RowShape, StatusShape), (RowShape, StatusShape))> = vec![
+            (
+                (row("run-row-receipts"), status("run-row-receipts")),
+                (
+                    ("partial".to_string(), Some(420), Some(5)),
+                    (
+                        "partial".to_string(),
+                        Some(420),
+                        Some(5),
+                        Some(1),
+                        Some(420),
+                    ),
+                ),
+            ),
+            (
+                (row("run-row-log"), status("run-row-log")),
+                (
+                    ("unknown".to_string(), None, Some(3)),
+                    ("unknown".to_string(), None, Some(3), Some(3), None),
+                ),
+            ),
+            (
+                (row("run-row-role-spend"), status("run-row-role-spend")),
+                (
+                    ("measured".to_string(), Some(900), Some(0)),
+                    (
+                        "measured".to_string(),
+                        Some(900),
+                        Some(0),
+                        Some(1),
+                        Some(900),
+                    ),
+                ),
+            ),
+            (
+                (row("run-row-record-ahead"), status("run-row-record-ahead")),
+                (
+                    ("partial".to_string(), Some(420), Some(4)),
+                    (
+                        "partial".to_string(),
+                        Some(420),
+                        Some(4),
+                        Some(5),
+                        Some(420),
+                    ),
+                ),
+            ),
+            (
+                (row("run-row-honest"), status("run-row-honest")),
+                (
+                    ("measured".to_string(), Some(840), Some(0)),
+                    (
+                        "measured".to_string(),
+                        Some(840),
+                        Some(0),
+                        Some(2),
+                        Some(840),
+                    ),
+                ),
+            ),
+            (
+                (row("run-row-nothing"), status("run-row-nothing")),
+                (
+                    ("unknown".to_string(), None, None),
+                    ("unknown".to_string(), None, None, None, None),
+                ),
+            ),
+        ];
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted)| actual != wanted)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "list/status honesty lagging a stated source: {lagging:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

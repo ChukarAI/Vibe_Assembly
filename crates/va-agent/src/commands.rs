@@ -40,9 +40,9 @@ use va_harness::agent_run::{
     should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    derive_run_next_action, floored_cost_fields, floored_run_counters, load_record, now_ms,
-    read_events, read_run_lock, request_cancel, run_diff, savings_meter, scan_run_records,
-    summarize_run, CancelOutcome, RunRecord, RunSummary,
+    derive_run_next_action, floored_run_state, load_record, now_ms, read_events, read_run_lock,
+    request_cancel, run_diff, savings_meter, scan_run_records, summarize_run, CancelOutcome,
+    RunRecord, RunSummary,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
@@ -3687,12 +3687,14 @@ pub fn run_agent(
                         continue;
                     }
                 }
-                // ADR-557: the row counters floor at
-                // the same stated sources the digest
-                // floors at, never the record verbatim
-                // beside a digest stating more.
-                let counters = floored_run_counters(root, record);
-                let (cost_state, measured_cost_micros) = floored_cost_fields(record, &counters);
+                // ADR-557/559: the row counters and cost
+                // honesty floor at the same stated
+                // sources the digest floors at, never the
+                // record verbatim beside a digest stating
+                // more.
+                let (counters, honesty) = floored_run_state(root, record);
+                let cost_state = honesty.cost_state;
+                let measured_cost_micros = honesty.measured_cost_micros;
                 rows.push(serde_json::json!({
                     "run_id": record.run_id,
                     "mode": record.mode,
@@ -3710,16 +3712,12 @@ pub fn run_agent(
                     // is actually known.
                     "cost_state": cost_state.as_str(),
                     "measured_cost_micros": measured_cost_micros,
-                    "unknown_cost_calls": record.unknown_cost_calls,
+                    "unknown_cost_calls": honesty.unknown_cost_calls,
                     "cost_label": cost_label(
                         cost_state,
                         measured_cost_micros,
-                        record.unknown_cost_calls,
-                        record
-                            .usage_by_role
-                            .as_ref()
-                            .map(|by_role| by_role.values().map(|u| u.calls).sum())
-                            .unwrap_or(0),
+                        honesty.unknown_cost_calls,
+                        honesty.model_calls,
                     ),
                     "created_at_ms": record.created_at_ms,
                     "resumes": record.resumes,
@@ -3803,12 +3801,14 @@ pub fn run_agent(
             let now = now_ms();
             let (stop_reason, budget_kind, resumable, next_action, next_action_detail) =
                 derive_run_next_action(root, &record, now);
-            // ADR-557: status states the floored
-            // counters the digest states, not the
-            // record verbatim beside a log stating
-            // more; the record file is untouched.
-            let counters = floored_run_counters(root, &record);
-            let (cost_state, measured_cost_micros) = floored_cost_fields(&record, &counters);
+            // ADR-557/559: status states the floored
+            // counters and cost honesty the digest
+            // states, not the record verbatim beside a
+            // log stating more; the record file is
+            // untouched.
+            let (counters, honesty) = floored_run_state(root, &record);
+            let cost_state = honesty.cost_state;
+            let measured_cost_micros = honesty.measured_cost_micros;
             if *json {
                 let mut doc = serde_json::to_value(&record).unwrap_or_default();
                 doc["steps"] = serde_json::json!(counters.steps);
@@ -3825,6 +3825,23 @@ pub fn run_agent(
                     None => {
                         if let Some(object) = doc.as_object_mut() {
                             object.remove("measured_cost_micros");
+                        }
+                    }
+                }
+                match honesty.unknown_cost_calls {
+                    Some(unknown) => doc["unknown_cost_calls"] = serde_json::json!(unknown),
+                    None => {
+                        if let Some(object) = doc.as_object_mut() {
+                            object.remove("unknown_cost_calls");
+                        }
+                    }
+                }
+                doc["cost_by_role"] = serde_json::json!(honesty.cost_by_role);
+                match &honesty.usage_by_role {
+                    Some(usage) => doc["usage_by_role"] = serde_json::json!(usage),
+                    None => {
+                        if let Some(object) = doc.as_object_mut() {
+                            object.remove("usage_by_role");
                         }
                     }
                 }
@@ -3862,12 +3879,8 @@ pub fn run_agent(
                     cost_label(
                         cost_state,
                         measured_cost_micros,
-                        record.unknown_cost_calls,
-                        record
-                            .usage_by_role
-                            .as_ref()
-                            .map(|by_role| by_role.values().map(|u| u.calls).sum())
-                            .unwrap_or(0),
+                        honesty.unknown_cost_calls,
+                        honesty.model_calls,
                     ),
                     elapsed
                 );

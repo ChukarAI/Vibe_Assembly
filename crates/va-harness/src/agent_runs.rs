@@ -5241,37 +5241,230 @@ fn counter_floors(record: &RunRecord, events: &[AgentEvent]) -> FlooredRunCounte
 /// stated record keeps the record, since the floor
 /// raises and never lowers.
 pub fn floored_run_counters(root: &Path, record: &RunRecord) -> FlooredRunCounters {
+    floored_run_state(root, record).0
+}
+
+/// ADR-558/559: a run's cost honesty floored at
+/// every stated source, one derivation for the
+/// digest, the status document, and the list rows.
+/// Choosing one source whole certified a measured
+/// cost beside receipts or a record stating unpriced
+/// calls, zero unreceipted calls beside a record
+/// stating more attempts than the receipts cover, a
+/// measured sum lagging a terminal priced total, and
+/// usage and per-role spend lagging the log beside
+/// floored counters. No source lags another by
+/// writer design alone: the planner counts each
+/// attempt before the wire and stamps the terminal
+/// record from that count (ADR-554), the sink mints
+/// each receipt from the ModelCall events it
+/// observed in wire order and stamps the record cost
+/// fields from the base segment plus those receipts,
+/// a Completion receipt states the role and run
+/// totals its segment had spent (ADR-553), and a
+/// terminal statement states the priced total its
+/// segment finalized, so every stated call count,
+/// unpriced count, measured sum, and role spend is
+/// a floor on what happened. The floor raises, never
+/// lowers: unknown stays unknown only when no source
+/// states a measured sum or a priced attempt,
+/// priced spend with no unpriced count stated reads
+/// partial with the count unrecorded unless the
+/// record itself states that sum as measured, a
+/// recorded-empty usage map still states measured
+/// zero, a run stating nothing still states unknown
+/// with no counts invented, a pre-receipt log still
+/// states no unreceipted calls since no receipt era
+/// covered it, and events the loader skips as
+/// incoherent never reach this slice, so they floor
+/// nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlooredRunHonesty {
+    pub cost_state: CostState,
+    pub measured_cost_micros: Option<u64>,
+    pub unknown_cost_calls: Option<u64>,
+    /// The highest call count any stated source
+    /// states, for the cost label beside the floored
+    /// honesty fields.
+    pub model_calls: u64,
+    pub usage_by_role: Option<BTreeMap<String, RolePromptUsage>>,
+    pub cost_by_role: BTreeMap<String, u64>,
+    pub unreceipted_calls: u64,
+    pub quota_signals: Vec<QuotaSignal>,
+    pub slice_receipts: Vec<SliceReceipt>,
+}
+
+fn honesty_floors(
+    record: &RunRecord,
+    events: &[AgentEvent],
+    counters: &FlooredRunCounters,
+) -> FlooredRunHonesty {
+    let event_usage = event_usage_of(events);
+    let log_calls: u64 = event_usage.values().map(|u| u.calls).sum();
+    let usage_by_role = usage_floor_union(record.usage_by_role.as_ref(), &event_usage);
+    let usage_calls = usage_by_role
+        .as_ref()
+        .map(|by_role| by_role.values().map(|u| u.calls).sum::<u64>())
+        .unwrap_or(0);
+    let mut slice_receipts: Vec<SliceReceipt> = Vec::new();
+    let mut receipt_role_spend: BTreeMap<String, u64> = BTreeMap::new();
+    let mut log_accumulator = SliceAccumulator::new();
+    for event in events {
+        log_accumulator.observe(&event.kind);
+        match &event.kind {
+            AgentEventKind::SliceReceipt { receipt } => {
+                slice_receipts.push(receipt.clone());
+            }
+            AgentEventKind::Completion {
+                role,
+                role_total_cost_micros,
+                ..
+            } => {
+                let floor = receipt_role_spend.entry(role.clone()).or_default();
+                *floor = (*floor).max(*role_total_cost_micros);
+            }
+            _ => {}
+        }
+    }
+    let mut cost_by_role = record.cost_by_role.clone();
+    for (role, floor) in &receipt_role_spend {
+        let stated = cost_by_role.entry(role.clone()).or_default();
+        *stated = (*stated).max(*floor);
+    }
+    cost_by_role.retain(|role, spent| *spent > 0 || record.cost_by_role.contains_key(role));
+    let receipt_agg = ReceiptAggregate::from_receipts(&slice_receipts);
+    let model_calls = log_calls.max(usage_calls).max(receipt_agg.calls);
+    let unreceipted_calls = if slice_receipts.is_empty() {
+        0
+    } else {
+        model_calls.saturating_sub(receipt_agg.calls)
+    };
+    let pseudo = (log_calls > 0).then(|| {
+        log_accumulator.finish(
+            0,
+            "run".to_string(),
+            "aggregate".to_string(),
+            None,
+            None,
+            String::new(),
+        )
+    });
+    // Quota signals union: receipts carry terminal-error
+    // signals the whole-log accumulator cannot see, and
+    // the accumulator carries fallback signals from
+    // pre-receipt logs.
+    let mut quota_signals = receipt_agg.quota_signals.clone();
+    if let Some(pseudo) = &pseudo {
+        for signal in &pseudo.quota_signals {
+            if !quota_signals
+                .iter()
+                .any(|s| s.model == signal.model && s.kind == signal.kind)
+            {
+                quota_signals.push(signal.clone());
+            }
+        }
+    }
+    let unknown_floor = [
+        pseudo.as_ref().map(|p| p.unknown_cost_calls),
+        (!slice_receipts.is_empty()).then_some(receipt_agg.unknown_cost_calls),
+        record.unknown_cost_calls,
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let measured_floor = [
+        pseudo.as_ref().and_then(|p| p.measured_cost_micros),
+        (!slice_receipts.is_empty())
+            .then_some(receipt_agg.measured_cost_micros)
+            .flatten(),
+        record.measured_cost_micros,
+        (counters.cost_micros > 0).then_some(counters.cost_micros),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let priced_floor = pseudo
+        .as_ref()
+        .map(|p| p.priced_calls)
+        .unwrap_or(0)
+        .max(receipt_agg.priced_calls);
+    let recorded_empty_usage = matches!(&record.usage_by_role, Some(by_role) if by_role.is_empty());
+    let (cost_state, measured_cost_micros, unknown_cost_calls) =
+        if unknown_floor.is_some_and(|unknown| unknown > 0) {
+            if priced_floor > 0 || measured_floor.is_some_and(|measured| measured > 0) {
+                (
+                    CostState::Partial,
+                    Some(measured_floor.unwrap_or(0)),
+                    unknown_floor,
+                )
+            } else {
+                (CostState::Unknown, None, unknown_floor)
+            }
+        } else if unknown_floor.is_some() {
+            (
+                CostState::Measured,
+                Some(measured_floor.unwrap_or(0)),
+                unknown_floor,
+            )
+        } else if measured_floor.is_some() {
+            // Priced spend stated with no unpriced count
+            // stated beside it: completeness is proven
+            // only when the record itself states the
+            // measured sum as measured, exactly as the
+            // record branch read it before; a priced
+            // total above the measured field, or beside
+            // no measured field, reads partial with the
+            // count unrecorded, never invented zero.
+            if record.cost_state == CostState::Measured
+                && record.measured_cost_micros.is_some()
+                && measured_floor == record.measured_cost_micros
+            {
+                (CostState::Measured, measured_floor, None)
+            } else {
+                (CostState::Partial, measured_floor, None)
+            }
+        } else if recorded_empty_usage {
+            (CostState::Measured, Some(0), Some(0))
+        } else if record.cost_state == CostState::Partial {
+            // A partial statement with no stated floor
+            // beside it keeps its state; completeness
+            // and the sum stay unrecorded, never zero.
+            (CostState::Partial, None, None)
+        } else {
+            (CostState::Unknown, None, None)
+        };
+    FlooredRunHonesty {
+        cost_state,
+        measured_cost_micros,
+        unknown_cost_calls,
+        model_calls,
+        usage_by_role,
+        cost_by_role,
+        unreceipted_calls,
+        quota_signals,
+        slice_receipts,
+    }
+}
+
+/// The floored counters and cost honesty a status or
+/// list surface states for one already-loaded record
+/// (ADR-557/559): the same derivations the digest
+/// states, reading the run's event log once under
+/// the same per-log byte and count caps. A missing
+/// or unreadable log beside a stated record keeps
+/// the record, since the floors raise and never
+/// lower.
+pub fn floored_run_state(
+    root: &Path,
+    record: &RunRecord,
+) -> (FlooredRunCounters, FlooredRunHonesty) {
     let events = match read_events(root, &record.run_id) {
         Ok((events, _skipped)) => events,
         Err(_) => Vec::new(),
     };
-    counter_floors(record, &events)
-}
-
-/// ADR-557: the cost-honesty fields a status or list
-/// surface states beside the floored cost. A receipt
-/// or terminal statement stating priced spend above
-/// the record's measured sum states measured spend
-/// the row must not lag, so the measured sum floors
-/// at the floored cost; completeness beside that
-/// raise is proven only by a stated zero unpriced
-/// count, so any other raise reads partial, exactly
-/// as the digest's record branch reads recorded
-/// spend above the measured field. No raise keeps
-/// the record's stated state and sum.
-pub fn floored_cost_fields(
-    record: &RunRecord,
-    counters: &FlooredRunCounters,
-) -> (CostState, Option<u64>) {
-    if counters.cost_micros > record.measured_cost_micros.unwrap_or(0) {
-        if record.unknown_cost_calls == Some(0) {
-            (CostState::Measured, Some(counters.cost_micros))
-        } else {
-            (CostState::Partial, Some(counters.cost_micros))
-        }
-    } else {
-        (record.cost_state, record.measured_cost_micros)
-    }
+    let counters = counter_floors(record, &events);
+    let honesty = honesty_floors(record, &events, &counters);
+    (counters, honesty)
 }
 
 /// Build the digest for a finished (or in-flight) run. The record is
@@ -5320,27 +5513,8 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     let mut completion_reviews = 0u32;
     let mut budget_downgrades = 0u32;
     let mut budget_downgrade_detail: Vec<String> = Vec::new();
-    // ADR-111: usage rebuilt from ModelCall events. The log is
-    // appended per attempt, so it covers a segment that died
-    // before its terminal record write; the record is the
-    // fallback when the log is missing/older.
-    let mut event_usage: BTreeMap<String, RolePromptUsage> = BTreeMap::new();
-    // ADR-553: the spend floors the Completion receipts
-    // state — the highest per-role total and the highest
-    // run total any surviving receipt carries.
-    let mut receipt_role_spend: BTreeMap<String, u64> = BTreeMap::new();
-    // ADR-143: slice receipts from the log, plus a whole-log
-    // accumulator as the cost-honesty fallback for runs recorded
-    // before receipts existed (and for a tail that died before
-    // its slice could receipt).
-    let mut slice_receipts: Vec<SliceReceipt> = Vec::new();
-    let mut log_accumulator = SliceAccumulator::new();
     for event in &events {
-        log_accumulator.observe(&event.kind);
         match &event.kind {
-            AgentEventKind::SliceReceipt { receipt } => {
-                slice_receipts.push(receipt.clone());
-            }
             AgentEventKind::FallbackUsed {
                 role,
                 failed_model,
@@ -5352,22 +5526,6 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                     fallback_detail
                         .push(format!("{role}: {failed_model} → {next_model} ({reason})"));
                 }
-            }
-            AgentEventKind::ModelCall {
-                role,
-                system_bytes,
-                user_bytes,
-                completion_bytes,
-                latency_ms,
-                ..
-            } => {
-                let usage = event_usage.entry(role.clone()).or_default();
-                usage.calls = usage.calls.saturating_add(1);
-                usage.system_bytes = usage.system_bytes.saturating_add(*system_bytes);
-                usage.user_bytes = usage.user_bytes.saturating_add(*user_bytes);
-                usage.completion_bytes = usage.completion_bytes.saturating_add(*completion_bytes);
-                usage.latency_ms_total = usage.latency_ms_total.saturating_add(*latency_ms);
-                usage.latency_ms_max = usage.latency_ms_max.max(*latency_ms);
             }
             AgentEventKind::ScopeDenied { .. } => scope_denials += 1,
             AgentEventKind::CostExceeded { .. } => cost_exceeded_events += 1,
@@ -5429,14 +5587,6 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                     }
                 }
             }
-            AgentEventKind::Completion {
-                role,
-                role_total_cost_micros,
-                ..
-            } => {
-                let floor = receipt_role_spend.entry(role.clone()).or_default();
-                *floor = (*floor).max(*role_total_cost_micros);
-            }
             AgentEventKind::DeadlineWarning { .. } => deadline_warnings += 1,
             AgentEventKind::CompletionReview { .. } => completion_reviews += 1,
             AgentEventKind::BudgetDowngrade {
@@ -5457,76 +5607,23 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             _ => {}
         }
     }
-    // ADR-111 usage sources: ModelCall events (the log is
-    // appended per attempt, so it covers a segment that
-    // died before its terminal record write) and the
-    // record's recorded usage; neither states usage for a
-    // pre-ADR-111 run, which reads unknown (`None`),
-    // never zero calls.
-    let log_calls: u64 = event_usage.values().map(|u| u.calls).sum();
-    // ADR-554: the digest usage never lags a stated
-    // source, as the digest spend never lags its
-    // receipts (ADR-553). Choosing the events whole
-    // whenever any ModelCall survived certified the
-    // log's smaller usage beside a record stating more
-    // attempts (an imported record beside a partial log,
-    // a lost log tail), dropped a role stated only by
-    // the record beside another role's events, and fed
-    // the savings split the smaller story. The planner
-    // counts each attempt before the wire and stamps
-    // the terminal record from that count, the sink
-    // accumulates the same attempts from their ModelCall
-    // events into checkpoint records, and both seed from
-    // the base record on resume, so honest sources agree
-    // or one is a prefix of the other and every stated
-    // field floors the attempts that happened. The
-    // summary usage is the per-role, per-field floor
-    // union of both sources, raising and never lowering
-    // either; a recorded empty map beside no events
-    // stays recorded zero, and unknown stays unknown
-    // only when neither source states usage.
-    let usage_by_role = usage_floor_union(record.usage_by_role.as_ref(), &event_usage);
-    // ADR-553: the digest spend never lags its own
-    // receipts. The record's per-role map copies in only
-    // at a checkpoint or finished step and the terminal
-    // write stamps the planner total without restamping
-    // the map (a chat run checkpoints no step at all), so
-    // the stated map and, beside a mid-run snapshot or a
-    // death after a receipt appended, the stated total
-    // lag the log by writer design — but stating the lag
-    // verbatim beside receipts stating higher totals
-    // certified spend the run's own log disproves. Each
-    // receipt's role total is a floor on that role's
-    // spend (the planner seeds the role from the base
-    // record and adds every priced attempt before
-    // stamping; a parallel group's receipt states its
-    // own seeded share, so the highest stated total
-    // floors, never the last), and its run total floors
-    // the digest total the same way. The floor raises,
-    // never lowers: a record ahead of its log (imported,
-    // a lost tail) keeps its stated spend, and a
-    // priced-at-zero receipt beside no stated entry
-    // states nothing new.
-    let mut cost_by_role = record.cost_by_role.clone();
-    for (role, floor) in &receipt_role_spend {
-        let stated = cost_by_role.entry(role.clone()).or_default();
-        *stated = (*stated).max(*floor);
-    }
-    cost_by_role.retain(|role, spent| *spent > 0 || record.cost_by_role.contains_key(role));
-    // ADR-555/557: the digest counters never lag a
-    // stated source, as the digest spend and usage
-    // never lag theirs (ADR-553, ADR-554), through the
-    // one counter-floor derivation the status and list
+    // ADR-555/557/558/559: the digest counters and
+    // cost honesty never lag a stated source, through
+    // the one floor derivation the status and list
     // surfaces state too, so no surface certifies a
     // smaller story than the digest beside it.
     let counters = counter_floors(&record, &events);
+    let honesty = honesty_floors(&record, &events, &counters);
+    let usage_by_role = honesty.usage_by_role.clone();
+    let cost_by_role = honesty.cost_by_role.clone();
+    let slice_receipts = honesty.slice_receipts.clone();
     let cost_micros = counters.cost_micros;
     let steps = counters.steps;
     let patches = counters.patches;
     let verifications = counters.verifications;
     let judge_rejections = counters.judge_rejections;
     let duration_ms = counters.duration_ms;
-    let files_touched = counters.files_touched;
+    let files_touched = counters.files_touched.clone();
     let usage_total = usage_by_role.as_ref().map(|by_role| {
         let mut total = RolePromptUsage::default();
         for usage in by_role.values() {
@@ -5557,137 +5654,16 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         .into_iter()
         .map(str::to_string)
         .collect();
-    // ADR-143/558 cost honesty: the floor union of
-    // every stated source, never one source whole.
-    // Choosing the log whole whenever a ModelCall
-    // survived certified zero unreceipted calls beside
-    // a record stating more attempts than the receipts
-    // cover, a measured cost beside receipts or a
-    // record stating unpriced calls, and a measured
-    // sum lagging a terminal priced total. No source
-    // lags another by writer design alone: the planner
-    // counts each attempt before the wire and stamps
-    // the terminal record from that count (ADR-554),
-    // the sink mints each receipt from the ModelCall
-    // events it observed in wire order and stamps the
-    // record cost fields from the base segment plus
-    // those receipts, and a terminal statement states
-    // the priced total its segment finalized, so every
-    // stated call count, unpriced count, and measured
-    // sum floors what happened. The floor raises,
-    // never lowers: unknown stays unknown only when
-    // no source states a measured sum or a priced
-    // attempt, a recorded-empty usage map still states
-    // measured zero, a run stating nothing still
-    // states unknown with no counts invented, and a
-    // pre-receipt log still states no unreceipted
-    // calls, since no receipt era covered it.
-    let receipt_agg = ReceiptAggregate::from_receipts(&slice_receipts);
-    let stated_calls = log_calls.max(usage_total.as_ref().map(|t| t.calls).unwrap_or(0));
-    let unreceipted_calls = if slice_receipts.is_empty() {
-        0
-    } else {
-        stated_calls.saturating_sub(receipt_agg.calls)
-    };
-    let pseudo = (log_calls > 0).then(|| {
-        log_accumulator.finish(
-            0,
-            "run".to_string(),
-            "aggregate".to_string(),
-            None,
-            None,
-            String::new(),
-        )
-    });
-    // Quota signals union: receipts carry terminal-error
-    // signals the whole-log accumulator cannot see, and
-    // the accumulator carries fallback signals from
-    // pre-receipt logs.
-    let mut quota_signals = receipt_agg.quota_signals.clone();
-    if let Some(pseudo) = &pseudo {
-        for signal in &pseudo.quota_signals {
-            if !quota_signals
-                .iter()
-                .any(|s| s.model == signal.model && s.kind == signal.kind)
-            {
-                quota_signals.push(signal.clone());
-            }
-        }
-    }
-    let unknown_floor = [
-        pseudo.as_ref().map(|p| p.unknown_cost_calls),
-        (!slice_receipts.is_empty()).then_some(receipt_agg.unknown_cost_calls),
-        record.unknown_cost_calls,
-    ]
-    .into_iter()
-    .flatten()
-    .max();
-    let measured_floor = [
-        pseudo.as_ref().and_then(|p| p.measured_cost_micros),
-        (!slice_receipts.is_empty())
-            .then_some(receipt_agg.measured_cost_micros)
-            .flatten(),
-        record.measured_cost_micros,
-        (cost_micros > 0).then_some(cost_micros),
-    ]
-    .into_iter()
-    .flatten()
-    .max();
-    let priced_floor = pseudo
-        .as_ref()
-        .map(|p| p.priced_calls)
-        .unwrap_or(0)
-        .max(receipt_agg.priced_calls);
-    let recorded_empty_usage = matches!(&record.usage_by_role, Some(by_role) if by_role.is_empty());
-    let (cost_state, measured_cost_micros, unknown_cost_calls) =
-        if unknown_floor.is_some_and(|unknown| unknown > 0) {
-            if priced_floor > 0 || measured_floor.is_some_and(|measured| measured > 0) {
-                (
-                    CostState::Partial,
-                    Some(measured_floor.unwrap_or(0)),
-                    unknown_floor,
-                )
-            } else {
-                (CostState::Unknown, None, unknown_floor)
-            }
-        } else if unknown_floor.is_some() {
-            (
-                CostState::Measured,
-                Some(measured_floor.unwrap_or(0)),
-                unknown_floor,
-            )
-        } else if measured_floor.is_some() {
-            // Priced spend stated with no unpriced count
-            // stated beside it: completeness is proven
-            // only when the record itself states the
-            // measured sum as measured, exactly as the
-            // record branch read it before; a priced
-            // total above the measured field, or beside
-            // no measured field, reads partial with the
-            // count unrecorded, never invented zero.
-            if record.cost_state == CostState::Measured
-                && record.measured_cost_micros.is_some()
-                && measured_floor == record.measured_cost_micros
-            {
-                (CostState::Measured, measured_floor, None)
-            } else {
-                (CostState::Partial, measured_floor, None)
-            }
-        } else if recorded_empty_usage {
-            (CostState::Measured, Some(0), Some(0))
-        } else if record.cost_state == CostState::Partial {
-            // A partial statement with no stated floor
-            // beside it keeps its state; completeness
-            // and the sum stay unrecorded, never zero.
-            (CostState::Partial, None, None)
-        } else {
-            (CostState::Unknown, None, None)
-        };
+    let cost_state = honesty.cost_state;
+    let measured_cost_micros = honesty.measured_cost_micros;
+    let unknown_cost_calls = honesty.unknown_cost_calls;
+    let unreceipted_calls = honesty.unreceipted_calls;
+    let quota_signals = honesty.quota_signals.clone();
     let run_cost_label = crate::receipt::cost_label(
         cost_state,
         measured_cost_micros,
         unknown_cost_calls,
-        usage_total.as_ref().map(|t| t.calls).unwrap_or(0),
+        honesty.model_calls,
     );
     // Honest resumable (ADR-040) + the machine next action
     // (ADR-072), from the one shared derivation (ADR-151) so the
@@ -5840,6 +5816,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     // the newest certified gate tree; per-slice detail rides in
     // `slice_receipts` and `runs show`.
     if !slice_receipts.is_empty() {
+        let receipt_agg = ReceiptAggregate::from_receipts(&slice_receipts);
         let outcomes = receipt_agg
             .outcomes
             .iter()
