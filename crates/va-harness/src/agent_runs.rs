@@ -5110,6 +5110,170 @@ fn event_usage_of(events: &[AgentEvent]) -> BTreeMap<String, RolePromptUsage> {
     event_usage
 }
 
+/// ADR-555/557: a run's counters floored at every
+/// stated source, one derivation for the digest, the
+/// status document, and the list rows. The sink
+/// checkpoints steps and cost at a finished step, but
+/// patches, verifications, judge rejections, and
+/// touched files land on the record only at the
+/// terminal write, so a segment that died mid-run
+/// states fewer of each than its events; a terminal
+/// event states the cumulative counters its segment
+/// finalized (base plus segment, exactly as the
+/// terminal record stamps; a cancellation stamps its
+/// steps, cost, and duration likewise), and a
+/// Completion receipt states the run total its
+/// segment had spent (ADR-553). Every event count is
+/// a floor, never an overstate: the engine increments
+/// steps once per loop round and ends at most one
+/// StepFinished per round, increments patches only
+/// beside its PatchApplied event, increments
+/// verifications at least as often as it emits
+/// Verification (the Done configured commands count
+/// with no event), and increments judge rejections
+/// only beside a StepFinished stating the findings.
+/// The floor raises, never lowers: a record ahead of
+/// its log keeps its stated counters, a file stated
+/// under either separator is stated once in its first
+/// stated form, and events the loader skips as
+/// incoherent never reach this slice, so they floor
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlooredRunCounters {
+    pub steps: u32,
+    pub patches: u32,
+    pub verifications: u32,
+    pub judge_rejections: u32,
+    pub cost_micros: u64,
+    pub duration_ms: u64,
+    pub files_touched: Vec<String>,
+}
+
+fn counter_floors(record: &RunRecord, events: &[AgentEvent]) -> FlooredRunCounters {
+    let mut event_steps = 0u32;
+    let mut event_patches = 0u32;
+    let mut event_verifications = 0u32;
+    let mut event_judge_rejections = 0u32;
+    let mut terminal_steps = 0u32;
+    let mut terminal_patches = 0u32;
+    let mut terminal_verifications = 0u32;
+    let mut cost_floor: u64 = 0;
+    let mut terminal_duration_floor: u64 = 0;
+    let mut event_files: Vec<String> = Vec::new();
+    for event in events {
+        match &event.kind {
+            AgentEventKind::StepFinished { judge, .. } => {
+                event_steps = event_steps.saturating_add(1);
+                if judge.is_some() {
+                    event_judge_rejections = event_judge_rejections.saturating_add(1);
+                }
+            }
+            AgentEventKind::PatchApplied { path, .. } => {
+                event_patches = event_patches.saturating_add(1);
+                event_files.push(path.clone());
+            }
+            AgentEventKind::Verification { .. } => {
+                event_verifications = event_verifications.saturating_add(1);
+            }
+            AgentEventKind::Completion {
+                total_cost_micros, ..
+            } => {
+                cost_floor = cost_floor.max(*total_cost_micros);
+            }
+            AgentEventKind::RunFinished {
+                steps,
+                patches,
+                verifications,
+                cost_micros,
+                duration_ms,
+                files_touched,
+                ..
+            } => {
+                terminal_steps = terminal_steps.max(*steps);
+                terminal_patches = terminal_patches.max(*patches);
+                terminal_verifications = terminal_verifications.max(*verifications);
+                cost_floor = cost_floor.max(*cost_micros);
+                terminal_duration_floor = terminal_duration_floor.max(*duration_ms);
+                event_files.extend(files_touched.iter().cloned());
+            }
+            AgentEventKind::RunCancelled {
+                steps,
+                cost_micros,
+                duration_ms,
+                ..
+            } => {
+                terminal_steps = terminal_steps.max(*steps);
+                cost_floor = cost_floor.max(*cost_micros);
+                terminal_duration_floor = terminal_duration_floor.max(*duration_ms);
+            }
+            _ => {}
+        }
+    }
+    let mut files_touched = record.files_touched.clone();
+    for file in event_files {
+        let stated = crate::normalize_path_separators(&file);
+        if !files_touched
+            .iter()
+            .any(|kept| crate::normalize_path_separators(kept) == stated)
+        {
+            files_touched.push(file);
+        }
+    }
+    FlooredRunCounters {
+        steps: record.steps.max(event_steps).max(terminal_steps),
+        patches: record.patches.max(event_patches).max(terminal_patches),
+        verifications: record
+            .verifications
+            .max(event_verifications)
+            .max(terminal_verifications),
+        judge_rejections: record.judge_rejections.max(event_judge_rejections),
+        cost_micros: record.cost_micros.max(cost_floor),
+        duration_ms: record.duration_ms.max(terminal_duration_floor),
+        files_touched,
+    }
+}
+
+/// The floored counters a status or list surface
+/// states for one already-loaded record (ADR-557): the
+/// same derivation the digest states, reading the
+/// run's event log under the same per-log byte and
+/// count caps. A missing or unreadable log beside a
+/// stated record keeps the record, since the floor
+/// raises and never lowers.
+pub fn floored_run_counters(root: &Path, record: &RunRecord) -> FlooredRunCounters {
+    let events = match read_events(root, &record.run_id) {
+        Ok((events, _skipped)) => events,
+        Err(_) => Vec::new(),
+    };
+    counter_floors(record, &events)
+}
+
+/// ADR-557: the cost-honesty fields a status or list
+/// surface states beside the floored cost. A receipt
+/// or terminal statement stating priced spend above
+/// the record's measured sum states measured spend
+/// the row must not lag, so the measured sum floors
+/// at the floored cost; completeness beside that
+/// raise is proven only by a stated zero unpriced
+/// count, so any other raise reads partial, exactly
+/// as the digest's record branch reads recorded
+/// spend above the measured field. No raise keeps
+/// the record's stated state and sum.
+pub fn floored_cost_fields(
+    record: &RunRecord,
+    counters: &FlooredRunCounters,
+) -> (CostState, Option<u64>) {
+    if counters.cost_micros > record.measured_cost_micros.unwrap_or(0) {
+        if record.unknown_cost_calls == Some(0) {
+            (CostState::Measured, Some(counters.cost_micros))
+        } else {
+            (CostState::Partial, Some(counters.cost_micros))
+        }
+    } else {
+        (record.cost_state, record.measured_cost_micros)
+    }
+}
+
 /// Build the digest for a finished (or in-flight) run. The record is
 /// required; a missing event log is reported, not fatal.
 pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError> {
@@ -5165,21 +5329,6 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     // state — the highest per-role total and the highest
     // run total any surviving receipt carries.
     let mut receipt_role_spend: BTreeMap<String, u64> = BTreeMap::new();
-    let mut receipt_total_floor: u64 = 0;
-    // ADR-555: the counter floors the event log states
-    // — step endings, patch applications, verifications,
-    // judged endings, the files those patches wrote, and
-    // the cumulative counters a terminal event finalized.
-    let mut event_steps = 0u32;
-    let mut event_patches = 0u32;
-    let mut event_verifications = 0u32;
-    let mut event_judge_rejections = 0u32;
-    let mut terminal_steps = 0u32;
-    let mut terminal_patches = 0u32;
-    let mut terminal_verifications = 0u32;
-    let mut terminal_cost_floor: u64 = 0;
-    let mut terminal_duration_floor: u64 = 0;
-    let mut event_files: Vec<String> = Vec::new();
     // ADR-143: slice receipts from the log, plus a whole-log
     // accumulator as the cost-honesty fallback for runs recorded
     // before receipts existed (and for a tail that died before
@@ -5219,45 +5368,6 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                 usage.completion_bytes = usage.completion_bytes.saturating_add(*completion_bytes);
                 usage.latency_ms_total = usage.latency_ms_total.saturating_add(*latency_ms);
                 usage.latency_ms_max = usage.latency_ms_max.max(*latency_ms);
-            }
-            AgentEventKind::StepFinished { judge, .. } => {
-                event_steps = event_steps.saturating_add(1);
-                if judge.is_some() {
-                    event_judge_rejections = event_judge_rejections.saturating_add(1);
-                }
-            }
-            AgentEventKind::PatchApplied { path, .. } => {
-                event_patches = event_patches.saturating_add(1);
-                event_files.push(path.clone());
-            }
-            AgentEventKind::Verification { .. } => {
-                event_verifications = event_verifications.saturating_add(1);
-            }
-            AgentEventKind::RunFinished {
-                steps,
-                patches,
-                verifications,
-                cost_micros,
-                duration_ms,
-                files_touched,
-                ..
-            } => {
-                terminal_steps = terminal_steps.max(*steps);
-                terminal_patches = terminal_patches.max(*patches);
-                terminal_verifications = terminal_verifications.max(*verifications);
-                terminal_cost_floor = terminal_cost_floor.max(*cost_micros);
-                terminal_duration_floor = terminal_duration_floor.max(*duration_ms);
-                event_files.extend(files_touched.iter().cloned());
-            }
-            AgentEventKind::RunCancelled {
-                steps,
-                cost_micros,
-                duration_ms,
-                ..
-            } => {
-                terminal_steps = terminal_steps.max(*steps);
-                terminal_cost_floor = terminal_cost_floor.max(*cost_micros);
-                terminal_duration_floor = terminal_duration_floor.max(*duration_ms);
             }
             AgentEventKind::ScopeDenied { .. } => scope_denials += 1,
             AgentEventKind::CostExceeded { .. } => cost_exceeded_events += 1,
@@ -5321,13 +5431,11 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             }
             AgentEventKind::Completion {
                 role,
-                total_cost_micros,
                 role_total_cost_micros,
                 ..
             } => {
                 let floor = receipt_role_spend.entry(role.clone()).or_default();
                 *floor = (*floor).max(*role_total_cost_micros);
-                receipt_total_floor = receipt_total_floor.max(*total_cost_micros);
             }
             AgentEventKind::DeadlineWarning { .. } => deadline_warnings += 1,
             AgentEventKind::CompletionReview { .. } => completion_reviews += 1,
@@ -5405,59 +5513,20 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         *stated = (*stated).max(*floor);
     }
     cost_by_role.retain(|role, spent| *spent > 0 || record.cost_by_role.contains_key(role));
-    let cost_micros = record
-        .cost_micros
-        .max(receipt_total_floor)
-        .max(terminal_cost_floor);
-    // ADR-555: the digest counters never lag a stated
-    // source, as the digest spend and usage never lag
-    // theirs (ADR-553, ADR-554). The sink checkpoints
-    // steps and cost at a finished step, but patches,
-    // verifications, judge rejections, and touched
-    // files land on the record only at the terminal
-    // write, so a segment that died mid-run stated
-    // fewer patches than its PatchApplied events,
-    // fewer verifications than its Verification
-    // events, fewer judge rejections than its judged
-    // step endings, and none of the files those
-    // patches wrote; a terminal event states the
-    // cumulative counters its segment finalized (base
-    // plus segment, exactly as the terminal record
-    // stamps), so beside a lagging snapshot its
-    // counters, cost, duration, and files floor the
-    // digest, and a cancellation states its steps,
-    // cost, and duration likewise. Every event count
-    // is a floor, never an overstate: the engine
-    // increments steps once per loop round and ends at
-    // most one StepFinished per round, increments
-    // patches only beside its PatchApplied event,
-    // increments verifications at least as often as it
-    // emits Verification (the Done configured commands
-    // count with no event), and increments judge
-    // rejections only beside a StepFinished stating
-    // the findings. The floor raises, never lowers: a
-    // record ahead of its log keeps its stated
-    // counters, and a file stated under either
-    // separator is stated once, in its first stated
-    // form.
-    let steps = record.steps.max(event_steps).max(terminal_steps);
-    let patches = record.patches.max(event_patches).max(terminal_patches);
-    let verifications = record
-        .verifications
-        .max(event_verifications)
-        .max(terminal_verifications);
-    let judge_rejections = record.judge_rejections.max(event_judge_rejections);
-    let duration_ms = record.duration_ms.max(terminal_duration_floor);
-    let mut files_touched = record.files_touched.clone();
-    for file in event_files {
-        let stated = crate::normalize_path_separators(&file);
-        if !files_touched
-            .iter()
-            .any(|kept| crate::normalize_path_separators(kept) == stated)
-        {
-            files_touched.push(file);
-        }
-    }
+    // ADR-555/557: the digest counters never lag a
+    // stated source, as the digest spend and usage
+    // never lag theirs (ADR-553, ADR-554), through the
+    // one counter-floor derivation the status and list
+    // surfaces state too, so no surface certifies a
+    // smaller story than the digest beside it.
+    let counters = counter_floors(&record, &events);
+    let cost_micros = counters.cost_micros;
+    let steps = counters.steps;
+    let patches = counters.patches;
+    let verifications = counters.verifications;
+    let judge_rejections = counters.judge_rejections;
+    let duration_ms = counters.duration_ms;
+    let files_touched = counters.files_touched;
     let usage_total = usage_by_role.as_ref().map(|by_role| {
         let mut total = RolePromptUsage::default();
         for usage in by_role.values() {

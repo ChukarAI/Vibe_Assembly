@@ -40,8 +40,9 @@ use va_harness::agent_run::{
     should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    derive_run_next_action, load_record, now_ms, read_events, read_run_lock, request_cancel,
-    run_diff, savings_meter, scan_run_records, summarize_run, CancelOutcome, RunRecord, RunSummary,
+    derive_run_next_action, floored_cost_fields, floored_run_counters, load_record, now_ms,
+    read_events, read_run_lock, request_cancel, run_diff, savings_meter, scan_run_records,
+    summarize_run, CancelOutcome, RunRecord, RunSummary,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
@@ -3686,6 +3687,12 @@ pub fn run_agent(
                         continue;
                     }
                 }
+                // ADR-557: the row counters floor at
+                // the same stated sources the digest
+                // floors at, never the record verbatim
+                // beside a digest stating more.
+                let counters = floored_run_counters(root, record);
+                let (cost_state, measured_cost_micros) = floored_cost_fields(record, &counters);
                 rows.push(serde_json::json!({
                     "run_id": record.run_id,
                     "mode": record.mode,
@@ -3696,17 +3703,17 @@ pub fn run_agent(
                     "resumable": resumable,
                     "next_action": next_action.as_str(),
                     "next_action_detail": detail,
-                    "steps": record.steps,
-                    "cost_micros": record.cost_micros,
+                    "steps": counters.steps,
+                    "cost_micros": counters.cost_micros,
                     // ADR-143: cost_micros alone is a measured
                     // floor at best; the state says how much
                     // is actually known.
-                    "cost_state": record.cost_state.as_str(),
-                    "measured_cost_micros": record.measured_cost_micros,
+                    "cost_state": cost_state.as_str(),
+                    "measured_cost_micros": measured_cost_micros,
                     "unknown_cost_calls": record.unknown_cost_calls,
                     "cost_label": cost_label(
-                        record.cost_state,
-                        record.measured_cost_micros,
+                        cost_state,
+                        measured_cost_micros,
                         record.unknown_cost_calls,
                         record
                             .usage_by_role
@@ -3796,8 +3803,31 @@ pub fn run_agent(
             let now = now_ms();
             let (stop_reason, budget_kind, resumable, next_action, next_action_detail) =
                 derive_run_next_action(root, &record, now);
+            // ADR-557: status states the floored
+            // counters the digest states, not the
+            // record verbatim beside a log stating
+            // more; the record file is untouched.
+            let counters = floored_run_counters(root, &record);
+            let (cost_state, measured_cost_micros) = floored_cost_fields(&record, &counters);
             if *json {
                 let mut doc = serde_json::to_value(&record).unwrap_or_default();
+                doc["steps"] = serde_json::json!(counters.steps);
+                doc["current_step"] = serde_json::json!(record.current_step.max(counters.steps));
+                doc["patches"] = serde_json::json!(counters.patches);
+                doc["verifications"] = serde_json::json!(counters.verifications);
+                doc["judge_rejections"] = serde_json::json!(counters.judge_rejections);
+                doc["cost_micros"] = serde_json::json!(counters.cost_micros);
+                doc["duration_ms"] = serde_json::json!(counters.duration_ms);
+                doc["files_touched"] = serde_json::json!(counters.files_touched);
+                doc["cost_state"] = serde_json::json!(cost_state.as_str());
+                match measured_cost_micros {
+                    Some(measured) => doc["measured_cost_micros"] = serde_json::json!(measured),
+                    None => {
+                        if let Some(object) = doc.as_object_mut() {
+                            object.remove("measured_cost_micros");
+                        }
+                    }
+                }
                 doc["effective_status"] = serde_json::json!(record.effective_status(now).as_str());
                 doc["stop_reason"] = serde_json::json!(stop_reason.as_str());
                 doc["budget_kind"] = serde_json::json!(budget_kind.map(|k| k.as_str()));
@@ -3826,12 +3856,12 @@ pub fn run_agent(
                 println!("   task: {}", record.task);
                 println!(
                     "   step {} · {} patch(es) · {} verification(s) · cost {} · {} ms",
-                    record.current_step,
-                    record.patches,
-                    record.verifications,
+                    record.current_step.max(counters.steps),
+                    counters.patches,
+                    counters.verifications,
                     cost_label(
-                        record.cost_state,
-                        record.measured_cost_micros,
+                        cost_state,
+                        measured_cost_micros,
                         record.unknown_cost_calls,
                         record
                             .usage_by_role

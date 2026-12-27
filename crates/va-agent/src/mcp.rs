@@ -107,8 +107,8 @@ use va_harness::agent_run::{
     preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    derive_run_next_action, load_record, now_ms, read_events, read_run_lock, request_cancel,
-    run_diff, summarize_run, CancelOutcome,
+    derive_run_next_action, floored_cost_fields, floored_run_counters, load_record, now_ms,
+    read_events, read_run_lock, request_cancel, run_diff, summarize_run, CancelOutcome,
 };
 use va_harness::chat_store::{
     append_message, conversation_path, create_conversation, list_conversations, load_conversation,
@@ -3808,6 +3808,12 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                             continue;
                         }
                     }
+                    // ADR-557: the row counters floor at
+                    // the same stated sources the digest
+                    // floors at, never the record verbatim
+                    // beside a digest stating more.
+                    let counters = floored_run_counters(r, record);
+                    let (cost_state, measured_cost_micros) = floored_cost_fields(record, &counters);
                     rows.push(json!({
                         "run_id": record.run_id,
                         "mode": record.mode,
@@ -3818,13 +3824,13 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         "resumable": resumable,
                         "next_action": next_action.as_str(),
                         "next_action_detail": detail,
-                        "steps": record.steps,
-                        "cost_micros": record.cost_micros,
+                        "steps": counters.steps,
+                        "cost_micros": counters.cost_micros,
                         // ADR-143: cost_micros is a measured
                         // floor at best; state says how much
                         // is known (unknown is never $0).
-                        "cost_state": record.cost_state.as_str(),
-                        "measured_cost_micros": record.measured_cost_micros,
+                        "cost_state": cost_state.as_str(),
+                        "measured_cost_micros": measured_cost_micros,
                         "unknown_cost_calls": record.unknown_cost_calls,
                         "created_at_ms": record.created_at_ms,
                         "resumes": record.resumes,
@@ -3851,6 +3857,30 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 "status" => {
                     let record = load_record(r, &run_id).map_err(|e| agent_error_json(&e))?;
                     let mut doc = serde_json::to_value(&record).unwrap_or(Value::Null);
+                    // ADR-557: status states the floored
+                    // counters the digest states, not the
+                    // record verbatim beside a log stating
+                    // more; the record file is untouched.
+                    let counters = floored_run_counters(r, &record);
+                    doc["steps"] = json!(counters.steps);
+                    doc["current_step"] = json!(record.current_step.max(counters.steps));
+                    doc["patches"] = json!(counters.patches);
+                    doc["verifications"] = json!(counters.verifications);
+                    doc["judge_rejections"] = json!(counters.judge_rejections);
+                    doc["cost_micros"] = json!(counters.cost_micros);
+                    doc["duration_ms"] = json!(counters.duration_ms);
+                    doc["files_touched"] = json!(counters.files_touched);
+                    let (cost_state, measured_cost_micros) =
+                        floored_cost_fields(&record, &counters);
+                    doc["cost_state"] = json!(cost_state.as_str());
+                    match measured_cost_micros {
+                        Some(measured) => doc["measured_cost_micros"] = json!(measured),
+                        None => {
+                            if let Some(object) = doc.as_object_mut() {
+                                object.remove("measured_cost_micros");
+                            }
+                        }
+                    }
                     let now = now_ms();
                     doc["effective_status"] = json!(record.effective_status(now).as_str());
                     // ADR-151: status carries the same structured
@@ -7518,6 +7548,221 @@ mod tests {
         );
         assert_eq!(unknown["error"]["code"], -32602);
         assert_eq!(unknown["error"]["data"]["code"], "unknown_run");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_run_list_and_status_counters_must_not_lag_events_or_terminal_statements() {
+        // ADR-557: the status/list twin of ADR-555. The
+        // digest counters floor at their events and
+        // terminal statements, but the list rows and the
+        // status document still stated the record
+        // verbatim, so the same run read as fewer steps
+        // and less spend in the list than in its own
+        // digest, and status certified patches and
+        // verifications the log states more of. The lag
+        // is the writer shape ADR-555 proved: patches,
+        // verifications, judge rejections, and touched
+        // files land on the record only at the terminal
+        // write, and a terminal event states the
+        // cumulative counters its segment finalized, so
+        // every stated counter floors the row and the
+        // status the same way it floors the digest. The
+        // floor raises, never lowers: a record ahead of
+        // its log keeps its stated counters.
+        use va_harness::agent_events::AgentEventKind;
+        use va_harness::agent_runs::{append_event, save_record, RunRecord, RunStatus};
+        use va_harness::engine::{NextAction, StopReason};
+        let root = mcp_temp_root("list-status-counter-floor");
+        let seed =
+            |run_id: &str, counters: (u32, u32, u32, u32, u64, u64), events: Vec<AgentEvent>| {
+                let mut record = RunRecord::new(run_id, "task", "code");
+                record.status = RunStatus::Ok;
+                record.finished_at_ms = Some(record.started_at_ms);
+                record.steps = counters.0;
+                record.current_step = counters.0;
+                record.patches = counters.1;
+                record.verifications = counters.2;
+                record.judge_rejections = counters.3;
+                record.cost_micros = counters.4;
+                record.duration_ms = counters.5;
+                save_record(&root, &record).unwrap();
+                for event in &events {
+                    append_event(&root, run_id, event);
+                }
+            };
+        let patch = |run_id: &str, path: &str| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::PatchApplied {
+                    path: path.to_string(),
+                    bytes_before: 10,
+                    bytes_after: 12,
+                    edit_tier: "exact_hash".to_string(),
+                },
+            )
+        };
+        let step = |run_id: &str, action: &str, judge: Option<&str>| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::StepFinished {
+                    action: action.to_string(),
+                    verified: judge.is_none(),
+                    judge: judge.map(str::to_string),
+                    gate_command: None,
+                    gate_tree: None,
+                },
+            )
+        };
+        // A segment that died mid-run: the snapshot
+        // states the checkpointed steps and cost, but
+        // no patches, verifications, judge rejections,
+        // or files beside the events that state them.
+        seed(
+            "run-row-died",
+            (2, 0, 0, 0, 100, 500),
+            vec![
+                patch("run-row-died", "src/a.rs"),
+                step(
+                    "run-row-died",
+                    "patch src/a.rs",
+                    Some("judge rejected the delta"),
+                ),
+                patch("run-row-died", "src/b.rs"),
+                step("run-row-died", "patch src/b.rs", None),
+                AgentEvent::new(
+                    "run-row-died",
+                    1,
+                    10,
+                    AgentEventKind::Verification {
+                        command: "cargo test".to_string(),
+                        passed: true,
+                        excluded_baseline_failures: Vec::new(),
+                    },
+                ),
+                step("run-row-died", "verify `cargo test`", None),
+            ],
+        );
+        // A terminal statement beside a lagging
+        // snapshot floors every counter it states.
+        seed(
+            "run-row-terminal",
+            (1, 0, 0, 0, 10, 50),
+            vec![AgentEvent::new(
+                "run-row-terminal",
+                7,
+                10,
+                AgentEventKind::RunFinished {
+                    status: "ok".to_string(),
+                    steps: 7,
+                    patches: 4,
+                    verifications: 3,
+                    cost_micros: 900,
+                    duration_ms: 5_000,
+                    files_touched: vec!["src/a.rs".to_string()],
+                    error: None,
+                    error_kind: None,
+                    stop_reason: StopReason::Complete,
+                    budget_kind: None,
+                    failure_category: None,
+                    next_action: NextAction::NoneComplete,
+                    next_action_detail: "run finished".to_string(),
+                    summary: None,
+                },
+            )],
+        );
+        // A record ahead of its log keeps its stated
+        // counters on both surfaces.
+        seed(
+            "run-row-ahead",
+            (9, 6, 4, 2, 900, 5_000),
+            vec![patch("run-row-ahead", "src/a.rs")],
+        );
+        type RowShape = (u64, u64, u64, String);
+        type StatusShape = (u64, u64, u64, u64, u64, u64, u64, Vec<String>);
+        let listed = call_tool(&root, "vibe_assembly_agent_runs", json!({"action": "list"}));
+        let doc = tool_doc(&listed);
+        let row = |run_id: &str| -> RowShape {
+            let row = doc["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["run_id"] == run_id)
+                .unwrap_or_else(|| panic!("row {run_id}: {doc}"));
+            (
+                row["steps"].as_u64().unwrap(),
+                row["cost_micros"].as_u64().unwrap(),
+                row["measured_cost_micros"].as_u64().unwrap(),
+                row["cost_state"].as_str().unwrap().to_string(),
+            )
+        };
+        let status = |run_id: &str| -> StatusShape {
+            let resp = call_tool(
+                &root,
+                "vibe_assembly_agent_runs",
+                json!({"action": "status", "run_id": run_id}),
+            );
+            let doc = tool_doc(&resp);
+            (
+                doc["steps"].as_u64().unwrap(),
+                doc["current_step"].as_u64().unwrap(),
+                doc["patches"].as_u64().unwrap(),
+                doc["verifications"].as_u64().unwrap(),
+                doc["judge_rejections"].as_u64().unwrap(),
+                doc["cost_micros"].as_u64().unwrap(),
+                doc["duration_ms"].as_u64().unwrap(),
+                doc["files_touched"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|file| file.as_str().unwrap().to_string())
+                    .collect(),
+            )
+        };
+        let shapes: Vec<((RowShape, StatusShape), (RowShape, StatusShape))> = vec![
+            (
+                (row("run-row-died"), status("run-row-died")),
+                (
+                    (3, 100, 100, "measured".to_string()),
+                    (
+                        3,
+                        3,
+                        2,
+                        1,
+                        1,
+                        100,
+                        500,
+                        vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+                    ),
+                ),
+            ),
+            (
+                (row("run-row-terminal"), status("run-row-terminal")),
+                (
+                    (7, 900, 900, "measured".to_string()),
+                    (7, 7, 4, 3, 0, 900, 5_000, vec!["src/a.rs".to_string()]),
+                ),
+            ),
+            (
+                (row("run-row-ahead"), status("run-row-ahead")),
+                (
+                    (9, 900, 900, "measured".to_string()),
+                    (9, 9, 6, 4, 2, 900, 5_000, vec!["src/a.rs".to_string()]),
+                ),
+            ),
+        ];
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted)| actual != wanted)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "list/status counters lagging a stated source: {lagging:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
