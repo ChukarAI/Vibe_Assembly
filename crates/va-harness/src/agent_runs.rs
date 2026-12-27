@@ -3105,6 +3105,70 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-547: a control event states a control its
+/// writer took, as a run-terminal event states an
+/// ending its writer made (ADR-546). The writers
+/// stamp exactly the control shape: `check_scope`
+/// denies only the `patch` and `verify` tools (every
+/// other tool is allowed, so it is never denied),
+/// under the exact reason naming the acting role
+/// and the scope flag that refused it; a
+/// `DeadlineWarning` states the reserve trip inside
+/// a run timeout of at most 3600000 ms, the bound
+/// the roles file and the eval fixture enforce, so
+/// more time left than that is a warning no run
+/// could hold; an `OrientationForced` event names
+/// its role and the model it forced under a stated
+/// detail, and a `DeadlineSizing` event names its
+/// role under a stated detail, so any other tool,
+/// reason, remaining time, blank or padded role,
+/// blank model, or blank detail is a shape no
+/// writer leaves; a crafted log stating a scope
+/// denial for a read tool, a deadline warning with
+/// more time left than any run may hold, an
+/// orientation forcing for no role and no model,
+/// and a deadline sizing under no detail read
+/// clean, and the digest counted scope denials and
+/// deadline warnings no writer took. A stated
+/// non-canonical role name and a padded model id
+/// stated verbatim bind as before, exactly as in
+/// ADR-520; the checkpoint head states a session
+/// fact (a legacy id-0 root included) no boundary
+/// here re-derives.
+fn event_control_coherent(event: &AgentEvent) -> bool {
+    fn named(role: &str) -> bool {
+        !role.trim().is_empty() && role.trim() == role
+    }
+    match &event.kind {
+        AgentEventKind::ScopeDenied { role, tool, reason } => {
+            named(role)
+                && match tool.as_str() {
+                    "patch" => {
+                        reason.as_str()
+                            == format!(
+                                "role `{role}` has patch=false in its tool scope (read-only role)"
+                            )
+                    }
+                    "verify" => {
+                        reason.as_str()
+                            == format!(
+                            "role `{role}` has verify=false in its tool scope (no shell commands)"
+                        )
+                    }
+                    _ => false,
+                }
+        }
+        AgentEventKind::DeadlineWarning { remaining_ms } => *remaining_ms <= 3_600_000,
+        AgentEventKind::OrientationForced {
+            role,
+            model,
+            detail,
+        } => named(role) && !model.trim().is_empty() && !detail.trim().is_empty(),
+        AgentEventKind::DeadlineSizing { role, detail } => named(role) && !detail.trim().is_empty(),
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -3211,6 +3275,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-546: never persist a run-terminal event
     // stating an ending no writer made.
     if !event_run_terminal_coherent(event) {
+        return;
+    }
+    // ADR-547: never persist a control event stating
+    // a control no writer took.
+    if !event_control_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -3368,6 +3437,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // ADR-541: a plan event stating a step
             // no writer ran is corrupt the same way,
             // never certified as a plan step taken.
+            // ADR-547: a control event stating a
+            // control no writer took is corrupt the
+            // same way, never counted as a scope
+            // denial or a deadline warning.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -3390,6 +3463,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_plan_step_coherent(&event)
                     && event_run_opening_coherent(&event)
                     && event_run_terminal_coherent(&event)
+                    && event_control_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -8838,6 +8912,137 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-end").unwrap();
         assert_eq!(events.len(), 10);
         assert_eq!(skipped, 19);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn control_event_must_state_a_control_its_writer_took() {
+        // ADR-547: the control-signal twin of ADR-546.
+        // The terminal events now state endings their
+        // writers made, but the control events beside
+        // them were judged nowhere, so a crafted log
+        // stating a scope denial for a read tool no
+        // writer denies, a deadline warning with more
+        // time left than any run may hold, an
+        // orientation forcing for no role and no model,
+        // and a deadline sizing under no detail read
+        // clean and the digest counted scope denials
+        // and deadline warnings no writer took. The
+        // writers stamp exactly the control shape:
+        // `check_scope` denies only the patch and
+        // verify tools, under the exact reason naming
+        // the acting role and the scope flag that
+        // refused it; a deadline warning states the
+        // reserve trip inside a run timeout of at most
+        // 3600000 ms; an orientation forcing names its
+        // role and the model it forced under a stated
+        // detail; a deadline sizing names its role
+        // under a stated detail. A stated
+        // non-canonical role name and a padded model
+        // id stated verbatim bind as before, exactly
+        // as in ADR-520; the checkpoint head states a
+        // session fact (a legacy id-0 root included)
+        // no boundary here re-derives.
+        let root = temp_root("event-control");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-ctl", 1, 11, kind);
+        let scope = |role: &str, tool: &str, reason: String| {
+            event(AgentEventKind::ScopeDenied {
+                role: role.to_string(),
+                tool: tool.to_string(),
+                reason,
+            })
+        };
+        let patch_reason = |role: &str| {
+            format!("role `{role}` has patch=false in its tool scope (read-only role)")
+        };
+        let verify_reason = |role: &str| {
+            format!("role `{role}` has verify=false in its tool scope (no shell commands)")
+        };
+        let forced = |role: &str, model: &str, detail: &str| {
+            event(AgentEventKind::OrientationForced {
+                role: role.to_string(),
+                model: model.to_string(),
+                detail: detail.to_string(),
+            })
+        };
+        let sizing = |role: &str, detail: &str| {
+            event(AgentEventKind::DeadlineSizing {
+                role: role.to_string(),
+                detail: detail.to_string(),
+            })
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: thirteen shapes
+        // no writer could leave beside ten stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            scope(" ", "patch", patch_reason(" ")),
+            scope(" code ", "patch", patch_reason(" code ")),
+            scope(
+                "code",
+                "read",
+                "role `code` may not use tool `read`".to_string(),
+            ),
+            scope("code", "patch", verify_reason("code")),
+            scope("code", "verify", "denied because reasons".to_string()),
+            event(AgentEventKind::DeadlineWarning {
+                remaining_ms: 3_600_001,
+            }),
+            forced(" ", "model-a", "orientation denied"),
+            forced(" boss ", "model-a", "orientation denied"),
+            forced("boss", " ", "orientation denied"),
+            forced("boss", "model-a", " "),
+            sizing(" ", "not starting call"),
+            sizing(" code ", "not starting call"),
+            sizing("code", " "),
+            scope("code", "patch", patch_reason("code")),
+            scope("judge", "verify", verify_reason("judge")),
+            scope("banana", "patch", patch_reason("banana")),
+            event(AgentEventKind::DeadlineWarning { remaining_ms: 0 }),
+            event(AgentEventKind::DeadlineWarning {
+                remaining_ms: 3_600_000,
+            }),
+            event(AgentEventKind::DeadlineWarning { remaining_ms: 1000 }),
+            forced(
+                "boss",
+                "model-a",
+                "duplicate graph query loop; plan required",
+            ),
+            forced("code", " model-b ", "orientation denied; patch required"),
+            sizing(
+                "code",
+                "not starting call: remaining 1000 ms cannot cover the reserve",
+            ),
+            sizing("banana", "slice budget halved for this step"),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(events_path(&root, "run-ctl"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-ctl").unwrap();
+        assert_eq!(events.len(), 10, "only the stated controls bind");
+        assert_eq!(skipped, 13, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-ctl",
+            &scope(
+                "code",
+                "read",
+                "role `code` may not use tool `read`".to_string(),
+            ),
+        );
+        append_event(
+            &root,
+            "run-ctl",
+            &event(AgentEventKind::DeadlineWarning {
+                remaining_ms: 3_600_001,
+            }),
+        );
+        let (events, skipped) = read_events(&root, "run-ctl").unwrap();
+        assert_eq!(events.len(), 10);
+        assert_eq!(skipped, 13);
         let _ = std::fs::remove_dir_all(&root);
     }
 
