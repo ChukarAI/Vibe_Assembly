@@ -2576,6 +2576,46 @@ fn event_context_budget_trigger_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-536: a `ProtocolTermination` event states a
+/// shape its writer stamps, as a one-shot repair event
+/// states the one attempt and a `MeterShown` event a
+/// stamped surface (ADR-530, ADR-531). The one writer
+/// (`note_protocol_termination`, ADR-140) stamps one
+/// of the five `TerminationShape` spellings, the
+/// 1-based protocol reply count for the answering
+/// model, and the canonical role whose reply carried
+/// no valid action/envelope, so any other shape, a
+/// zeroth attempt, or a blank or padded role is a
+/// shape no writer leaves; a crafted log stating a
+/// zeroth protocol reply of an invented shape for no
+/// role read clean, and the digest counted it as a
+/// protocol surrender no reply ever made. The five
+/// stated shapes, a later attempt, and a stated
+/// non-canonical role name bind as before.
+fn event_protocol_termination_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::ProtocolTermination {
+            role,
+            shape,
+            attempt,
+            ..
+        } => {
+            *attempt >= 1
+                && !role.trim().is_empty()
+                && role.trim() == role.as_str()
+                && matches!(
+                    shape.as_str(),
+                    "empty_content"
+                        | "reasoning_only"
+                        | "no_envelope"
+                        | "empty_plan"
+                        | "empty_action"
+                )
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2642,6 +2682,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-535: never persist a context-budget event
     // whose stated trigger could never fire.
     if !event_context_budget_trigger_coherent(event) {
+        return;
+    }
+    // ADR-536: never persist a protocol-termination
+    // event stating a shape no writer stamps.
+    if !event_protocol_termination_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2777,6 +2822,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // stated trigger could never fire is
             // corrupt the same way, never certified as
             // a completion refused before sending.
+            // ADR-536: a protocol-termination event
+            // stating a shape no writer stamps is
+            // corrupt the same way, never counted as
+            // a protocol surrender.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -2791,6 +2840,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_step_role_coherent(&event)
                     && event_transport_budget_trigger_coherent(&event)
                     && event_context_budget_trigger_coherent(&event)
+                    && event_protocol_termination_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -7151,6 +7201,82 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-context-budget").unwrap();
         assert_eq!(events.len(), 5);
         assert_eq!(skipped, 8);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protocol_termination_event_must_state_a_shape_its_writer_stamps() {
+        // ADR-536: the protocol-termination twin of
+        // ADR-530/531. The one-shot repair kinds now state
+        // the one attempt and a named role, and a
+        // MeterShown event states a stamped surface, but
+        // the ProtocolTermination shape beside them was
+        // judged nowhere, so a crafted log stating a
+        // zeroth protocol reply of an invented shape for
+        // no role read clean and the digest counted it as
+        // a protocol surrender no reply ever made. The
+        // one writer (`note_protocol_termination`,
+        // ADR-140) stamps one of the five
+        // TerminationShape spellings, the 1-based reply
+        // count for the answering model, and the
+        // canonical role whose reply surrendered. The
+        // five stated shapes, a later attempt, and a
+        // stated non-canonical role name bind as before.
+        let root = temp_root("event-protocol-termination");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-protocol-termination", 1, 11, kind);
+        let termination = |role: &str, shape: &str, attempt: u32| {
+            event(AgentEventKind::ProtocolTermination {
+                role: role.to_string(),
+                shape: shape.to_string(),
+                attempt,
+                detail: "was empty (no content at all)".to_string(),
+            })
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: six shapes no
+        // writer could leave beside seven stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            termination("", "empty_content", 1),
+            termination(" code", "empty_content", 1),
+            termination("code", "banana", 1),
+            termination("code", "", 1),
+            termination("code", "Empty_Content", 1),
+            termination("code", "empty_content", 0),
+            termination("code", "empty_content", 1),
+            termination("code", "reasoning_only", 2),
+            termination("boss", "no_envelope", 1),
+            termination("boss", "empty_plan", 3),
+            termination("debug", "empty_action", 1),
+            termination("reviewer", "empty_content", 1),
+            termination("code", "empty_content", 40),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-protocol-termination"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-protocol-termination").unwrap();
+        assert_eq!(events.len(), 7, "only the stated shapes bind");
+        assert_eq!(skipped, 6, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-protocol-termination",
+            &termination("code", "banana", 1),
+        );
+        append_event(
+            &root,
+            "run-protocol-termination",
+            &termination("", "empty_content", 0),
+        );
+        let (events, skipped) = read_events(&root, "run-protocol-termination").unwrap();
+        assert_eq!(events.len(), 7);
+        assert_eq!(skipped, 6);
         let _ = std::fs::remove_dir_all(&root);
     }
 
