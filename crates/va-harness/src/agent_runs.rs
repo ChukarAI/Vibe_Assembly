@@ -2700,6 +2700,64 @@ fn event_patch_applied_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-539: an orientation event states a round its
+/// writer spends, as a one-shot repair event states
+/// the one attempt and a stagnation-break event a
+/// round its writer takes (ADR-530, ADR-537). The
+/// writers spend exactly the rounds the orientation
+/// budget earns: a charged `CodeRead` states round
+/// 1..=7 and a charged `GraphQuery` 1..=14 (the
+/// 14-unit weak/huge-file ceiling, read 2 units and
+/// graph query 1, ADR-096/106; the Boss graph
+/// budget of 4 sits inside that bound), a duplicate
+/// or deepened answer restates the charged count it
+/// repeats, the graph kind is one of the six
+/// `GraphQueryKind` spellings at depth 1..=2 (path
+/// 1..=6, ADR-100), and both name the canonical
+/// role and the file or target asked for, so any
+/// other round, kind, depth, or a blank or padded
+/// role or blank file or target is a shape no
+/// writer leaves; a crafted log stating a fortieth
+/// read round of no file for no role, beside a
+/// graph query of an invented kind at depth forty,
+/// read clean and the digest counted orientation
+/// rounds the budget never spends. The boundary
+/// rounds, a path at depth six, a stated
+/// non-canonical role name, and a padded file
+/// stated verbatim bind as before; the block hash,
+/// generation, and answer bytes state measured
+/// facts no boundary here re-derives.
+fn event_orientation_round_coherent(event: &AgentEvent) -> bool {
+    fn named(role: &str) -> bool {
+        !role.trim().is_empty() && role.trim() == role
+    }
+    match &event.kind {
+        AgentEventKind::CodeRead {
+            role, round, file, ..
+        } => named(role) && (1..=7).contains(round) && !file.trim().is_empty(),
+        AgentEventKind::GraphQuery {
+            role,
+            round,
+            kind,
+            target,
+            depth,
+            ..
+        } => {
+            named(role)
+                && (1..=14).contains(round)
+                && !target.trim().is_empty()
+                && match kind.as_str() {
+                    "callers" | "callees" | "depends_on" | "used_by" | "neighbors" => {
+                        (1..=2).contains(depth)
+                    }
+                    "path" => (1..=6).contains(depth),
+                    _ => false,
+                }
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2781,6 +2839,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-538: never persist a patch-applied event
     // stating a tier no writer stamps.
     if !event_patch_applied_coherent(event) {
+        return;
+    }
+    // ADR-539: never persist an orientation event
+    // stating a round no writer spends.
+    if !event_orientation_round_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2927,6 +2990,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // ADR-538: a patch-applied event stating
             // a tier no writer stamps is corrupt the
             // same way, never counted as a write.
+            // ADR-539: an orientation event stating
+            // a round no writer spends is corrupt
+            // the same way, never counted as a read
+            // or graph query.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -2944,6 +3011,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_protocol_termination_coherent(&event)
                     && event_stagnation_break_coherent(&event)
                     && event_patch_applied_coherent(&event)
+                    && event_orientation_round_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -7542,6 +7610,116 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-patch-applied").unwrap();
         assert_eq!(events.len(), 8);
         assert_eq!(skipped, 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orientation_event_must_state_a_round_its_writer_spends() {
+        // ADR-539: the orientation-round twin of
+        // ADR-530/537. The one-shot repair kinds and
+        // the stagnation-break event now state the
+        // attempt and round their writers take, but
+        // the CodeRead and GraphQuery rounds beside
+        // them were judged nowhere, so a crafted log
+        // stating a fortieth read round of no file
+        // for no role, beside a graph query of an
+        // invented kind at depth forty, read clean
+        // and the digest counted orientation rounds
+        // the budget never spends. The writers spend
+        // exactly the rounds the orientation budget
+        // earns: a charged read states round 1..=7
+        // and a charged graph query 1..=14 (the
+        // 14-unit weak/huge-file ceiling, read 2
+        // units and graph query 1, ADR-096/106; the
+        // Boss graph budget is 4, inside that bound),
+        // a duplicate or deepened answer restates
+        // the charged count it repeats, the graph
+        // kind is one of the six GraphQueryKind
+        // spellings at depth 1..=2 (path 1..=6,
+        // ADR-100), and both name the canonical role
+        // and the file or target asked for. The
+        // boundary rounds, a path at depth six, a
+        // stated non-canonical role name, and a
+        // padded file stated verbatim bind as before;
+        // the block hash, generation, and answer
+        // bytes state measured facts no boundary
+        // here re-derives.
+        let root = temp_root("event-orientation");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-orientation", 1, 11, kind);
+        let read_event = |role: &str, round: u32, file: &str| {
+            event(AgentEventKind::CodeRead {
+                role: role.to_string(),
+                round,
+                file: file.to_string(),
+                block_hash: None,
+                duplicate: false,
+            })
+        };
+        let graph_event = |role: &str, round: u32, kind: &str, target: &str, depth: u32| {
+            event(AgentEventKind::GraphQuery {
+                role: role.to_string(),
+                round,
+                kind: kind.to_string(),
+                target: target.to_string(),
+                depth,
+                generation: 1,
+                answer_bytes: 42,
+                duplicate: false,
+            })
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: fifteen shapes
+        // no writer could leave beside nine stated
+        // ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            read_event("code", 0, "src/lib.rs"),
+            read_event("code", 8, "src/lib.rs"),
+            read_event("code", 40, "src/lib.rs"),
+            read_event("", 1, "src/lib.rs"),
+            read_event(" code", 1, "src/lib.rs"),
+            read_event("code", 1, ""),
+            read_event("code", 1, " "),
+            graph_event("code", 0, "callers", "run", 1),
+            graph_event("code", 15, "callers", "run", 1),
+            graph_event("boss", 1, "banana", "run", 1),
+            graph_event("boss", 1, "callers", "run", 0),
+            graph_event("boss", 1, "callers", "run", 3),
+            graph_event("boss", 1, "path", "run", 7),
+            graph_event("", 1, "callers", "run", 1),
+            graph_event("boss", 1, "callers", "", 1),
+            read_event("code", 1, "src/lib.rs"),
+            read_event("code", 7, "src/lib.rs"),
+            read_event("coder", 4, " src/lib.rs "),
+            graph_event("boss", 4, "callers", "run", 2),
+            graph_event("code", 14, "neighbors", "src/lib.rs", 1),
+            graph_event("boss", 1, "path", "run", 6),
+            graph_event("code", 1, "depends_on", "src/lib.rs", 1),
+            graph_event("code", 2, "used_by", "src/lib.rs", 2),
+            graph_event("code", 3, "callees", "run", 1),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-orientation"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-orientation").unwrap();
+        assert_eq!(events.len(), 9, "only the stated rounds bind");
+        assert_eq!(skipped, 15, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-orientation", &read_event("code", 40, ""));
+        append_event(
+            &root,
+            "run-orientation",
+            &graph_event("boss", 1, "banana", "run", 40),
+        );
+        let (events, skipped) = read_events(&root, "run-orientation").unwrap();
+        assert_eq!(events.len(), 9);
+        assert_eq!(skipped, 15);
         let _ = std::fs::remove_dir_all(&root);
     }
 
