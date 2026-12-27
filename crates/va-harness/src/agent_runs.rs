@@ -5557,88 +5557,132 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         .into_iter()
         .map(str::to_string)
         .collect();
-    // ADR-143 cost honesty, in derivation order:
-    // 1. The whole event log through the receipt accumulator —
-    //    exact priced/unpriced counts whenever ModelCall events
-    //    exist, receipts or not (a pre-receipt run's unpriced
-    //    calls read unknown, never the record's fake $0).
-    // 2. Receipts alone (a run of no-call slices).
-    // 3. The record's persisted cost fields (log missing).
-    // 4. Recorded-empty usage = provably no wire attempt.
-    // 5. Unknown.
+    // ADR-143/558 cost honesty: the floor union of
+    // every stated source, never one source whole.
+    // Choosing the log whole whenever a ModelCall
+    // survived certified zero unreceipted calls beside
+    // a record stating more attempts than the receipts
+    // cover, a measured cost beside receipts or a
+    // record stating unpriced calls, and a measured
+    // sum lagging a terminal priced total. No source
+    // lags another by writer design alone: the planner
+    // counts each attempt before the wire and stamps
+    // the terminal record from that count (ADR-554),
+    // the sink mints each receipt from the ModelCall
+    // events it observed in wire order and stamps the
+    // record cost fields from the base segment plus
+    // those receipts, and a terminal statement states
+    // the priced total its segment finalized, so every
+    // stated call count, unpriced count, and measured
+    // sum floors what happened. The floor raises,
+    // never lowers: unknown stays unknown only when
+    // no source states a measured sum or a priced
+    // attempt, a recorded-empty usage map still states
+    // measured zero, a run stating nothing still
+    // states unknown with no counts invented, and a
+    // pre-receipt log still states no unreceipted
+    // calls, since no receipt era covered it.
     let receipt_agg = ReceiptAggregate::from_receipts(&slice_receipts);
+    let stated_calls = log_calls.max(usage_total.as_ref().map(|t| t.calls).unwrap_or(0));
     let unreceipted_calls = if slice_receipts.is_empty() {
         0
     } else {
-        log_calls.saturating_sub(receipt_agg.calls)
+        stated_calls.saturating_sub(receipt_agg.calls)
     };
-    let (cost_state, measured_cost_micros, unknown_cost_calls, quota_signals) = if log_calls > 0 {
-        let pseudo = log_accumulator.finish(
+    let pseudo = (log_calls > 0).then(|| {
+        log_accumulator.finish(
             0,
             "run".to_string(),
             "aggregate".to_string(),
             None,
             None,
             String::new(),
-        );
-        // Quota signals union: receipts carry terminal-error
-        // signals the whole-log accumulator cannot see, and
-        // the accumulator carries fallback signals from
-        // pre-receipt logs.
-        let mut quota = receipt_agg.quota_signals.clone();
-        for signal in pseudo.quota_signals {
-            if !quota
+        )
+    });
+    // Quota signals union: receipts carry terminal-error
+    // signals the whole-log accumulator cannot see, and
+    // the accumulator carries fallback signals from
+    // pre-receipt logs.
+    let mut quota_signals = receipt_agg.quota_signals.clone();
+    if let Some(pseudo) = &pseudo {
+        for signal in &pseudo.quota_signals {
+            if !quota_signals
                 .iter()
                 .any(|s| s.model == signal.model && s.kind == signal.kind)
             {
-                quota.push(signal);
+                quota_signals.push(signal.clone());
             }
         }
-        (
-            pseudo.cost_state,
-            pseudo.measured_cost_micros,
-            Some(pseudo.unknown_cost_calls),
-            quota,
-        )
-    } else if !slice_receipts.is_empty() {
-        (
-            receipt_agg.cost_state,
-            receipt_agg.measured_cost_micros,
-            Some(receipt_agg.unknown_cost_calls),
-            receipt_agg.quota_signals.clone(),
-        )
-    } else if record.measured_cost_micros.is_some() || record.unknown_cost_calls.is_some() {
-        if record.cost_micros > record.measured_cost_micros.unwrap_or(0) {
-            // Recorded priced spend above the measured field:
-            // completeness is unproven, so a partial floor.
+    }
+    let unknown_floor = [
+        pseudo.as_ref().map(|p| p.unknown_cost_calls),
+        (!slice_receipts.is_empty()).then_some(receipt_agg.unknown_cost_calls),
+        record.unknown_cost_calls,
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let measured_floor = [
+        pseudo.as_ref().and_then(|p| p.measured_cost_micros),
+        (!slice_receipts.is_empty())
+            .then_some(receipt_agg.measured_cost_micros)
+            .flatten(),
+        record.measured_cost_micros,
+        (cost_micros > 0).then_some(cost_micros),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let priced_floor = pseudo
+        .as_ref()
+        .map(|p| p.priced_calls)
+        .unwrap_or(0)
+        .max(receipt_agg.priced_calls);
+    let recorded_empty_usage = matches!(&record.usage_by_role, Some(by_role) if by_role.is_empty());
+    let (cost_state, measured_cost_micros, unknown_cost_calls) =
+        if unknown_floor.is_some_and(|unknown| unknown > 0) {
+            if priced_floor > 0 || measured_floor.is_some_and(|measured| measured > 0) {
+                (
+                    CostState::Partial,
+                    Some(measured_floor.unwrap_or(0)),
+                    unknown_floor,
+                )
+            } else {
+                (CostState::Unknown, None, unknown_floor)
+            }
+        } else if unknown_floor.is_some() {
             (
-                CostState::Partial,
-                Some(record.cost_micros),
-                record.unknown_cost_calls,
-                Vec::new(),
+                CostState::Measured,
+                Some(measured_floor.unwrap_or(0)),
+                unknown_floor,
             )
+        } else if measured_floor.is_some() {
+            // Priced spend stated with no unpriced count
+            // stated beside it: completeness is proven
+            // only when the record itself states the
+            // measured sum as measured, exactly as the
+            // record branch read it before; a priced
+            // total above the measured field, or beside
+            // no measured field, reads partial with the
+            // count unrecorded, never invented zero.
+            if record.cost_state == CostState::Measured
+                && record.measured_cost_micros.is_some()
+                && measured_floor == record.measured_cost_micros
+            {
+                (CostState::Measured, measured_floor, None)
+            } else {
+                (CostState::Partial, measured_floor, None)
+            }
+        } else if recorded_empty_usage {
+            (CostState::Measured, Some(0), Some(0))
+        } else if record.cost_state == CostState::Partial {
+            // A partial statement with no stated floor
+            // beside it keeps its state; completeness
+            // and the sum stay unrecorded, never zero.
+            (CostState::Partial, None, None)
         } else {
-            (
-                record.cost_state,
-                record.measured_cost_micros,
-                record.unknown_cost_calls,
-                Vec::new(),
-            )
-        }
-    } else if matches!(&record.usage_by_role, Some(by_role) if by_role.is_empty()) {
-        (CostState::Measured, Some(0), Some(0), Vec::new())
-    } else if record.cost_micros > 0 {
-        // Priced spend recorded but completeness unrecorded:
-        // a floor, stated partial.
-        (
-            CostState::Partial,
-            Some(record.cost_micros),
-            None,
-            Vec::new(),
-        )
-    } else {
-        (CostState::Unknown, None, None, Vec::new())
-    };
+            (CostState::Unknown, None, None)
+        };
     let run_cost_label = crate::receipt::cost_label(
         cost_state,
         measured_cost_micros,
@@ -8786,6 +8830,300 @@ mod tests {
                 .iter()
                 .any(|line| line == "files touched (2): src/a.rs, src/b.rs"),
             "lines: {died_lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_unreceipted_and_cost_honesty_must_not_lag_a_stated_source() {
+        // ADR-558: the unreceipted/cost-honesty twin of
+        // ADR-553/554/555. The digest spend, usage, and
+        // counters floor at their stated sources, but
+        // unreceipted-call counting and the cost-honesty
+        // derivation still chose the log whole whenever
+        // a ModelCall survived: a record stating five
+        // attempts beside a log and receipts covering
+        // two certified zero unreceipted calls beside
+        // its own model_calls of five, receipts stating
+        // five unpriced calls beside one priced log
+        // attempt certified a measured cost with no
+        // unpriced call, and a record stating four
+        // unpriced calls beside a priced log certified
+        // the same. No source lags another by writer
+        // design alone: the planner counts each attempt
+        // before the wire and stamps the terminal record
+        // from that count (ADR-554), the sink mints each
+        // receipt from the ModelCall events it observed
+        // in wire order and stamps the record cost
+        // fields from the base segment plus those
+        // receipts, and a terminal statement states the
+        // priced total its segment finalized, so every
+        // stated call count, unpriced count, and
+        // measured sum is a floor on what happened. The
+        // floor raises, never lowers: an honest complete
+        // run, a died tail, a pre-receipt log, and a
+        // run stating nothing read exactly as before.
+        let root = temp_root("summary-unreceipted-floor");
+        let call = |run_id: &str| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: "code".to_string(),
+                    model: "coder:free".to_string(),
+                    system_bytes: 100,
+                    user_bytes: 900,
+                    completion_bytes: 50,
+                    latency_ms: 300,
+                    succeeded: true,
+                },
+            )
+        };
+        let priced = |run_id: &str, micros: u64| {
+            AgentEvent::new(
+                run_id,
+                1,
+                11,
+                AgentEventKind::Completion {
+                    role: "code".to_string(),
+                    model: "coder:free".to_string(),
+                    cost_micros: micros,
+                    total_cost_micros: micros,
+                    role_total_cost_micros: micros,
+                },
+            )
+        };
+        let receipt = |run_id: &str, calls: u64, priced_calls: u64, measured: Option<u64>| {
+            let unknown = calls - priced_calls;
+            AgentEvent::new(
+                run_id,
+                1,
+                12,
+                AgentEventKind::SliceReceipt {
+                    receipt: SliceReceipt {
+                        step: 1,
+                        action: "patch src/a.rs".to_string(),
+                        outcome: "unverified".to_string(),
+                        models: vec!["coder:free".to_string()],
+                        calls,
+                        failed_calls: 0,
+                        prompt_bytes: calls * 1_000,
+                        completion_bytes: calls * 50,
+                        boss_calls: 0,
+                        boss_prompt_bytes: 0,
+                        boss_completion_bytes: 0,
+                        coder_calls: calls,
+                        coder_prompt_bytes: calls * 1_000,
+                        coder_completion_bytes: calls * 50,
+                        latency_ms_total: calls * 300,
+                        latency_ms_max: 300,
+                        patches: 0,
+                        gate_command: None,
+                        gate_passed: None,
+                        gate_tree: None,
+                        cost_state: if unknown == 0 {
+                            CostState::Measured
+                        } else if priced_calls > 0 {
+                            CostState::Partial
+                        } else {
+                            CostState::Unknown
+                        },
+                        measured_cost_micros: measured,
+                        priced_calls,
+                        unknown_cost_calls: unknown,
+                        quota_signals: Vec::new(),
+                        detail: String::new(),
+                    },
+                },
+            )
+        };
+        // Seed one record beside its log. The record
+        // cost fields ride in one tuple: state,
+        // measured, unknown, cost, usage calls (`None`
+        // usage unrecorded).
+        let seed = |run_id: &str,
+                    fields: (CostState, Option<u64>, Option<u64>, u64, Option<u64>),
+                    events: Vec<AgentEvent>| {
+            let mut record = RunRecord::new(run_id, "task", "code");
+            record.status = RunStatus::Ok;
+            record.finished_at_ms = Some(record.started_at_ms);
+            record.cost_state = fields.0;
+            record.measured_cost_micros = fields.1;
+            record.unknown_cost_calls = fields.2;
+            record.cost_micros = fields.3;
+            record.usage_by_role = fields.4.map(|calls| {
+                if calls == 0 {
+                    BTreeMap::new()
+                } else {
+                    BTreeMap::from([(
+                        "code".to_string(),
+                        RolePromptUsage {
+                            calls,
+                            ..Default::default()
+                        },
+                    )])
+                }
+            });
+            save_record(&root, &record).unwrap();
+            std::fs::create_dir_all(runs_dir(&root)).unwrap();
+            let lines: Vec<String> = events.iter().map(|event| event.to_json_line()).collect();
+            std::fs::write(
+                events_path(&root, run_id),
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    lines.join("\n") + "\n"
+                },
+            )
+            .unwrap();
+            summarize_run(&root, run_id).unwrap()
+        };
+        type HonestyShape = (u64, CostState, Option<u64>, Option<u64>);
+        let stated = |summary: &RunSummary| -> HonestyShape {
+            (
+                summary.unreceipted_calls,
+                summary.cost_state,
+                summary.measured_cost_micros,
+                summary.unknown_cost_calls,
+            )
+        };
+        let mut shapes: Vec<(HonestyShape, HonestyShape)> = Vec::new();
+        // Record ahead of its log: five stated attempts,
+        // two logged and receipted, three unreceipted.
+        let summary = seed(
+            "run-unreceipted-record",
+            (CostState::Partial, Some(0), Some(2), 0, Some(5)),
+            vec![
+                call("run-unreceipted-record"),
+                call("run-unreceipted-record"),
+                receipt("run-unreceipted-record", 2, 0, None),
+            ],
+        );
+        shapes.push((stated(&summary), (3, CostState::Unknown, None, Some(2))));
+        // Receipts ahead of the log: five receipted
+        // unpriced calls beside one priced log attempt.
+        let summary = seed(
+            "run-unreceipted-receipts",
+            (CostState::Measured, Some(420), Some(0), 420, Some(1)),
+            vec![
+                call("run-unreceipted-receipts"),
+                priced("run-unreceipted-receipts", 420),
+                receipt("run-unreceipted-receipts", 5, 0, None),
+            ],
+        );
+        shapes.push((
+            stated(&summary),
+            (0, CostState::Partial, Some(420), Some(5)),
+        ));
+        // Record unpriced count ahead of the log: four
+        // stated unpriced calls beside one priced,
+        // receipted attempt.
+        let summary = seed(
+            "run-unreceipted-unknown",
+            (CostState::Partial, Some(100), Some(4), 100, Some(1)),
+            vec![
+                call("run-unreceipted-unknown"),
+                priced("run-unreceipted-unknown", 420),
+                receipt("run-unreceipted-unknown", 1, 1, Some(420)),
+            ],
+        );
+        shapes.push((
+            stated(&summary),
+            (0, CostState::Partial, Some(420), Some(4)),
+        ));
+        // Terminal priced total ahead of the measured
+        // field: the measured sum floors at it, and a
+        // stated zero unpriced count keeps it measured.
+        let summary = seed(
+            "run-unreceipted-terminal",
+            (CostState::Measured, Some(0), Some(0), 0, Some(0)),
+            vec![AgentEvent::new(
+                "run-unreceipted-terminal",
+                1,
+                10,
+                AgentEventKind::RunFinished {
+                    status: "ok".to_string(),
+                    steps: 1,
+                    patches: 0,
+                    verifications: 0,
+                    cost_micros: 900,
+                    duration_ms: 500,
+                    files_touched: Vec::new(),
+                    error: None,
+                    error_kind: None,
+                    stop_reason: StopReason::Complete,
+                    budget_kind: None,
+                    failure_category: None,
+                    next_action: NextAction::NoneComplete,
+                    next_action_detail: "run finished".to_string(),
+                    summary: None,
+                },
+            )],
+        );
+        shapes.push((
+            stated(&summary),
+            (0, CostState::Measured, Some(900), Some(0)),
+        ));
+        // Survivors bind as before: an honest complete
+        // run, a died tail, a pre-receipt log, and a
+        // run stating nothing.
+        let summary = seed(
+            "run-unreceipted-honest",
+            (CostState::Measured, Some(840), Some(0), 840, Some(2)),
+            vec![
+                call("run-unreceipted-honest"),
+                priced("run-unreceipted-honest", 420),
+                call("run-unreceipted-honest"),
+                AgentEvent::new(
+                    "run-unreceipted-honest",
+                    1,
+                    11,
+                    AgentEventKind::Completion {
+                        role: "code".to_string(),
+                        model: "coder:free".to_string(),
+                        cost_micros: 420,
+                        total_cost_micros: 840,
+                        role_total_cost_micros: 840,
+                    },
+                ),
+                receipt("run-unreceipted-honest", 2, 2, Some(840)),
+            ],
+        );
+        shapes.push((
+            stated(&summary),
+            (0, CostState::Measured, Some(840), Some(0)),
+        ));
+        let summary = seed(
+            "run-unreceipted-died",
+            (CostState::Unknown, None, Some(1), 0, None),
+            vec![
+                call("run-unreceipted-died"),
+                receipt("run-unreceipted-died", 1, 0, None),
+                call("run-unreceipted-died"),
+                call("run-unreceipted-died"),
+            ],
+        );
+        shapes.push((stated(&summary), (2, CostState::Unknown, None, Some(3))));
+        let summary = seed(
+            "run-unreceipted-pre-receipt",
+            (CostState::Unknown, None, None, 0, None),
+            vec![call("run-unreceipted-pre-receipt")],
+        );
+        shapes.push((stated(&summary), (0, CostState::Unknown, None, Some(1))));
+        let summary = seed(
+            "run-unreceipted-nothing",
+            (CostState::Unknown, None, None, 0, None),
+            Vec::new(),
+        );
+        shapes.push((stated(&summary), (0, CostState::Unknown, None, None)));
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted)| actual != wanted)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "unreceipted/cost honesty lagging a stated source: {lagging:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
