@@ -91,6 +91,17 @@ fn doctor_vocab() -> BTreeSet<String> {
     )
 }
 
+fn human_doctor_vocab() -> BTreeSet<String> {
+    // ADR-544: the human doctor producer was outside the
+    // guard, so its start_router value shipped undocumented.
+    let commands = read("crates/va-agent/src/commands.rs");
+    vocab(
+        fn_slice(&commands, "pub fn human_doctor_report("),
+        "\"",
+        ".to_string()",
+    )
+}
+
 fn up_vocab() -> BTreeSet<String> {
     let commands = read("crates/va-agent/src/commands.rs");
     vocab(fn_slice(&commands, "pub fn up_next_action("), "\"", ",")
@@ -127,6 +138,7 @@ fn surfaces() -> Vec<(&'static str, BTreeSet<String>)> {
     vec![
         ("run", run_vocab()),
         ("doctor", doctor_vocab()),
+        ("human doctor", human_doctor_vocab()),
         ("up", up_vocab()),
         ("runs list", runs_list_vocab()),
         ("plan", plan_vocab()),
@@ -162,6 +174,7 @@ fn readme_next_action_table_matches_the_producers() {
     let rows: Vec<(&str, &str)> = vec![
         ("run result", "run"),
         ("`doctor`", "doctor"),
+        ("human `doctor --json`", "human doctor"),
         ("`up`", "up"),
         ("`runs` list", "runs list"),
         ("plan create", "plan"),

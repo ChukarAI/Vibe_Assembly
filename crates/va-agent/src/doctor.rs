@@ -348,8 +348,26 @@ pub fn run_doctor_checks(root: &Path, models_timeout_ms: Option<u64>) -> Vec<Doc
 /// upstream error is a warning with the probe as the fix, never a
 /// silent pass. An unusable assignment while the catalogue answers
 /// fails: an unmapped run resolves through assignment, so doctor
-/// must not call that workspace ready.
+/// must not call that workspace ready. ADR-544: a catalogue-only
+/// gateway (`/v1/models` answered, assignment did not) warns
+/// instead of passing as a live assignment — the old shape
+/// certified `GET /v1/assignment answered` over a local
+/// auto-combo the assignment endpoint never stated, while the
+/// human doctor called the same gateway offline.
 fn router_assignment_check(assignment: &RouterAssignment, models_ok: bool) -> DoctorCheck {
+    if assignment.is_catalogue_only() {
+        let detail = assignment
+            .detail
+            .clone()
+            .unwrap_or_else(|| "assignment did not answer".to_string());
+        return DoctorCheck::warn(
+            "router_assignment",
+            format!(
+                "catalogue only: {detail}; this is not assignment-grade readiness"
+            ),
+            "pin every role with `vibe-assembly-agent roles-set --role <role> --model <id>` from `vibe-assembly-agent models --json`, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a Router that answers GET /v1/assignment; prove completions with `vibe-assembly-agent doctor --probe --json` before a live task",
+        );
+    }
     if assignment.status != RouterStatus::Live {
         let detail = assignment
             .detail
@@ -453,6 +471,7 @@ fn run_doctor_checks_with(
         recommended_ticket_sizes: Default::default(),
         detail: None,
         telemetry: Default::default(),
+        catalogue_models: Vec::new(),
     };
     run_doctor_checks_with_assignment(root, advertised, &assignment, local)
 }
@@ -1802,7 +1821,10 @@ pub fn run_doctor_probe(root: &Path, timeout_ms: u64) -> DoctorProbe {
             &auth,
             5_000,
         );
-        if assignment.status != RouterStatus::Live {
+        // ADR-544: a catalogue-only gateway's local
+        // auto-combo is probeable, stated as what it is;
+        // only a verdict with no usable roles fails closed.
+        if !assignment.has_usable_roles() {
             return cannot_probe(format!(
                 "cannot probe: no roles mapped in .ai/agent_roles.json and Router assignment did not answer ({}); start your Router or point VIBE_ROUTER_URL at one, or pin roles with `vibe-assembly-agent roles-set --role boss --model <id>`, then re-run `vibe-assembly-agent doctor --probe --json`",
                 assignment.detail.as_deref().unwrap_or("offline")
@@ -1810,10 +1832,17 @@ pub fn run_doctor_probe(root: &Path, timeout_ms: u64) -> DoctorProbe {
         }
         let probed = assignment_probe_roles(&assignment);
         let mut report = probe_roles_at(&probed, timeout_ms, &endpoint, &auth, local);
-        report.note = Some(format!(
-            "no roles mapped in .ai/agent_roles.json — probed the {} distinct model(s) Router assignment resolves unmapped roles to",
-            probed.roles.len()
-        ));
+        report.note = Some(if assignment.is_catalogue_only() {
+            format!(
+                "no roles mapped in .ai/agent_roles.json — probed the {} distinct model(s) the local auto-combo picks from the catalogue (GET /v1/models answered; GET /v1/assignment did not, so this proves completions, not a Router assignment)",
+                probed.roles.len()
+            )
+        } else {
+            format!(
+                "no roles mapped in .ai/agent_roles.json — probed the {} distinct model(s) Router assignment resolves unmapped roles to",
+                probed.roles.len()
+            )
+        });
         return report;
     }
     probe_roles_at(&roles, timeout_ms, &endpoint, &auth, local)
@@ -2961,6 +2990,29 @@ mod tests {
         let offline = RouterAssignment::offline("gateway unreachable: refused");
         assert_eq!(router_assignment_check(&offline, true).status, "fail");
         assert_eq!(router_assignment_check(&offline, false).status, "warn");
+        // ADR-544: catalogue-only warns stating what
+        // answered and what is missing; it never passes as
+        // a live assignment.
+        let catalogue = va_core::router_client::assignment_from_models(
+            &["model-a".to_string(), "model-b".to_string()],
+            "Universal Gateway (/v1/models fallback)",
+        );
+        assert!(!catalogue.is_live());
+        assert_eq!(catalogue.verdict(), "catalogue_only");
+        let check = router_assignment_check(&catalogue, true);
+        assert_eq!(check.status, "warn", "{check:?}");
+        assert!(check.detail.contains("catalogue only"), "{}", check.detail);
+        assert!(check.detail.contains("GET /v1/models"), "{}", check.detail);
+        assert!(
+            check.detail.contains("GET /v1/assignment"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("assignment answered"),
+            "{}",
+            check.detail
+        );
         // Probe synthesis dedupes a shared boss/code/debug model.
         let shared = va_core::router_client::parse_assignment(
             r#"{"roles":{"boss":{"model":"same"},"code":{"model":"same"},

@@ -29,8 +29,8 @@ use va_core::parser::parse_active_task;
 use va_core::router_client::{
     anthropic_chat_completion, chat_completion, chat_completion_streaming, chat_completion_tls,
     fetch_assignment_with_context, resolve_router_endpoint, streaming_decision, ChatCompletion,
-    ChatMessage, RequestContext, RouterAuth, RouterEndpoint, RouterStatus, StreamingDecision,
-    WireFormat, DEFAULT_CHAT_TIMEOUT_MS,
+    ChatMessage, RequestContext, RouterAuth, RouterEndpoint, StreamingDecision, WireFormat,
+    DEFAULT_CHAT_TIMEOUT_MS,
 };
 use va_core::wire_contract::wire_contract_for;
 
@@ -2952,7 +2952,10 @@ impl LiveRouterPlanner {
                 self.config.timeout_ms.min(2_000),
             )
         };
-        if assignment.status == RouterStatus::Live {
+        // ADR-544: catalogue-only auto-combo roles resolve
+        // models too, labelled by their source; only
+        // readiness claims require a live assignment.
+        if assignment.has_usable_roles() {
             for r in &assignment.roles {
                 self.models.insert(r.mode.clone(), r.model.clone());
                 // ADR-081: record the assignment's tier signals so

@@ -16,6 +16,22 @@ projects without exhausting a single chat context. Roles communicate through a
 regulated `.ai/` contract, and every edit passes through a deterministic,
 hash-anchored execution harness.
 
+**Which binary.** Agents drive `vibe-assembly-agent` (the MCP server +
+agent commands, `--json` everywhere); humans drive `vibe-assembly`
+(the CLI, plus the desktop GUI on Windows). The human CLI also
+exposes the agent surface as `vibe-assembly agent ...`. Same-named
+commands differ by surface: agent `doctor` is the structured
+pre-flight (pass/warn/fail checks, probe), human `doctor` is the
+workspace health check; agent `status <run-id>` reports one run,
+human `status` reports the workspace ticket queue. One canonical
+first-touch order, agent surface: `vibe-assembly-agent up --json`,
+then `vibe-assembly-agent init .` (or `init <name>` + `cd <name>`)
+when `up` answers `next_action: init_workspace`, then
+`vibe-assembly-agent doctor --json`, then the offline-mock first
+success or a live task once doctor is green. Human surface:
+`vibe-assembly init .`, `vibe-assembly doctor`,
+`vibe-assembly status`, `vibe-assembly run --offline-mock`.
+
 **Current status:** 1714 tests in the workspace (1712 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
@@ -529,8 +545,7 @@ Chat / Architect remains a hard read-only boundary.
 | `reset [--force]` | Reset volatile `.ai/` state to pristine template defaults, stating every file reset; stated state that differs from the template (the ticket queue and archive among it) refuses by name unless `--force` overwrites it (ADR-445) |
 | `up` | Ensure Vibe Router + Vibe Local readiness, report authentication status, and discover LAN workers |
 | `repomap` | Print the token-budgeted, hash-anchored repository symbol map; a secret-denylisted file is never indexed or listed (the skip is counted in the stale reason, ADR-485), so `graph` and `orient` over the same scan never reveal it either |
-| `explore` | Cheap exploration (ADR-489): byte-budgeted module map plus hub symbols, no file contents, before orienting; switch on next_action orient \| light_entry \| raise_budget \| inspect |
-| `explore` | Cheap exploration (ADR-490): byte-budgeted module map plus hub symbols, no file contents, before orienting; switch on next_action orient \| raise_budget \| inspect |
+| `explore` | Cheap exploration (ADR-490): byte-budgeted module map plus hub symbols, no file contents, before orienting; switch on next_action orient \| light_entry \| raise_budget \| inspect |
 | `orient` | Boss orientation (ADR-422): ranked file/symbol map in receipted chunks inside an explicit total byte budget, before cutting a slice |
 | `prior-art` | Prior-art gate (ADR-425): search experience/decisions/changelog/known-bugs/incidents for what was already tried, before implementing an idea; workspace-bound, outside a workspace it refuses with next_action init_workspace and creates nothing (ADR-486) |
 | `incident-record` / `incident-list` | Incident knowledge base (ADR-427): record symptom/root cause/verified fix/regression guard once, searchable through prior-art; workspace-bound, outside a workspace they refuse and create no partial `.ai/` (ADR-486) |
@@ -784,15 +799,37 @@ naming the stated file instead of certifying a run verdict over
 defaults beside it; an absent file stays the default. The judge is always
 deterministic and independent; `--judge-model` is reported for audit and display.
 
+**One readiness verdict on every surface (ADR-544).** `up`, both
+doctors, human `status`/`models`, and the agent surfaces judge the
+same resolved endpoint with the same credentials and probe budget
+and state the same verdict: `live_assignment` only when
+`GET /v1/assignment` returns a usable role map; `catalogue_only`
+when `GET /v1/models` answers but the assignment endpoint does
+not (a universal OpenAI-compatible gateway: the roles shown are a
+local auto-combo from the catalogue, labelled as such, never a
+Router assignment, and `live_ready` stays false with
+`next_action: pin_roles_or_start_router`); `offline` when neither
+answers (roles shown are the seeded offline defaults, labelled
+offline defaults, never a live allocation). `up` outside a
+workspace answers `next_action: init_workspace` with the exact
+init command and `ready: false` / `live_ready: false`, whatever
+the endpoint verdict. Human `doctor --json` reports a missing or
+catalogue-only Router as a `warn` check (`status: "warn"`,
+`warnings` counted, that check's `ok: false`) while keeping its
+exit contract: warnings alone exit 0, failed checks exit 2.
+
 **Proving the Router path end to end.** Assignment answering is not
 completion proof: a role can read `status: ready` while its
 `readiness` says `never_observed` with a last upstream error (bad
 key, exhausted free quota). `up --json` therefore claims
 `live_ready` only when `GET /v1/assignment` returns a usable role
 map (a bare TCP listener on the port is `fix_router_endpoint`,
-never live), doctor's `router_assignment` check warns on
-unproven readiness, and `doctor --probe` sends one tiny
-completion per distinct assigned model even with no role map.
+never live, and a catalogue-only gateway is
+`pin_roles_or_start_router`, never live), doctor's
+`router_assignment` check warns on unproven readiness and on a
+catalogue-only verdict, and `doctor --probe` sends one tiny
+completion per distinct assigned (or catalogue auto-combo) model
+even with no role map.
 The exact sequence, against your Router's real address (the
 zero-config default is `127.0.0.1:20128`; set the URL when yours
 listens elsewhere):
@@ -906,14 +943,38 @@ vibe-assembly-agent doctor --json
 vibe-assembly-agent run --task "hello" --mode chat --offline-mock --json
 ```
 
-With no Router and no local node, `up --json` reports
+In an empty directory `up --json` reports `workspace_present:
+false`, `ready: false`, `live_ready: false`, and
+`next_action: init_workspace` naming the exact init command; no
+task can run there until a workspace exists. Inside a workspace
+with no Router and no local node, `up --json` reports
 `live_ready: false` and `next_action: start_router_or_offline_mock`
-(`ready: true` only means standalone/offline operation); doctor's
+(`ready: true` only means standalone/offline operation); with a
+catalogue-only gateway it reports `router_verdict:
+"catalogue_only"`, `live_ready: false`, and
+`next_action: pin_roles_or_start_router`. Doctor's
 `router_reachable` check fails with the exact fix, and the
 offline-mock run above is the first success that needs no endpoint.
 Live runs need a running Router (or an accepted Vibe Local node):
 start yours or point `VIBE_ROUTER_URL` / `VIBE_ROUTER_HOST`+`VIBE_ROUTER_PORT`
 at one.
+
+**Committing `.ai/`.** `init` seeds `.ai/` and does not create or
+edit any `.gitignore`, so in a git repository the whole tree starts
+untracked. Commit the contract state (`.ai/*.md`,
+`.ai/model_knowledge.json`, `.ai/model_combo.example.txt`, and
+`.ai/agent_roles.json` when you pin roles): that is the shared
+workspace state a clone needs. Ignore the machine-local runtime
+files instead of committing them:
+
+```gitignore
+.ai/model_combo.txt
+.ai/.task.lock
+.ai/session.jsonl
+.ai/session.jsonl.*
+.ai/agent_runs/
+.ai/gate_output/
+```
 
 **Configure the roles.** The per-role model map is `.ai/agent_roles.json`
 (version 3; v1/v2 files still load, the writer writes v3): each of the seven
@@ -1134,6 +1195,24 @@ with `enable_live: true` plus an app allowlist), plus the fixed
 models, else `.ai/model_combo.txt`, plus Vibe Local when the Router is
 offline — and reports `source` + `models_available`, counting only usable distinct model ids, never duplicates, blanks, or unusable ids, ADR-488) and
 `vibe_assembly_repomap` with `format: "json"`.
+
+**Minimal MCP wire example.** One JSON-RPC frame per line on stdio.
+Send `initialize`, read the reply (the server answers with the
+protocol version it speaks, `2024-11-05`), send the
+`notifications/initialized` notification (no `id`, no reply), then
+`tools/list`:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"my-client","version":"1.0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+```
+
+The `initialize` reply carries `result.protocolVersion`,
+`result.capabilities`, `result.serverInfo`, and
+`result.instructions`; `tools/list` returns the slim catalog in
+`result.tools`. Call a tool with
+`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vibe_assembly_agent_doctor","arguments":{}}}`.
 
 **Plan/step protocol (for an external Boss).** When the caller IS the Boss
 — planning happens outside, no Boss model — it supplies a plan (ordered
@@ -1445,7 +1524,13 @@ produces them:
 | --- | --- |
 | run result, `runs` rows, `status`, run summary | `resume`, `resume_with_different_model`, `fix_task_then_resume`, `raise_budget_then_resume`, `inspect`, `none_complete` |
 | `doctor` | `init_workspace`, `inspect`, `fix_doctor_check`, `fix_doctor_probe`, `doctor_probe`, `run_task` |
-| `up` | `none_live`, `fix_router_endpoint`, `fix_core_contract_files`, `fix_ticket_contract`, `fix_current_state_singletons`, `fix_session_trajectory`, `fix_model_files`, `fix_per_mode_model_files`, `fix_prompt_registries`, `fix_run_configuration`, `fix_local_offer_record`, `fix_local_configuration`, `accept_local_or_start_router`, `start_router_or_offline_mock` |
+| human `doctor --json` | `fix_doctor_checks`, `pin_roles_or_start_router`, `start_router`, `run_task` |
+| `up` | `init_workspace`, `inspect`, `none_live`, `pin_roles_or_start_router`, `fix_router_endpoint`, `fix_core_contract_files`, `fix_ticket_contract`, `fix_current_state_singletons`, `fix_session_trajectory`, `fix_model_files`, `fix_per_mode_model_files`, `fix_prompt_registries`, `fix_run_configuration`, `fix_local_offer_record`, `fix_local_configuration`, `accept_local_or_start_router`, `start_router_or_offline_mock` |
+| human `models --json` | `run_task`, `pin_roles_or_start_router`, `start_router`, `inspect` |
+| `incident-record` / `incident-list` | `search_prior_art` |
+| `archive-baseline` | `record_baseline`, `run_canary`, `none` |
+| `diagnose --json` failure | `fix_diagnostics` |
+| `run` plan preview (stream) | `run_live_or_offline_mock` |
 | `runs` list | `run_task`, `list_runs`, `inspect_run` |
 | plan create/run/step/status/cancel | `run_plan`, `wait`, `submit_step`, `inspect`, `none` |
 | MCP error `data` | `fix_request`, `fix_arguments`, `inspect`, `list_tools`, `call_known_method`, `init_workspace` |

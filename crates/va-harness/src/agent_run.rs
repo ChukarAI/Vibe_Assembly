@@ -50,8 +50,7 @@ use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::router_client::{
     fetch_assignment_with_context, fetch_v1_models_detailed_with_auth, resolve_models_timeout_ms,
     resolve_router_endpoint, validate_call_timeout_ms, validate_max_tokens, GatewayModel,
-    RequestContext, RouterAuth, RouterEndpoint, RouterStatus, DEFAULT_CHAT_TIMEOUT_MS,
-    DEFAULT_MODELS_TIMEOUT_MS,
+    RequestContext, RouterAuth, RouterEndpoint, DEFAULT_CHAT_TIMEOUT_MS, DEFAULT_MODELS_TIMEOUT_MS,
 };
 
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
@@ -2151,7 +2150,10 @@ pub fn preview_agent_run(
                             &ctx,
                             DEFAULT_CHAT_TIMEOUT_MS.min(2_000),
                         );
-                        if assignment.status == RouterStatus::Live {
+                        // ADR-544: catalogue-only auto-combo roles resolve
+                        // models too, labelled by their source; only
+                        // readiness claims require a live assignment.
+                        if assignment.has_usable_roles() {
                             let pairs: Vec<(String, String)> = assignment
                                 .roles
                                 .iter()
@@ -2892,7 +2894,10 @@ fn execute_run(
             &ctx,
             DEFAULT_CHAT_TIMEOUT_MS.min(2_000),
         );
-        if assignment.status == RouterStatus::Live {
+        // ADR-544: catalogue-only auto-combo roles resolve
+        // models too, labelled by their source; only
+        // readiness claims require a live assignment.
+        if assignment.has_usable_roles() {
             for role in &assignment.roles {
                 config
                     .role_model_hints

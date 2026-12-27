@@ -21,7 +21,6 @@ use va_core::local_node::{
 use va_core::lock::check_task_lock;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::parser::{parse_active_task, validate_contract, verified_steps};
-use va_core::router::fetch_live_assignment;
 use va_core::router_client::resolve_router_endpoint;
 use va_core::runtime::detect_system_specs;
 use va_core::state::Workspace;
@@ -2105,6 +2104,18 @@ fn run_status(root: &Path, p: &Palette, json: bool) -> ExitCode {
             " {}🟢 Router:{} {} (live assignment active)",
             p.green, p.reset, ws.router_assignment.source
         );
+    } else if ws.router_assignment.verdict == "catalogue_only" {
+        // ADR-544: same verdict the agent surfaces state;
+        // the roles in --json are offline defaults.
+        println!(
+            " {}⚠ Router:{} catalogue only — {}",
+            p.yellow, p.reset, ws.router_assignment.source
+        );
+    } else {
+        println!(
+            " {}⚠ Router:{} offline — roles are {}",
+            p.yellow, p.reset, ws.router_assignment.source
+        );
     }
 
     if let Some(violation) = &ws.violation {
@@ -2331,36 +2342,85 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
         }
         return ExitCode::from(1);
     }
-    if let Some(live) = fetch_live_assignment(
+    // ADR-544: the one shared assignment ladder, endpoint,
+    // credentials, and budget. This surface used to probe
+    // assignment alone for 200 ms and present the seeded
+    // combo as the allocation with no offline warning,
+    // while the agent surfaces called the same gateway
+    // live from its catalogue.
+    let probe = va_core::router_client::fetch_assignment(
         &endpoint.host,
         endpoint.port,
         &endpoint.assignment_path,
-        std::time::Duration::from_millis(200),
-    ) {
+        &va_core::router_client::RouterAuth::discover(Some(root)),
+        va_core::router_client::ASSIGNMENT_PROBE_TIMEOUT_MS,
+    );
+    if probe.is_live() || probe.is_catalogue_only() {
+        let live = probe.is_live();
         if json {
             println!(
                 "{}",
                 serde_json::json!({
-                    "live": true,
-                    "source": live.source,
-                    "roles": live.roles.iter().map(|r| serde_json::json!({
+                    "live": live,
+                    "verdict": probe.verdict(),
+                    "source": if live {
+                        format!("Vibe Router ({})", endpoint.authority())
+                    } else {
+                        probe.source.clone()
+                    },
+                    "detail": probe.detail,
+                    "catalogue_models": probe.catalogue_models.len(),
+                    "roles": probe.roles.iter().map(|r| serde_json::json!({
                         "mode": r.mode,
                         "model": r.model,
                         "class": r.class,
-                        "recommended_ticket_size": live.recommended_ticket_sizes.get(&r.mode),
+                        "status": r.status,
+                        "recommended_ticket_size": probe.recommended_ticket_sizes.get(&r.mode),
                     })).collect::<Vec<_>>(),
+                    "next_action": if live { "run_task" } else { "pin_roles_or_start_router" },
+                    "next_action_detail": if live {
+                        "a Router assignment answered; run a task or pre-flight with `vibe-assembly doctor --json`".to_string()
+                    } else {
+                        "the allocation above is a local auto-combo from the catalogue, not a Router assignment: pin roles with `vibe-assembly agent roles-set --role <role> --model <id>`, or point VIBE_ROUTER_URL at a Router that answers GET /v1/assignment".to_string()
+                    },
                 })
             );
             return ExitCode::SUCCESS;
         }
         println!();
-        println!(
-            " {}🧠 MODEL ALLOCATION{}  {}🟢 LIVE{}  {}·  {}{}",
-            p.bold, p.reset, p.green, p.reset, p.dim, live.source, p.reset
-        );
+        if live {
+            println!(
+                " {}🧠 MODEL ALLOCATION{}  {}🟢 LIVE ASSIGNMENT{}  {}·  Vibe Router ({}){}",
+                p.bold,
+                p.reset,
+                p.green,
+                p.reset,
+                p.dim,
+                endpoint.authority(),
+                p.reset
+            );
+        } else {
+            println!(
+                " {}🧠 MODEL ALLOCATION{}  {}⚠ CATALOGUE ONLY — NOT A LIVE ALLOCATION{}",
+                p.bold, p.reset, p.yellow, p.reset
+            );
+            println!(
+                " {}⚠ {}{}",
+                p.yellow,
+                probe
+                    .detail
+                    .as_deref()
+                    .unwrap_or("GET /v1/models answered without a Router assignment"),
+                p.reset
+            );
+            println!(
+                " {}The allocation below is a local auto-combo from the catalogue. Pin roles with `vibe-assembly agent roles-set`, or point VIBE_ROUTER_URL at a Router that answers GET /v1/assignment.{}",
+                p.dim, p.reset
+            );
+        }
         println!();
-        for role in &live.roles {
-            let size = live
+        for role in &probe.roles {
+            let size = probe
                 .recommended_ticket_sizes
                 .get(&role.mode)
                 .map(|s| format!("  {}(size: {}){}", p.dim, s, p.reset))
@@ -2372,7 +2432,7 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
                 p.bold,
                 role.model,
                 p.reset,
-                role.class,
+                role.class.as_deref().unwrap_or("class unstated"),
                 size
             );
         }
@@ -2380,7 +2440,9 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Offline fallback
+    // Offline defaults (ADR-544): no Router assignment
+    // answered, so the seeded allocation below is labelled
+    // offline defaults wherever it is shown.
     let knowledge = match load_knowledge(root) {
         Ok(k) => k,
         Err(e) => {
@@ -2500,7 +2562,9 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
             "{}",
             serde_json::json!({
                 "live": false,
-                "source": "offline (.ai/model_knowledge.json)",
+                "verdict": "offline",
+                "source": format!("offline defaults (.ai/{combo_name} + .ai/model_knowledge.json); not a live allocation"),
+                "detail": probe.detail,
                 "combo_size": combo.len(),
                 "locks": locked.len(),
                 "local_added": local_added,
@@ -2511,6 +2575,8 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
                 }))).collect::<serde_json::Map<String, serde_json::Value>>(),
                 "unassigned": result.unassigned,
                 "warnings": result.warnings,
+                "next_action": "start_router",
+                "next_action_detail": "no Router assignment answered; the assignments above are offline defaults from the seeded combo, not a live allocation: start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly models --json`",
             })
         );
         return ExitCode::SUCCESS;
@@ -2518,8 +2584,10 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
 
     println!();
     println!(
-        " {}🧠 MODEL ALLOCATION{}  {}·  combo of {}{}{}{}",
+        " {}🧠 MODEL ALLOCATION{}  {}⚠ OFFLINE DEFAULTS — NOT A LIVE ALLOCATION{}  {}·  combo of {}{}{}{}",
         p.bold,
+        p.reset,
+        p.yellow,
         p.reset,
         p.dim,
         combo.len(),
@@ -2566,6 +2634,16 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
     }
     println!();
     println!(
+        " {}⚠ No Router assignment answered{}; the allocation above is offline defaults from the seeded combo. Start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly models`.{}",
+        p.yellow,
+        probe
+            .detail
+            .as_deref()
+            .map(|detail| format!(" ({detail})"))
+            .unwrap_or_default(),
+        p.reset
+    );
+    println!(
         " {}Set these in your router profile / mode settings. Re-run after editing model_combo.txt.{}",
         p.dim, p.reset
     );
@@ -2610,7 +2688,7 @@ fn run_doctor(
             }
         }
     }
-    let mut checks: Vec<(bool, String, String)> = Vec::new();
+    let mut checks: Vec<(&'static str, String, String)> = Vec::new();
 
     // ADR-381: a core contract file binds only as a readable
     // regular file, the same bounded read every state surface
@@ -2641,7 +2719,11 @@ fn run_doctor(
             Some((_, error)) => (false, error.clone()),
             None => (ok, detail),
         };
-        checks.push((ok, format!(".ai/{f} present"), detail));
+        checks.push((
+            if ok { "pass" } else { "fail" },
+            format!(".ai/{f} present"),
+            detail,
+        ));
     }
     let other_misplaced: Vec<&str> = misplaced_core
         .iter()
@@ -2655,7 +2737,7 @@ fn run_doctor(
         .collect();
     if !other_misplaced.is_empty() {
         checks.push((
-            false,
+            "fail",
             "stated core contract files bind".to_string(),
             other_misplaced.join("; "),
         ));
@@ -2669,7 +2751,7 @@ fn run_doctor(
     // so a clean report keeps its exact shape.
     if let Some(error) = va_core::state::current_state_singleton_error(root) {
         checks.push((
-            false,
+            "fail",
             "current state singletons stated once".to_string(),
             error,
         ));
@@ -2682,54 +2764,74 @@ fn run_doctor(
     // check appears only when one cannot bind, so a clean
     // report keeps its exact shape.
     if let Some(error) = va_core::state::misplaced_session_file_error(root) {
-        checks.push((false, "stated session trajectory binds".to_string(), error));
+        checks.push(("fail", "stated session trajectory binds".to_string(), error));
     }
 
     // Single-writer lockfile check
     match check_task_lock(root) {
         va_core::lock::LockStatus::Held(info) => checks.push((
-            false,
+            "fail",
             "single-writer task lock (.ai/.task.lock)".to_string(),
             format!("held by PID {} ({})", info.pid, info.holder),
         )),
         va_core::lock::LockStatus::Malformed(reason) => checks.push((
-            false,
+            "fail",
             "single-writer task lock (.ai/.task.lock)".to_string(),
             format!("malformed lock file ({reason}); if no task is running, remove .ai/.task.lock"),
         )),
         _ => checks.push((
-            true,
+            "pass",
             "single-writer task lock (.ai/.task.lock)".to_string(),
             "unlocked (available)".to_string(),
         )),
     }
 
-    // Router connectivity (informational when merely offline; a
-    // malformed endpoint override is a configuration failure,
-    // ADR-057, and no probe is made to the default Router).
-    let mut router_live = false;
+    // Router connectivity (ADR-544): the one shared
+    // assignment ladder, endpoint, credentials, and budget
+    // every readiness surface judges with. A live
+    // assignment passes; catalogue-only and offline warn
+    // (never a green pass, never a workspace-file failure);
+    // a malformed endpoint override is a configuration
+    // failure (ADR-057) and no probe is made.
+    let mut router_verdict = "offline";
     match resolve_router_endpoint() {
         Ok(endpoint) => {
-            let router_ok = fetch_live_assignment(
+            let probe = va_core::router_client::fetch_assignment(
                 &endpoint.host,
                 endpoint.port,
                 &endpoint.assignment_path,
-                std::time::Duration::from_millis(200),
-            )
-            .is_some();
-            router_live = router_ok;
-            checks.push((
-                true,
-                "Vibe Router connectivity".to_string(),
-                if router_ok {
-                    format!("live ({})", endpoint.authority())
-                } else {
-                    "offline — live runs will refuse until a Router answers; start yours or set VIBE_ROUTER_URL (offline fallback: .ai/model_knowledge.json, `run --offline-mock`)".to_string()
-                },
-            ));
+                &va_core::router_client::RouterAuth::discover(Some(root)),
+                va_core::router_client::ASSIGNMENT_PROBE_TIMEOUT_MS,
+            );
+            router_verdict = probe.verdict();
+            let (status, detail) = match probe.status {
+                va_core::router_client::RouterStatus::Live => (
+                    "pass",
+                    format!(
+                        "live assignment ({})",
+                        endpoint.authority()
+                    ),
+                ),
+                va_core::router_client::RouterStatus::CatalogueOnly => (
+                    "warn",
+                    format!(
+                        "catalogue only ({}): {}; not assignment-grade readiness — pin roles or point VIBE_ROUTER_URL at a Router that answers GET /v1/assignment (`run --offline-mock` works now)",
+                        endpoint.authority(),
+                        probe.detail.as_deref().unwrap_or("GET /v1/models answered without a Router assignment")
+                    ),
+                ),
+                va_core::router_client::RouterStatus::Offline => (
+                    "warn",
+                    format!(
+                        "offline — no Router assignment answered ({}); live runs will refuse until a Router answers; start yours or set VIBE_ROUTER_URL (offline defaults: .ai/model_knowledge.json, `run --offline-mock`)",
+                        probe.detail.as_deref().unwrap_or("unreachable")
+                    ),
+                ),
+            };
+            checks.push((status, "Vibe Router connectivity".to_string(), detail));
         }
         Err(e) => checks.push((
-            false,
+            "fail",
             "Vibe Router connectivity".to_string(),
             format!("invalid router endpoint: {e}"),
         )),
@@ -2799,7 +2901,11 @@ fn run_doctor(
     // consent no loader could bind, while local routing
     // stayed off and no offer was made.
     checks.push((
-        local_env_error.is_none() && offer_record.is_ok(),
+        if local_env_error.is_none() && offer_record.is_ok() {
+            "pass"
+        } else {
+            "fail"
+        },
         "Vibe Local inference node".to_string(),
         detail,
     ));
@@ -2807,7 +2913,7 @@ fn run_doctor(
         Ok(port) => discover_lan_workers(port, 200),
         Err(e) => {
             checks.push((
-                false,
+                "fail",
                 "LAN discovery".to_string(),
                 format!("configuration invalid: {e} (discovery skipped)"),
             ));
@@ -2821,7 +2927,7 @@ fn run_doctor(
             .collect::<Vec<_>>()
             .join(", ");
         checks.push((
-            true,
+            "pass",
             "LAN Pocket Workers".to_string(),
             format!("{} reachable ({listed})", workers.len()),
         ));
@@ -2837,14 +2943,14 @@ fn run_doctor(
         let at = parse_active_task(&raw);
         match validate_contract(&at) {
             None => checks.push((
-                true,
+                "pass",
                 "ticket contract consistent".to_string(),
                 format!(
                     "active: {}",
                     at.active_id.unwrap_or_else(|| "(none)".into())
                 ),
             )),
-            Some(v) => checks.push((false, "ticket contract consistent".to_string(), v)),
+            Some(v) => checks.push(("fail", "ticket contract consistent".to_string(), v)),
         }
     }
 
@@ -2856,7 +2962,7 @@ fn run_doctor(
         .find(|(canonical, _)| *canonical == "project_config.md")
     {
         checks.push((
-            false,
+            "fail",
             ".ai/project_config.md present".to_string(),
             error.clone(),
         ));
@@ -2869,7 +2975,7 @@ fn run_doctor(
             Ok(Some(c)) => {
                 let fresh = c.contains("CHANGE_ME_");
                 checks.push((
-                    !fresh,
+                    if fresh { "fail" } else { "pass" },
                     "project configured".to_string(),
                     if fresh {
                         "CHANGE_ME_* placeholders remain - finish 👑 Boss first setup".to_string()
@@ -2879,7 +2985,7 @@ fn run_doctor(
                 ));
             }
             Ok(None) => checks.push((
-                false,
+                "fail",
                 ".ai/project_config.md present".to_string(),
                 "missing".to_string(),
             )),
@@ -2887,7 +2993,7 @@ fn run_doctor(
             // or symlink in its place) fails naming the shape,
             // never mislabelled as merely missing.
             Err(reason) => checks.push((
-                false,
+                "fail",
                 ".ai/project_config.md present".to_string(),
                 format!("unreadable - {reason}; replace .ai/project_config.md with a regular file"),
             )),
@@ -2902,24 +3008,24 @@ fn run_doctor(
     // files; an absent file keeps the default pass.
     match va_core::agent_roles::load_agent_roles(root) {
         Ok(Some(roles)) => checks.push((
-            true,
+            "pass",
             ".ai/agent_roles.json valid".to_string(),
             format!("parses ({} role(s) mapped)", roles.roles.len()),
         )),
         Ok(None) => checks.push((
-            true,
+            "pass",
             ".ai/agent_roles.json valid".to_string(),
             "absent; defaults apply".to_string(),
         )),
         Err(e) => checks.push((
-            false,
+            "fail",
             ".ai/agent_roles.json valid".to_string(),
             format!("{e}; edit .ai/agent_roles.json or delete it to use defaults"),
         )),
     }
     for check in va_core::router::model_file_checks(root) {
         checks.push((
-            check.ok,
+            if check.ok { "pass" } else { "fail" },
             format!(".ai/{} valid", check.file),
             if check.ok {
                 check.detail
@@ -2937,7 +3043,7 @@ fn run_doctor(
     let run_env_errors = va_agent::doctor::stated_run_env_errors(true);
     if !run_env_errors.is_empty() {
         checks.push((
-            false,
+            "fail",
             "stated run environment".to_string(),
             format!(
                 "{}; fix or unset the named variable, then re-run `vibe-assembly doctor --json`",
@@ -2954,7 +3060,7 @@ fn run_doctor(
     let prompt_registry_errors = va_agent::doctor::stated_prompt_registry_errors(root);
     if !prompt_registry_errors.is_empty() {
         checks.push((
-            false,
+            "fail",
             "stated prompt registries".to_string(),
             format!(
                 "{}; fix the named rule or recipe file, or remove it, then re-run `vibe-assembly doctor --json`",
@@ -2965,13 +3071,16 @@ fn run_doctor(
 
     if json {
         // ADR-163: same checks, machine-readable, exit code unchanged.
-        let failures = checks.iter().filter(|(ok, _, _)| !ok).count();
+        let failures = checks
+            .iter()
+            .filter(|(status, _, _)| *status == "fail")
+            .count();
         println!(
             "{}",
             serde_json::to_string_pretty(&va_agent::commands::human_doctor_report(
                 root,
                 &checks,
-                router_live,
+                router_verdict,
                 offer_message.as_deref(),
             ))
             .unwrap_or_default()
@@ -2995,12 +3104,14 @@ fn run_doctor(
     println!();
 
     let mut failures = 0;
-    for (ok, label, detail) in &checks {
-        let mark = if *ok {
-            format!("{}✔{}", p.green, p.reset)
-        } else {
-            failures += 1;
-            format!("{}✘{}", p.red, p.reset)
+    for (status, label, detail) in &checks {
+        let mark = match *status {
+            "pass" => format!("{}✔{}", p.green, p.reset),
+            "warn" => format!("{}⚠{}", p.yellow, p.reset),
+            _ => {
+                failures += 1;
+                format!("{}✘{}", p.red, p.reset)
+            }
         };
         let suffix = if detail.is_empty() {
             String::new()
@@ -3011,7 +3122,7 @@ fn run_doctor(
     }
 
     println!();
-    if failures == 0 && router_live {
+    if failures == 0 && router_verdict == "live_assignment" {
         println!(
             " {}All checks passed. Workspace is healthy.{}",
             p.green, p.reset
@@ -3020,14 +3131,25 @@ fn run_doctor(
         // ADR-152: "healthy" with no Router sent first-time users
         // straight into a live-run refusal. Files are fine; live
         // runs are not ready yet, and the next step is named.
-        println!(
-            " {}Workspace files are healthy, but no Router answered — live runs are not ready yet.{}",
-            p.yellow, p.reset
-        );
-        println!(
-            " {}Next: start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly doctor`; `vibe-assembly run --offline-mock` works now.{}",
-            p.dim, p.reset
-        );
+        if router_verdict == "catalogue_only" {
+            println!(
+                " {}Workspace files are healthy and a gateway catalogue answered, but no Router assignment did — not assignment-grade readiness.{}",
+                p.yellow, p.reset
+            );
+            println!(
+                " {}Next: pin roles with `vibe-assembly agent roles-set`, or point VIBE_ROUTER_URL at a Router that answers GET /v1/assignment, then re-run `vibe-assembly doctor`; `vibe-assembly run --offline-mock` works now.{}",
+                p.dim, p.reset
+            );
+        } else {
+            println!(
+                " {}Workspace files are healthy, but no Router answered — live runs are not ready yet.{}",
+                p.yellow, p.reset
+            );
+            println!(
+                " {}Next: start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly doctor`; `vibe-assembly run --offline-mock` works now.{}",
+                p.dim, p.reset
+            );
+        }
     } else {
         println!(
             " {}{} issue(s) found.{} Fix the ✘ items above; ask 💬 Chat if unsure.",
@@ -3410,6 +3532,14 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
             models = gateway.model_names();
             source = format!(
                 "Vibe Router ({} usable distinct model(s))",
+                va_core::knowledge::usable_distinct_models(&models).len()
+            );
+        } else if gateway.is_catalogue_only() {
+            // ADR-544: the whole catalogue is the pool,
+            // labelled catalogue-only, never a live Router.
+            models = gateway.catalogue_models.clone();
+            source = format!(
+                "Universal Gateway catalogue ({} usable distinct model(s) from GET /v1/models; no Router assignment)",
                 va_core::knowledge::usable_distinct_models(&models).len()
             );
         } else if !stream_jsonl {

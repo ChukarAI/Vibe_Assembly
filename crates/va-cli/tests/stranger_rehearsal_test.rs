@@ -73,7 +73,13 @@ fn stranger_follows_readme_next_actions_without_guessing() {
     let doc = json_of(&out);
     let action = doc["next_action"].as_str().unwrap();
     assert!(
-        ["run_task", "start_router", "fix_doctor_checks"].contains(&action),
+        [
+            "run_task",
+            "start_router",
+            "pin_roles_or_start_router",
+            "fix_doctor_checks"
+        ]
+        .contains(&action),
         "undocumented doctor next_action {action}: {out}"
     );
     assert!(

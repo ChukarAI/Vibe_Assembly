@@ -273,14 +273,29 @@ fn render_dashboard(
     );
     let (conn_label, models) = if gateway.is_live() {
         let label = format!(
-            "{}🟢 LIVE ({}){}",
+            "{}🟢 LIVE ASSIGNMENT ({}){}",
             p.green,
             sanitize_terminal_text(&gateway.source),
             p.reset
         );
         (label, gateway.model_names())
+    } else if gateway.is_catalogue_only() {
+        // ADR-544: catalogue answered, assignment did not;
+        // the allocation below is a local auto-combo.
+        let label = format!(
+            "{}⚠ CATALOGUE ONLY ({}){}",
+            p.yellow,
+            sanitize_terminal_text(
+                gateway
+                    .detail
+                    .as_deref()
+                    .unwrap_or("GET /v1/models answered without a Router assignment"),
+            ),
+            p.reset
+        );
+        (label, gateway.catalogue_models.clone())
     } else {
-        let reason = gateway.detail.as_deref().unwrap_or("offline fallback");
+        let reason = gateway.detail.as_deref().unwrap_or("offline defaults");
         let label = format!(
             "{}⚠ OFFLINE ({}){}",
             p.yellow,

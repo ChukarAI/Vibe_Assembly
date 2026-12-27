@@ -56,7 +56,10 @@ pub use process::{
     trusted_program, trusted_tool_on_child_path, BoundedOutput, ChildTreeGuard,
 };
 pub use prompts::Role;
-pub use router::{fetch_live_assignment, resolve_assignment, RoleAllocation, RouterAssignment};
+pub use router::{
+    fetch_live_assignment, resolve_assignment, resolve_assignment_at, RoleAllocation,
+    RouterAssignment,
+};
 pub use router_client::{
     fetch_assignment, fetch_default, RouterAssignment as GatewayAssignment, RouterAuth,
     RouterStatus,

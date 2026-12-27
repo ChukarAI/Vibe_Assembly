@@ -28,15 +28,32 @@ pub struct RouterAssignment {
     pub source: String,
     pub roles: Vec<RoleAllocation>,
     pub recommended_ticket_sizes: BTreeMap<String, String>,
+    /// The one readiness verdict every surface states
+    /// (ADR-544): `live_assignment` | `catalogue_only` |
+    /// `offline`. `is_live` is true only for the first;
+    /// catalogue-only and offline roles are offline
+    /// defaults, never a live allocation.
+    #[serde(default = "default_verdict")]
+    pub verdict: String,
+    /// What answered and what is missing, when the verdict
+    /// is not a live assignment (ADR-544).
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+fn default_verdict() -> String {
+    "offline".to_string()
 }
 
 impl Default for RouterAssignment {
     fn default() -> Self {
         Self {
             is_live: false,
-            source: "offline (default)".to_string(),
+            source: "offline defaults (no Router assignment)".to_string(),
             roles: Vec::new(),
             recommended_ticket_sizes: BTreeMap::new(),
+            verdict: "offline".to_string(),
+            detail: None,
         }
     }
 }
@@ -248,6 +265,8 @@ fn parse_live_assignment(host: &str, port: u16, body: &str) -> Option<RouterAssi
         source: format!("Vibe Router ({}:{})", host, port),
         roles,
         recommended_ticket_sizes: sizes,
+        verdict: "live_assignment".to_string(),
+        detail: None,
     })
 }
 
@@ -1250,29 +1269,118 @@ pub fn model_file_checks(root: &Path) -> Vec<ModelFileCheck> {
 /// back to .ai/model_knowledge.json and .ai/model_combo.txt on failure.
 /// An invalid combo or knowledge file is named in the source and
 /// contributes nothing — never a silently partial application.
+///
+/// ADR-544: the probe is the one shared assignment ladder
+/// (`router_client::fetch_assignment`, same resolved
+/// endpoint, credentials, and budget as `up` and both
+/// doctors). This legacy view used to probe assignment
+/// alone for 200 ms with no credentials while the agent
+/// surfaces fell back to `/v1/models` and called the same
+/// gateway live, so human and agent surfaces contradicted
+/// each other in the same directory and minute. Now the
+/// verdict is one: `live_assignment` only when the
+/// assignment endpoint returns a usable role map;
+/// `catalogue_only` when `/v1/models` answers without an
+/// assignment (roles below stay the labelled offline
+/// defaults); `offline` otherwise.
 pub fn resolve_assignment(root: &Path) -> RouterAssignment {
     // The one resolved endpoint (ADR-057). A malformed override is
     // never silently replaced by the default Router: no probe is
     // made, and the offline source below names the error.
-    let endpoint_error = match crate::router_client::resolve_router_endpoint() {
-        Ok(endpoint) => {
-            // Fast probe with 200ms timeout so offline workspaces don't lag
-            if let Some(live) = fetch_live_assignment(
-                &endpoint.host,
-                endpoint.port,
-                &endpoint.assignment_path,
-                Duration::from_millis(200),
-            ) {
-                return live;
-            }
-            None
-        }
-        Err(e) => Some(e),
-    };
-    let mut notes: Vec<String> = Vec::new();
-    if let Some(e) = &endpoint_error {
-        notes.push(format!("invalid router endpoint: {e}"));
+    match crate::router_client::resolve_router_endpoint() {
+        Ok(endpoint) => resolve_assignment_at(
+            root,
+            &endpoint.host,
+            endpoint.port,
+            &endpoint.assignment_path,
+        ),
+        Err(e) => offline_assignment(
+            root,
+            vec![format!("invalid router endpoint: {e}")],
+            "offline",
+            Some(format!("invalid router endpoint: {e}")),
+            None,
+        ),
     }
+}
+
+/// [`resolve_assignment`] against one stated endpoint
+/// (ADR-544 test seam, the ADR-369 pattern): a test points
+/// the unified probe at its fake gateway by value instead
+/// of mutating the process environment.
+pub fn resolve_assignment_at(
+    root: &Path,
+    host: &str,
+    port: u16,
+    assignment_path: &str,
+) -> RouterAssignment {
+    let probe = crate::router_client::fetch_assignment(
+        host,
+        port,
+        assignment_path,
+        &crate::router_client::RouterAuth::discover(Some(root)),
+        crate::router_client::ASSIGNMENT_PROBE_TIMEOUT_MS,
+    );
+    match probe.status {
+        crate::router_client::RouterStatus::Live => RouterAssignment {
+            is_live: true,
+            source: format!("Vibe Router ({host}:{port})"),
+            roles: probe
+                .roles
+                .iter()
+                .map(|role| RoleAllocation {
+                    mode: role.mode.clone(),
+                    model: role.model.clone(),
+                    class: role
+                        .class
+                        .clone()
+                        .unwrap_or_else(|| "router".to_string()),
+                    recommended_ticket_size: role
+                        .recommended_ticket_size
+                        .clone()
+                        .unwrap_or_else(|| "S".to_string()),
+                })
+                .collect(),
+            recommended_ticket_sizes: probe.recommended_ticket_sizes.clone(),
+            verdict: "live_assignment".to_string(),
+            detail: None,
+        },
+        crate::router_client::RouterStatus::CatalogueOnly => offline_assignment(
+            root,
+            Vec::new(),
+            "catalogue_only",
+            probe.detail.clone(),
+            Some(format!(
+                "catalogue only ({}:{port}): {}; roles below are offline defaults, not a live allocation",
+                host,
+                probe
+                    .detail
+                    .as_deref()
+                    .unwrap_or("GET /v1/models answered without a Router assignment")
+            )),
+        ),
+        crate::router_client::RouterStatus::Offline => offline_assignment(
+            root,
+            Vec::new(),
+            "offline",
+            probe.detail.clone(),
+            None,
+        ),
+    }
+}
+
+/// The offline-defaults allocation (ADR-544): seeded
+/// `.ai/model_knowledge.json` / `.ai/model_combo.txt`
+/// roles, always labelled offline defaults in the source,
+/// with the verdict and detail of the probe that did not
+/// produce a live assignment riding along.
+fn offline_assignment(
+    root: &Path,
+    mut notes: Vec<String>,
+    verdict: &str,
+    detail: Option<String>,
+    lead: Option<String>,
+) -> RouterAssignment {
     // ADR-418: a stated model file that cannot bind where
     // it sits is named in the offline source, never dropped
     // beside the canonical file or an absent-file verdict.
@@ -1288,8 +1396,12 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
         }
     }
     let offline_source = |base: &str, notes: &[String]| -> String {
+        let base = match &lead {
+            Some(lead) => format!("{lead}; {base}"),
+            None => base.to_string(),
+        };
         if notes.is_empty() {
-            base.to_string()
+            base
         } else {
             format!("{base}; {}", notes.join("; "))
         }
@@ -1346,9 +1458,14 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
                     roles.sort_by(|a, b| a.mode.cmp(&b.mode));
                     return RouterAssignment {
                         is_live: false,
-                        source: offline_source("offline (.ai/model_knowledge.json)", &notes),
+                        source: offline_source(
+                            "offline defaults (.ai/model_knowledge.json)",
+                            &notes,
+                        ),
                         roles,
                         recommended_ticket_sizes: default_sizes,
+                        verdict: verdict.to_string(),
+                        detail,
                     };
                 }
             }
@@ -1386,9 +1503,9 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
         .collect();
 
     let source = if roles.is_empty() {
-        offline_source("offline (default): no models known", &notes)
+        offline_source("offline defaults: no models known", &notes)
     } else {
-        offline_source("offline (default)", &notes)
+        offline_source("offline defaults (.ai/model_combo.txt)", &notes)
     };
 
     RouterAssignment {
@@ -1396,6 +1513,8 @@ pub fn resolve_assignment(root: &Path) -> RouterAssignment {
         source,
         roles,
         recommended_ticket_sizes: default_sizes,
+        verdict: verdict.to_string(),
+        detail,
     }
 }
 

@@ -220,7 +220,7 @@ pub fn unknown_run(run_id: &str, known_ids: &[String]) -> AgentError {
     let mut err = AgentError::new(
         "unknown_run",
         format!("no run with id `{run_id}`"),
-        "list known runs with `agent runs`",
+        "list known runs with `vibe-assembly-agent runs --json` (human CLI: `vibe-assembly agent runs --json`)",
     );
     if let Some(s) = suggestion {
         err = err.with_suggestions(vec![s]);
@@ -332,5 +332,13 @@ mod tests {
         assert_eq!(err.suggestions, vec!["run-9f2c41ab77".to_string()]);
         let err = unknown_run("run-deadbeef", &known);
         assert!(err.suggestions.is_empty());
+        // ADR-544: the fix names the exact runnable command
+        // for the surface, never a bare `agent runs`.
+        assert!(
+            err.fix.contains("vibe-assembly-agent runs --json"),
+            "{}",
+            err.fix
+        );
+        assert!(!err.fix.contains("`agent runs`"), "{}", err.fix);
     }
 }

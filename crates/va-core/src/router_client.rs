@@ -30,6 +30,14 @@ pub const DEFAULT_PATH: &str = "/v1/assignment";
 /// Admin-guarded alias kept as a fallback for older/gateway-only setups.
 pub const LEGACY_ASSIGNMENT_PATH: &str = "/api/assignment";
 pub const DEFAULT_TIMEOUT_MS: u64 = 400;
+/// The one assignment-probe budget every readiness verdict
+/// surface shares (ADR-544): `up`, both doctors, `status`,
+/// and human `models` judge the same endpoint with the same
+/// budget, so the same gateway in the same minute cannot be
+/// live on one surface and offline on another because one
+/// probe allowed 200 ms and another 2 s. Matches the
+/// `/v1/models` catalogue default (900 ms).
+pub const ASSIGNMENT_PROBE_TIMEOUT_MS: u64 = 900;
 /// OpenAI-compatible chat endpoint used by live planners.
 pub const DEFAULT_CHAT_PATH: &str = "/v1/chat/completions";
 /// Chat completions are slow on free tiers; the assignment probe stays short.
@@ -202,8 +210,17 @@ pub fn validate_max_tokens(value: u32) -> Result<u32, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouterStatus {
-    /// The gateway answered and we understood it.
+    /// `GET /v1/assignment` answered with a usable role map:
+    /// assignment-grade readiness (ADR-544).
     Live,
+    /// `GET /v1/models` answered but the assignment endpoint
+    /// did not return a usable role map (ADR-544): a
+    /// catalogue-only gateway (9router, LiteLLM, Ollama, any
+    /// OpenAI-compatible endpoint). The roles carried are a
+    /// local auto-combo from the catalogue, never a Router
+    /// assignment, and no surface may claim assignment-grade
+    /// readiness (`live_ready`) from this verdict alone.
+    CatalogueOnly,
     /// The gateway is unreachable, unauthorized, or said to fall back.
     Offline,
 }
@@ -382,9 +399,18 @@ pub struct RouterAssignment {
     pub roles: Vec<RouterRole>,
     pub recommended_ticket_sizes: BTreeMap<String, String>,
     /// Set when offline: why we gave up, for the doctor command.
+    /// Set when catalogue-only: exactly what answered
+    /// (`GET /v1/models`) and what is missing (a usable
+    /// `GET /v1/assignment` role map), ADR-544.
     pub detail: Option<String>,
     #[serde(default)]
     pub telemetry: RouterTelemetry,
+    /// The advertised catalogue ids when the verdict is
+    /// catalogue-only (ADR-544): the pool a caller may
+    /// allocate from, kept whole instead of only the
+    /// auto-combo role models. Empty for live/offline.
+    #[serde(default)]
+    pub catalogue_models: Vec<String>,
 }
 
 impl RouterAssignment {
@@ -396,11 +422,37 @@ impl RouterAssignment {
             recommended_ticket_sizes: BTreeMap::new(),
             detail: Some(detail.into()),
             telemetry: RouterTelemetry::default(),
+            catalogue_models: Vec::new(),
         }
     }
 
     pub fn is_live(&self) -> bool {
         self.status == RouterStatus::Live
+    }
+
+    pub fn is_catalogue_only(&self) -> bool {
+        self.status == RouterStatus::CatalogueOnly
+    }
+
+    /// Roles a run may resolve through: a live assignment,
+    /// or the labelled local auto-combo of a catalogue-only
+    /// gateway (ADR-544). Readiness claims use `is_live`;
+    /// model resolution may use this, stating the source.
+    pub fn has_usable_roles(&self) -> bool {
+        matches!(
+            self.status,
+            RouterStatus::Live | RouterStatus::CatalogueOnly
+        )
+    }
+
+    /// The one verdict word every surface states (ADR-544):
+    /// `live_assignment` | `catalogue_only` | `offline`.
+    pub fn verdict(&self) -> &'static str {
+        match self.status {
+            RouterStatus::Live => "live_assignment",
+            RouterStatus::CatalogueOnly => "catalogue_only",
+            RouterStatus::Offline => "offline",
+        }
     }
 
     pub fn model_names(&self) -> Vec<String> {
@@ -3440,6 +3492,7 @@ pub fn parse_assignment(body: &str) -> Result<RouterAssignment, String> {
         recommended_ticket_sizes: sizes,
         detail: None,
         telemetry: RouterTelemetry::default(),
+        catalogue_models: Vec::new(),
     })
 }
 
@@ -3649,7 +3702,12 @@ pub fn parse_v1_models(body: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Construct a live RouterAssignment covering all 7 roles from a model list using knowledge auto-combo.
+/// Construct a catalogue-only RouterAssignment covering all
+/// 7 roles from a model list using knowledge auto-combo
+/// (ADR-544): the roles are a local allocation from the
+/// advertised catalogue, never a Router assignment, so the
+/// verdict is `CatalogueOnly`, not `Live`, and the detail
+/// states what answered and what is missing.
 pub fn assignment_from_models(models: &[String], source: &str) -> RouterAssignment {
     let assignments = crate::knowledge::auto_combo(models, 0.5);
     let mut roles = Vec::new();
@@ -3672,12 +3730,16 @@ pub fn assignment_from_models(models: &[String], source: &str) -> RouterAssignme
     roles.sort_by(|a, b| a.mode.cmp(&b.mode));
 
     RouterAssignment {
-        status: RouterStatus::Live,
+        status: RouterStatus::CatalogueOnly,
         source: source.to_string(),
         roles,
         recommended_ticket_sizes: sizes,
-        detail: None,
+        detail: Some(format!(
+            "GET /v1/models answered ({} model(s)) but GET /v1/assignment did not return a usable role map; the roles are a local auto-combo from the catalogue, not a Router assignment",
+            models.len()
+        )),
         telemetry: RouterTelemetry::default(),
+        catalogue_models: models.to_vec(),
     }
 }
 
@@ -3697,11 +3759,34 @@ pub fn assignment_from_models(models: &[String], source: &str) -> RouterAssignme
 /// an empty pool is reported as empty, and the caller decides what that
 /// means.
 pub fn available_model_pool(root: &Path) -> (Vec<String>, String) {
-    let gateway = fetch_default();
+    // ADR-544: the same resolved endpoint, credentials, and
+    // probe budget the readiness surfaces judge with.
+    let gateway = match resolve_router_endpoint() {
+        Ok(endpoint) => fetch_assignment(
+            &endpoint.host,
+            endpoint.port,
+            &endpoint.assignment_path,
+            &RouterAuth::discover(Some(root)),
+            ASSIGNMENT_PROBE_TIMEOUT_MS,
+        ),
+        Err(e) => RouterAssignment::offline(format!("invalid router endpoint: {e}")),
+    };
     let (mut models, mut source) = if gateway.is_live() {
         let models = gateway.model_names();
         let n = models.len();
         (models, format!("Vibe Router ({n} model(s))"))
+    } else if gateway.is_catalogue_only() {
+        // ADR-544: the whole advertised catalogue is the
+        // pool, labelled catalogue-only; the auto-combo role
+        // models alone used to read as the whole gateway.
+        let models = gateway.catalogue_models.clone();
+        let n = models.len();
+        (
+            models,
+            format!(
+                "Universal Gateway catalogue ({n} model(s) from GET /v1/models; GET /v1/assignment did not answer, so no Router assignment)"
+            ),
+        )
     } else {
         let mut models: Vec<String> = Vec::new();
         let mut source = String::new();
@@ -3785,9 +3870,14 @@ pub fn fetch_assignment_with_context(
     let (status, headers, body) = match http_get(host, port, path, auth, ctx, timeout) {
         Ok(v) => v,
         Err(e) => {
-            let proxies = discover_host_proxies();
-            let proxy_note = if !proxies.is_empty() {
-                format!(" (detected active host proxy: {})", proxies[0])
+            // ADR-544: state that a proxy was detected, never
+            // which host it is: the detected hostname is the
+            // operator's network detail, and quoting it in a
+            // user-facing error (and any log capturing it)
+            // leaked it for no diagnostic gain.
+            let proxy_note = if !discover_host_proxies().is_empty() {
+                " (a host proxy is detected in the environment; Assembly does not use it for Router calls)"
+                    .to_string()
             } else {
                 String::new()
             };
@@ -4194,7 +4284,9 @@ pub fn fetch_default() -> RouterAssignment {
         endpoint.port,
         &endpoint.assignment_path,
         &RouterAuth::discover(None),
-        DEFAULT_TIMEOUT_MS,
+        // ADR-544: the shared verdict budget, not a shorter
+        // one that flips the same gateway offline here.
+        ASSIGNMENT_PROBE_TIMEOUT_MS,
     )
 }
 
@@ -5524,7 +5616,13 @@ mod tests {
         let models = parse_v1_models(body).unwrap();
         assert_eq!(models.len(), 4);
         let a = assignment_from_models(&models, "test gateway");
-        assert!(a.is_live());
+        // ADR-544: a catalogue auto-combo is usable but
+        // never a live assignment.
+        assert!(!a.is_live());
+        assert!(a.is_catalogue_only());
+        assert!(a.has_usable_roles());
+        assert_eq!(a.verdict(), "catalogue_only");
+        assert_eq!(a.catalogue_models.len(), 4);
         assert_eq!(a.roles.len(), 7, "all 7 roles must be assigned");
         let roles: Vec<&str> = a.roles.iter().map(|r| r.mode.as_str()).collect();
         assert!(roles.contains(&"boss"));

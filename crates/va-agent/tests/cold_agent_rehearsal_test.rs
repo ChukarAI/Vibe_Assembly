@@ -45,8 +45,10 @@ fn cold_agent_bootstrap_rehearsal_needs_no_guesses() {
     let root = temp_root("bootstrap");
 
     // README bootstrap step 1: readiness probe in an empty
-    // directory. No workspace, no Router: the document must
-    // name the offline path, not a bare failure.
+    // directory. No workspace, no Router: ADR-544, the
+    // document must prescribe init (doctor / first task /
+    // offline-mock all refuse here), and ready/live_ready
+    // must not imply a task can run.
     let up = run_agent(&root, &["up", "--json"]);
     assert!(
         up.status.success(),
@@ -54,13 +56,16 @@ fn cold_agent_bootstrap_rehearsal_needs_no_guesses() {
         String::from_utf8_lossy(&up.stderr)
     );
     let up = stdout_json(&up);
+    assert_eq!(up["workspace_present"], false, "{up}");
+    assert_eq!(up["ready"], false, "{up}");
     assert_eq!(up["live_ready"], false, "{up}");
-    assert_eq!(up["next_action"], "start_router_or_offline_mock", "{up}");
+    assert_eq!(up["router_verdict"], "offline", "{up}");
+    assert_eq!(up["next_action"], "init_workspace", "{up}");
     assert!(
         up["next_action_detail"]
             .as_str()
             .unwrap()
-            .contains("run --offline-mock"),
+            .contains("vibe-assembly-agent init ."),
         "{up}"
     );
 
@@ -85,6 +90,10 @@ fn cold_agent_bootstrap_rehearsal_needs_no_guesses() {
     );
     let init = stdout_json(&init);
     assert_eq!(init["next_action"], "doctor", "{init}");
+    // ADR-544: exactly one --json in the prescribed command.
+    let detail = init["next_action_detail"].as_str().unwrap();
+    assert!(detail.contains("doctor --json"), "{init}");
+    assert!(!detail.contains("--json --json"), "{init}");
 
     // Doctor with no Router fails exactly one check and its
     // detail names the offline-mock path, so the stranger is

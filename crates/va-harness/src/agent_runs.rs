@@ -413,7 +413,7 @@ pub fn invalid_run_id_error(id: &str) -> AgentError {
     AgentError::new(
         "invalid_run_id",
         format!("invalid run id `{id}`"),
-        "pass a run id of 1..=80 letters, digits, `-` or `_` (generated ids look like `run-<hex>`; list known runs with `agent runs`)",
+        "pass a run id of 1..=80 letters, digits, `-` or `_` (generated ids look like `run-<hex>`; list known runs with `vibe-assembly-agent runs --json` (human CLI: `vibe-assembly agent runs --json`))",
     )
 }
 
@@ -426,7 +426,7 @@ pub fn invalid_plan_id_error(id: &str) -> AgentError {
     AgentError::new(
         "invalid_plan_id",
         format!("invalid plan id `{id}`"),
-        "pass a plan id of 1..=80 letters, digits, `-` or `_` from `agent plan-create` (plan-<hex>)",
+        "pass a plan id of 1..=80 letters, digits, `-` or `_` from `vibe-assembly-agent plan-create` (plan-<hex>; human CLI: `vibe-assembly agent plan-create`)",
     )
 }
 

@@ -1237,6 +1237,20 @@ fn init_next_command_from(target: &Path, name: &str, cwd: &Path, doctor_command:
     }
 }
 
+/// The doctor command `init --json` prescribes (ADR-544):
+/// exactly one `--json`, whether or not the caller's
+/// doctor command already carries it. The agent binary
+/// passes `vibe-assembly-agent doctor --json` and the old
+/// shape appended a second flag (`doctor --json --json`).
+fn init_doctor_json_command(doctor_command: &str) -> String {
+    let trimmed = doctor_command.trim_end();
+    if trimmed.ends_with("--json") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed} --json")
+    }
+}
+
 pub fn run_init(
     target: &Path,
     name: &str,
@@ -1296,7 +1310,7 @@ pub fn run_init(
                             init_next_command(
                                 target,
                                 name,
-                                &format!("{doctor_command} --json"),
+                                &init_doctor_json_command(doctor_command),
                             )
                         ),
                     })
@@ -1506,41 +1520,67 @@ pub fn no_workspace_refusal(start: &Path, action: &AgentCommand) -> ExitCode {
 /// next_action vocabulary as the agent doctor.
 pub fn human_doctor_report(
     root: &Path,
-    checks: &[(bool, String, String)],
-    router_live: bool,
+    checks: &[(&str, String, String)],
+    router_verdict: &str,
     offer_message: Option<&str>,
 ) -> serde_json::Value {
-    let failures = checks.iter().filter(|(ok, _, _)| !ok).count();
+    // ADR-544: a check is pass | warn | fail, like the
+    // agent doctor. A missing Router is a warning, not a
+    // pass: the old shape reported ok:true, failures:0,
+    // failed:false, exit 0 with no Router at all, so a
+    // machine caller read all-green over a workspace no
+    // live run could use. The exit contract is unchanged
+    // (warnings alone still exit 0; only fail checks exit
+    // 2), but ok/status/warnings now state the warning.
+    let failures = checks
+        .iter()
+        .filter(|(status, _, _)| *status == "fail")
+        .count();
+    let warnings = checks
+        .iter()
+        .filter(|(status, _, _)| *status == "warn")
+        .count();
+    let router_live = router_verdict == "live_assignment";
     let (next_action, next_action_detail) = if failures > 0 {
         (
-            "fix_doctor_checks",
+            "fix_doctor_checks".to_string(),
             format!(
                 "{failures} check(s) failed; fix the ok:false items above, then re-run `vibe-assembly doctor --json`"
             ),
         )
+    } else if router_verdict == "catalogue_only" {
+        (
+            "pin_roles_or_start_router".to_string(),
+            "workspace files are healthy and a gateway catalogue answered (GET /v1/models), but GET /v1/assignment did not return a usable role map, so this is not assignment-grade readiness: pin roles with `vibe-assembly agent roles-set --role <role> --model <id>` from `vibe-assembly agent models --json`, or point VIBE_ROUTER_URL at a Router that answers GET /v1/assignment, then re-run `vibe-assembly doctor --json`; `vibe-assembly run --offline-mock` works now"
+                .to_string(),
+        )
     } else if !router_live {
         (
-            "start_router",
+            "start_router".to_string(),
             "workspace files are healthy but no Router answered: start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly doctor --json`; `vibe-assembly run --offline-mock` works now"
                 .to_string(),
         )
     } else {
         (
-            "run_task",
+            "run_task".to_string(),
             "workspace is healthy and a Router answered: `vibe-assembly prompt \"<task>\"` runs one task"
                 .to_string(),
         )
     };
     let mut doc = serde_json::json!({
         "root": root.display().to_string(),
-        "checks": checks.iter().map(|(ok, name, detail)| serde_json::json!({
+        "status": if failures > 0 { "failed" } else if warnings > 0 { "warn" } else { "ok" },
+        "checks": checks.iter().map(|(status, name, detail)| serde_json::json!({
             "name": name,
-            "ok": ok,
+            "ok": *status == "pass",
+            "status": status,
             "detail": detail,
         })).collect::<Vec<_>>(),
         "failures": failures,
+        "warnings": warnings,
         "failed": failures > 0,
         "router_live": router_live,
+        "router_verdict": router_verdict,
         "next_action": next_action,
         "next_action_detail": next_action_detail,
     });
@@ -3149,6 +3189,10 @@ pub fn run_agent(
                     "{}",
                     serde_json::json!({
                         "router": format!("{host}:{port}"),
+                        // ADR-544: this lists the advertised
+                        // catalogue; it claims no assignment
+                        // verdict (doctor/up state that).
+                        "source": "GET /v1/models catalogue (assignment not checked here; `vibe-assembly-agent doctor --json` states the assignment verdict)",
                         "total": total,
                         "free_count": free_count,
                         "models": entries,
@@ -4431,16 +4475,21 @@ pub fn doctor_next_action(
     // probe, not a live task that discovers it mid-run. A passed
     // probe is the proof, so it clears this even while the
     // Router's own readiness record still lags.
-    if probe_failed.is_none()
-        && checks
+    if probe_failed.is_none() {
+        if let Some(check) = checks
             .iter()
-            .any(|c| c.name == "router_assignment" && c.status == "warn")
-    {
-        return (
-            "doctor_probe".to_string(),
-            "assignment answered but completion readiness is unproven (see the router_assignment check); prove it with `vibe-assembly-agent doctor --probe --json` before a live task, or run `--offline-mock` now"
-                .to_string(),
-        );
+            .find(|c| c.name == "router_assignment" && c.status == "warn")
+        {
+            // ADR-544: catalogue-only warns with its own
+            // detail; calling it an answered assignment
+            // would restate the contradiction in prose.
+            let detail = if check.detail.starts_with("catalogue only") {
+                "catalogue only: GET /v1/models answered but GET /v1/assignment did not return a usable role map (see the router_assignment check), so this is not assignment-grade readiness; pin roles with `vibe-assembly-agent roles-set`, or prove completions with `vibe-assembly-agent doctor --probe --json` before a live task, or run `--offline-mock` now"
+            } else {
+                "assignment answered but completion readiness is unproven (see the router_assignment check); prove it with `vibe-assembly-agent doctor --probe --json` before a live task, or run `--offline-mock` now"
+            };
+            return ("doctor_probe".to_string(), detail.to_string());
+        }
     }
     (
         "run_task".to_string(),
@@ -4455,9 +4504,16 @@ pub fn doctor_next_action(
 /// plus a named next action. ADR-181: `router_live` means the
 /// assignment endpoint answered with a usable role map — a bare
 /// TCP listener on the port (any process) used to read as a live
-/// Router while doctor failed on the same endpoint. Eight
-/// stated verdicts, one per fix branch; bundling them into a
-/// struct would hide which verdict each branch reads.
+/// Router while doctor failed on the same endpoint. ADR-544:
+/// `catalogue_only` (GET /v1/models answered, assignment did
+/// not) is its own verdict, never `none_live`, and outside a
+/// workspace the next move is `init_workspace` (or `inspect`
+/// for a broken `.ai` marker) ahead of every endpoint
+/// verdict: prescribing doctor, a first task, or
+/// offline-mock in an empty directory sent a stranger into
+/// refusals that named no init. Stated verdicts, one per
+/// fix branch; bundling them into a struct would hide which
+/// verdict each branch reads.
 #[allow(clippy::too_many_arguments)]
 pub fn up_next_action(
     router_live: bool,
@@ -4473,6 +4529,9 @@ pub fn up_next_action(
     ticket_contract_invalid: bool,
     current_state_singletons_invalid: bool,
     session_trajectory_invalid: bool,
+    workspace_present: bool,
+    broken_marker: bool,
+    catalogue_only: bool,
 ) -> (&'static str, &'static str) {
     // ADR-382: a stated VIBE_LOCAL_* value that cannot bind is
     // the first fix, ahead of every endpoint verdict. Both
@@ -4534,7 +4593,17 @@ pub fn up_next_action(
     // no surface binds whole. The stated field and file
     // are named in the current_state_singletons and
     // stated_session_trajectory details.
-    if core_contract_invalid {
+    if broken_marker {
+        (
+            "inspect",
+            "a stated .ai marker cannot bind as a workspace (named in the workspace detail): inspect it, move it aside or rename it to .ai as the detail states, then run `vibe-assembly-agent init .` here (human CLI: `vibe-assembly init .`) or cd into an existing workspace; no task can run here until a workspace binds",
+        )
+    } else if !workspace_present {
+        (
+            "init_workspace",
+            "no Vibe Assembly workspace here: run `vibe-assembly-agent init .` in this directory to initialise it in place (human CLI: `vibe-assembly init .`), or `vibe-assembly-agent init <name>` then `cd <name>`, or cd into an existing workspace; then re-run `up`; no task can run here until a workspace exists, and nothing was created",
+        )
+    } else if core_contract_invalid {
         (
             "fix_core_contract_files",
             "a stated core contract file cannot bind where it sits (named in the core_contract_files detail): move each named file to the .ai/ name its detail states, or remove it, then re-run `up`; the stated ticket, state, or configuration never binds until then",
@@ -4588,6 +4657,11 @@ pub fn up_next_action(
         (
             "none_live",
             "Router assignment answered — run `vibe-assembly-agent doctor --json`, then a first task",
+        )
+    } else if catalogue_only {
+        (
+            "pin_roles_or_start_router",
+            "a gateway catalogue answered (GET /v1/models) but GET /v1/assignment did not return a usable role map, so this is not assignment-grade readiness: pin every role with `vibe-assembly-agent roles-set --role <role> --model <id>` from `vibe-assembly-agent models --json`, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a Router that answers GET /v1/assignment, then re-run `up`; `run --offline-mock` works now",
         )
     } else if tcp_answering_unusable {
         (
@@ -4740,21 +4814,34 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     // ADR-181: TCP liveness is not Router liveness. Verify the
     // assignment endpoint answers with a usable role map before
     // claiming live_ready; the detail rides along either way.
+    // ADR-544: the shared verdict budget, and catalogue-only
+    // is its own verdict — a gateway answering /v1/models
+    // without an assignment never claims live_ready.
     let assignment = if final_alive {
         Some(va_core::router_client::fetch_assignment(
             &router.host,
             router.port,
             &router.assignment_path,
             &auth,
-            2_000,
+            va_core::router_client::ASSIGNMENT_PROBE_TIMEOUT_MS,
         ))
     } else {
         None
     };
-    let router_live = assignment
+    let router_live = assignment.as_ref().is_some_and(|a| a.is_live());
+    let catalogue_only = assignment.as_ref().is_some_and(|a| a.is_catalogue_only());
+    let router_verdict = assignment
         .as_ref()
-        .is_some_and(|a| a.status == va_core::router_client::RouterStatus::Live);
-    let tcp_unusable = final_alive && !router_live;
+        .map(|a| a.verdict())
+        .unwrap_or("offline");
+    let tcp_unusable = final_alive && !router_live && !catalogue_only;
+    // ADR-544: `up` in an empty directory prescribed doctor
+    // or a first task, both of which refuse there. Judge
+    // workspace presence here; ready/live_ready below never
+    // imply a task can run where no workspace binds.
+    let broken_marker = va_core::state::broken_ai_marker(root);
+    let workspace_present =
+        broken_marker.is_none() && va_core::state::Workspace::discover(root).is_some();
 
     let (local_node, spawned_local) = ensure_vibe_local(root);
     // ADR-382: judge the stated local configuration here, not
@@ -4856,20 +4943,27 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         ticket_contract_invalid,
         current_state_singletons_invalid,
         session_trajectory_invalid,
+        workspace_present,
+        broken_marker.is_some(),
+        catalogue_only,
     );
 
     if json {
         let mut payload = serde_json::json!({
-            "status": if router_live { "live" } else { "offline" },
+            "status": if router_live { "live" } else if catalogue_only { "catalogue_only" } else { "offline" },
+            "router_verdict": router_verdict,
+            "workspace_present": workspace_present,
             "endpoint": endpoint,
             "spawned_router": started,
             "has_auth": !auth.is_empty(),
-            "ready": true,
-            "live_ready": router_live || local_node.is_some(),
+            "ready": workspace_present,
+            "live_ready": workspace_present && (router_live || local_node.is_some()),
             "router_assignment": assignment.as_ref().map(|a| serde_json::json!({
-                "status": if router_live { "live" } else { "offline" },
+                "status": if router_live { "live" } else if catalogue_only { "catalogue_only" } else { "offline" },
+                "verdict": a.verdict(),
                 "source": a.source,
                 "detail": a.detail,
+                "catalogue_models": a.catalogue_models.len(),
                 "roles": a.roles.iter().map(|r| serde_json::json!({
                     "role": r.mode,
                     "model": r.model,
@@ -4884,7 +4978,7 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             })),
             "next_action": next_action,
             "next_action_detail": next_action_detail,
-            "mode": if router_live { "vibe-link" } else { "standalone-offline" },
+            "mode": if router_live { "vibe-link" } else if catalogue_only { "catalogue-only" } else { "standalone-offline" },
             "vibe_local": local_node.as_ref().map(|node| serde_json::json!({
                 "status": "live",
                 "endpoint": node.endpoint,
@@ -4915,6 +5009,25 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
                 "models": w.models,
             })).collect::<Vec<_>>()
         });
+        // ADR-544: the workspace verdict rides when no
+        // workspace binds, naming the broken marker shape
+        // or the absence the init guidance answers.
+        if !workspace_present {
+            payload["workspace"] = serde_json::json!({
+                "status": if broken_marker.is_some() { "broken_marker" } else { "absent" },
+                "detail": match &broken_marker {
+                    Some((marker, shape)) => format!(
+                        "broken .ai marker at {}: it is {shape}, so no workspace binds at or above {}",
+                        marker.display(),
+                        root.display()
+                    ),
+                    None => format!(
+                        "no .ai/ directory found at or above {}; not a Vibe Assembly workspace",
+                        root.display()
+                    ),
+                },
+            });
+        }
         // ADR-382: the discovery verdict rides only when a
         // stated value cannot bind, the doctor lan_discovery
         // shape; a clean report keeps its exact payload.
@@ -5023,7 +5136,11 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     println!(
         " {}⚡ VIBE ASSEMBLY {}{}  {}·  {}{}",
         style.bold,
-        if config_invalid { "NOT READY" } else { "READY" },
+        if config_invalid || !workspace_present {
+            "NOT READY"
+        } else {
+            "READY"
+        },
         style.reset,
         style.dim,
         root.display(),
@@ -5050,10 +5167,24 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             "   {}Synergy:{}    {}Vibe-Link active (cost telemetry + failure failover){}",
             style.dim, style.reset, style.green, style.reset
         );
+    } else if catalogue_only {
+        println!(
+            "   {}Router:{}     {}⚠ Catalogue only at {} — GET /v1/models answered but GET /v1/assignment did not; not assignment-grade readiness{}",
+            style.dim, style.reset, style.yellow, endpoint, style.reset
+        );
     } else if tcp_unusable {
         println!("   {}Router:{}     {}⚠ Something answers TCP at {} but assignment is unusable — not a working Router{}", style.dim, style.reset, style.yellow, endpoint, style.reset);
     } else {
-        println!("   {}Router:{}     {}⚠ Standalone mode (router offline - local knowledge auto-combo ready){}", style.dim, style.reset, style.yellow, style.reset);
+        println!(
+            "   {}Router:{}     {}⚠ Standalone mode (router offline - offline defaults ready){}",
+            style.dim, style.reset, style.yellow, style.reset
+        );
+    }
+    if !workspace_present {
+        println!(
+            "   {}Workspace:{}  {}⚠ No Vibe Assembly workspace here — no task can run until one is initialised{}",
+            style.dim, style.reset, style.yellow, style.reset
+        );
     }
     if let Some(node) = &local_node {
         let backend = node.backend.as_deref().unwrap_or("cpu");
@@ -5182,7 +5313,7 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             style.dim, style.reset, style.yellow, style.reset
         );
     }
-    if !router_live || config_invalid {
+    if !router_live || config_invalid || !workspace_present {
         println!(
             "   {}Next:{}       {}{}{}",
             style.dim, style.reset, style.yellow, next_action_detail, style.reset
@@ -6292,6 +6423,17 @@ mod tests {
             ),
             "cd demo && vibe-assembly-agent doctor --json"
         );
+        // ADR-544: init --json prescribes exactly one
+        // --json, already-carried or not (the agent binary
+        // passes a doctor command that already carries it).
+        assert_eq!(
+            init_doctor_json_command("vibe-assembly-agent doctor --json"),
+            "vibe-assembly-agent doctor --json"
+        );
+        assert_eq!(
+            init_doctor_json_command("vibe-assembly doctor"),
+            "vibe-assembly doctor --json"
+        );
         // ADR-163: `init .` already stands in the workspace.
         assert_eq!(
             init_next_command_from(
@@ -6333,7 +6475,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, false, false, false, false, false, false, false, false, false, false,
-                false
+                false, true, false, false
             )
             .0,
             "none_live"
@@ -6341,7 +6483,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 false, false, true, false, false, false, false, false, false, false, false, false,
-                false
+                false, true, false, false
             )
             .0,
             "accept_local_or_start_router"
@@ -6351,7 +6493,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 false, true, false, false, false, false, false, false, false, false, false, false,
-                false
+                false, true, false, false
             )
             .0,
             "fix_router_endpoint"
@@ -6362,7 +6504,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, false, false, false, false, false, false, false, false,
-                false
+                false, true, false, false
             )
             .0,
             "fix_local_configuration"
@@ -6370,7 +6512,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 false, true, false, true, false, false, false, false, false, false, false, false,
-                false
+                false, true, false, false
             )
             .0,
             "fix_local_configuration"
@@ -6381,7 +6523,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, true, false, false, false, false, false, false, false,
-                false
+                false, true, false, false
             )
             .0,
             "fix_run_configuration"
@@ -6392,7 +6534,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, true, true, false, false, false, false, false, false,
-                false
+                false, true, false, false
             )
             .0,
             "fix_prompt_registries"
@@ -6402,7 +6544,8 @@ mod tests {
         // and of the prompt-registry verdict.
         assert_eq!(
             up_next_action(
-                true, false, true, true, true, true, true, false, false, false, false, false, false
+                true, false, true, true, true, true, true, false, false, false, false, false,
+                false, true, false, false
             )
             .0,
             "fix_core_contract_files"
@@ -6413,7 +6556,8 @@ mod tests {
         // prompt-registry verdict.
         assert_eq!(
             up_next_action(
-                true, false, true, true, true, true, false, true, false, false, false, false, false
+                true, false, true, true, true, true, false, true, false, false, false, false,
+                false, true, false, false
             )
             .0,
             "fix_per_mode_model_files"
@@ -6425,7 +6569,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, false, false, false, false, true, false, false, false,
-                false
+                false, true, false, false
             )
             .0,
             "fix_local_offer_record"
@@ -6436,7 +6580,8 @@ mod tests {
         // verdict.
         assert_eq!(
             up_next_action(
-                true, false, true, true, true, true, false, true, true, true, false, false, false
+                true, false, true, true, true, true, false, true, true, true, false, false, false,
+                true, false, false
             )
             .0,
             "fix_model_files"
@@ -6446,7 +6591,8 @@ mod tests {
         // live Router and of the model-file verdict.
         assert_eq!(
             up_next_action(
-                true, false, true, true, true, true, false, true, true, true, true, false, false
+                true, false, true, true, true, true, false, true, true, true, true, false, false,
+                true, false, false
             )
             .0,
             "fix_ticket_contract"
@@ -6458,25 +6604,52 @@ mod tests {
         // trajectory is the first fix after it.
         assert_eq!(
             up_next_action(
-                true, false, true, true, true, true, false, true, true, true, false, true, true
+                true, false, true, true, true, true, false, true, true, true, false, true, true,
+                true, false, false
             )
             .0,
             "fix_current_state_singletons"
         );
         assert_eq!(
             up_next_action(
-                true, false, true, true, true, true, false, true, true, true, false, false, true
+                true, false, true, true, true, true, false, true, true, true, false, false, true,
+                true, false, false
             )
             .0,
             "fix_session_trajectory"
         );
         let (action, detail) = up_next_action(
             false, false, false, false, false, false, false, false, false, false, false, false,
-            false,
+            false, true, false, false,
         );
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
         assert!(detail.contains("only probes"), "{detail}");
+        // ADR-544: catalogue-only is its own verdict, never
+        // none_live and never fix_router_endpoint.
+        let (action, detail) = up_next_action(
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, true, false, true,
+        );
+        assert_eq!(action, "pin_roles_or_start_router");
+        assert!(detail.contains("GET /v1/models"), "{detail}");
+        assert!(detail.contains("GET /v1/assignment"), "{detail}");
+        assert!(detail.contains("roles-set"), "{detail}");
+        // ADR-544: outside a workspace the next move is
+        // init, ahead of a live Router and of offline-mock;
+        // a broken marker is inspected first.
+        let (action, detail) = up_next_action(
+            true, false, true, false, false, false, false, false, false, false, false, false,
+            false, false, false, false,
+        );
+        assert_eq!(action, "init_workspace");
+        assert!(detail.contains("vibe-assembly-agent init ."), "{detail}");
+        assert!(detail.contains("no task can run here"), "{detail}");
+        let (action, _) = up_next_action(
+            true, false, true, false, false, false, false, false, false, false, false, false,
+            false, false, true, false,
+        );
+        assert_eq!(action, "inspect");
     }
 
     #[test]
@@ -6516,18 +6689,40 @@ mod tests {
             assert!(!agent_command_requires_workspace(&action), "{args:?}");
         }
         // Human doctor --json: same checks, honest next_action.
-        let ok = vec![(true, "a".to_string(), String::new())];
-        let doc = human_doctor_report(Path::new("/ws"), &ok, true, None);
+        let ok = vec![("pass", "a".to_string(), String::new())];
+        let doc = human_doctor_report(Path::new("/ws"), &ok, "live_assignment", None);
         assert_eq!(doc["failed"], false);
+        assert_eq!(doc["status"], "ok");
         assert_eq!(doc["next_action"], "run_task");
-        let doc = human_doctor_report(Path::new("/ws"), &ok, false, None);
+        // ADR-544: no Router is a warning verdict, never
+        // all-green, while failures/failed keep their
+        // workspace-file meaning and the exit stays 0.
+        let warn = vec![
+            ("pass", "a".to_string(), String::new()),
+            (
+                "warn",
+                "Vibe Router connectivity".to_string(),
+                "offline".to_string(),
+            ),
+        ];
+        let doc = human_doctor_report(Path::new("/ws"), &warn, "offline", None);
         assert_eq!(doc["next_action"], "start_router");
         assert_eq!(doc["router_live"], false);
+        assert_eq!(doc["router_verdict"], "offline");
+        assert_eq!(doc["status"], "warn");
+        assert_eq!(doc["warnings"], 1);
+        assert_eq!(doc["failures"], 0);
+        assert_eq!(doc["failed"], false);
+        assert_eq!(doc["checks"][1]["ok"], false);
+        assert_eq!(doc["checks"][1]["status"], "warn");
+        let doc = human_doctor_report(Path::new("/ws"), &warn, "catalogue_only", None);
+        assert_eq!(doc["next_action"], "pin_roles_or_start_router");
+        assert_eq!(doc["router_verdict"], "catalogue_only");
         let bad = vec![
-            (true, "a".to_string(), String::new()),
-            (false, "b".to_string(), "missing".to_string()),
+            ("pass", "a".to_string(), String::new()),
+            ("fail", "b".to_string(), "missing".to_string()),
         ];
-        let doc = human_doctor_report(Path::new("/ws"), &bad, true, Some("accepted"));
+        let doc = human_doctor_report(Path::new("/ws"), &bad, "live_assignment", Some("accepted"));
         assert_eq!(doc["failed"], true);
         assert_eq!(doc["failures"], 1);
         assert_eq!(doc["checks"][1]["ok"], false);
