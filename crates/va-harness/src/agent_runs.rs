@@ -2616,6 +2616,52 @@ fn event_protocol_termination_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-537: a `StagnationBreak` event states a round
+/// its writer takes, as a one-shot repair event
+/// states the one attempt and a protocol-termination
+/// event a stamped shape (ADR-530, ADR-536). The
+/// writers take exactly the rounds the ladder earns:
+/// `strategy_change` at the second identical failure
+/// and `model_escalation` at the third (ADR-117/125,
+/// the engine's earns-second-chance and
+/// earns-escalation arms), `gate_pressure_escalation`
+/// at the second-or-later consecutive gate failure
+/// (ADR-135/147, the earliest declared policy
+/// escalating at the second), and the two
+/// deterministic-rejection actions at a
+/// repeated-item streak of two or more (ADR-176),
+/// each under the failure signature or criterion key
+/// that repeated, so any other action, a round at an
+/// attempt its writer never takes, or a blank
+/// signature is a shape no writer leaves; a crafted
+/// log stating a strategy-change round at the first
+/// failure, on an invented action, under no
+/// signature read clean, and the error-recall match
+/// certified a recovery round the harness never
+/// takes. A gate-pressure or deterministic round
+/// past its threshold and a padded signature stated
+/// verbatim bind as before.
+fn event_stagnation_break_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::StagnationBreak {
+            attempts,
+            action,
+            signature,
+        } => {
+            !signature.trim().is_empty()
+                && match action.as_str() {
+                    "strategy_change" => *attempts == 2,
+                    "model_escalation" => *attempts == 3,
+                    "gate_pressure_escalation"
+                    | "deterministic_rejection_model_escalation"
+                    | "deterministic_rejection_repeat_no_candidate" => *attempts >= 2,
+                    _ => false,
+                }
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2687,6 +2733,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-536: never persist a protocol-termination
     // event stating a shape no writer stamps.
     if !event_protocol_termination_coherent(event) {
+        return;
+    }
+    // ADR-537: never persist a stagnation-break
+    // event stating a round no writer takes.
+    if !event_stagnation_break_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2826,6 +2877,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // stating a shape no writer stamps is
             // corrupt the same way, never counted as
             // a protocol surrender.
+            // ADR-537: a stagnation-break event
+            // stating a round no writer takes is
+            // corrupt the same way, never matched as
+            // a recovery round taken.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -2841,6 +2896,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_transport_budget_trigger_coherent(&event)
                     && event_context_budget_trigger_coherent(&event)
                     && event_protocol_termination_coherent(&event)
+                    && event_stagnation_break_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -7277,6 +7333,91 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-protocol-termination").unwrap();
         assert_eq!(events.len(), 7);
         assert_eq!(skipped, 6);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stagnation_break_event_must_state_a_round_its_writer_takes() {
+        // ADR-537: the stagnation-break twin of
+        // ADR-530/536. The one-shot repair kinds and the
+        // protocol-termination event now state the
+        // attempt and shape their writers stamp, but the
+        // StagnationBreak action beside them was judged
+        // nowhere, so a crafted log stating a
+        // strategy-change round at the first failure, on
+        // an invented action, under no signature read
+        // clean, and the error-recall match certified a
+        // recovery round the harness never takes. The
+        // writers take exactly the rounds the ladder
+        // earns: `strategy_change` at the second
+        // identical failure, `model_escalation` at the
+        // third, `gate_pressure_escalation` at the
+        // second-or-later consecutive gate failure, and
+        // the two deterministic-rejection actions at a
+        // repeated-item streak of two or more, each
+        // under the failure signature or criterion key
+        // that repeated. A gate-pressure or
+        // deterministic round past its threshold and a
+        // padded signature stated verbatim bind as
+        // before.
+        let root = temp_root("event-stagnation-break");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-stagnation-break", 1, 11, kind);
+        let break_event = |attempts: u32, action: &str, signature: &str| {
+            event(AgentEventKind::StagnationBreak {
+                attempts,
+                action: action.to_string(),
+                signature: signature.to_string(),
+            })
+        };
+        let signature = "src/lib.rs|-|cargo test|error[E0308]: mismatched types";
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: nine shapes no
+        // writer could leave beside seven stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            break_event(2, "banana", signature),
+            break_event(2, "", signature),
+            break_event(1, "strategy_change", signature),
+            break_event(3, "strategy_change", signature),
+            break_event(2, "model_escalation", signature),
+            break_event(4, "model_escalation", signature),
+            break_event(1, "gate_pressure_escalation", signature),
+            break_event(1, "deterministic_rejection_model_escalation", signature),
+            break_event(2, "strategy_change", " "),
+            break_event(2, "strategy_change", signature),
+            break_event(3, "model_escalation", signature),
+            break_event(2, "gate_pressure_escalation", signature),
+            break_event(6, "gate_pressure_escalation", signature),
+            break_event(2, "deterministic_rejection_model_escalation", signature),
+            break_event(5, "deterministic_rejection_repeat_no_candidate", signature),
+            break_event(2, "strategy_change", " stated signature "),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-stagnation-break"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-stagnation-break").unwrap();
+        assert_eq!(events.len(), 7, "only the stated rounds bind");
+        assert_eq!(skipped, 9, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-stagnation-break",
+            &break_event(1, "strategy_change", signature),
+        );
+        append_event(
+            &root,
+            "run-stagnation-break",
+            &break_event(2, "banana", signature),
+        );
+        let (events, skipped) = read_events(&root, "run-stagnation-break").unwrap();
+        assert_eq!(events.len(), 7);
+        assert_eq!(skipped, 9);
         let _ = std::fs::remove_dir_all(&root);
     }
 
