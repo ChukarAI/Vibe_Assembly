@@ -3513,6 +3513,118 @@ fn event_step_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-550: a judgment event states a judgment its
+/// writer made, as a step event states a step its
+/// writer took (ADR-549). The judgment events were
+/// judged nowhere, so a crafted log stating a
+/// Finder dispatch over no question and forty-one
+/// candidates verifying nine locations, and a
+/// completion review accepting the task beside a
+/// missing item (or rejecting it naming none under
+/// no failure) read clean, and the digest counted
+/// finder dispatches, verified locations, and
+/// completion reviews no writer made. The writers
+/// stamp exactly the judgment shape: a Finder
+/// question is the trimmed one-line question of at
+/// most 300 characters over 1..=6 trimmed terms of
+/// 2..=64 characters stated once each ignoring
+/// case, the sweep states at most 40 candidates,
+/// verified plus dropped never exceeds the 8
+/// claimed locations the reply contract allows
+/// (either may exceed the candidate count: claims
+/// verify against the workspace, not the sweep),
+/// and the detail is one of the stamped outcomes
+/// (no candidates, external role, call failure,
+/// malformed reply, capped sweep, or the empty
+/// uncapped success), the failure outcomes
+/// verifying and dropping nothing; and a completion
+/// review states an attempt from the first, an
+/// accept naming no missing item under the exact
+/// judged-complete detail, a rejection naming its
+/// missing items under their capped detail, or a
+/// failed call naming none under the call-failed
+/// detail, every detail inside the 300-character
+/// cap plus its truncation mark, so any other
+/// question, term set, count, outcome, or detail
+/// is a shape no writer leaves. The review
+/// attempt's upper bound and the missing count's
+/// ceiling (deterministic criteria ride beside the
+/// Boss's list) state facts no boundary here
+/// re-derives.
+fn event_judgment_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::FinderDispatch {
+            question,
+            terms,
+            candidates,
+            verified,
+            dropped,
+            detail,
+        } => {
+            let question_stated = question.trim() == question.as_str()
+                && !question.is_empty()
+                && question.chars().count() <= 300
+                && !question.chars().any(char::is_control);
+            let terms_stated = (1..=6).contains(&terms.len())
+                && terms.iter().all(|term| {
+                    term.trim() == term.as_str()
+                        && (2..=64).contains(&term.chars().count())
+                        && !term.chars().any(char::is_control)
+                })
+                && terms.iter().enumerate().all(|(index, term)| {
+                    !terms[..index]
+                        .iter()
+                        .any(|earlier| earlier.eq_ignore_ascii_case(term))
+                });
+            if !question_stated || !terms_stated || *candidates > 40 {
+                return false;
+            }
+            if verified.saturating_add(*dropped) > 8 {
+                return false;
+            }
+            let nothing_verified = *verified == 0 && *dropped == 0;
+            match detail.as_str() {
+                "no candidates; no model call" => *candidates == 0 && nothing_verified,
+                "finder role external; no model call" => *candidates > 0 && nothing_verified,
+                "sweep capped; coverage partial" | "" => *candidates > 0,
+                _ => {
+                    *candidates > 0
+                        && nothing_verified
+                        && ["finder call failed: ", "malformed finder reply: "]
+                            .iter()
+                            .any(|prefix| {
+                                detail
+                                    .strip_prefix(prefix)
+                                    .is_some_and(|reason| !reason.trim().is_empty())
+                            })
+                }
+            }
+        }
+        AgentEventKind::CompletionReview {
+            attempt,
+            complete,
+            missing_count,
+            detail,
+        } => {
+            let detail_capped = detail.chars().count() <= 300
+                || (detail.chars().count() == 301 && detail.ends_with('…'));
+            if *attempt == 0 || !detail_capped {
+                return false;
+            }
+            if *complete {
+                *missing_count == 0 && detail.as_str() == "task judged complete"
+            } else if *missing_count == 0 {
+                detail
+                    .strip_prefix("completion review call failed: ")
+                    .is_some_and(|reason| !reason.trim().is_empty())
+            } else {
+                !detail.trim().is_empty()
+            }
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -3634,6 +3746,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-549: never persist a step event stating a
     // step no writer took.
     if !event_step_coherent(event) {
+        return;
+    }
+    // ADR-550: never persist a judgment event stating
+    // a judgment no writer made.
+    if !event_judgment_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -3803,6 +3920,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // no writer took is corrupt the same
             // way, never checkpointed or receipted
             // as an ending made.
+            // ADR-550: a judgment event stating a
+            // judgment no writer made is corrupt
+            // the same way, never counted as a
+            // finder dispatch or completion review.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -3828,6 +3949,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_control_coherent(&event)
                     && event_declared_structure_coherent(&event)
                     && event_step_coherent(&event)
+                    && event_judgment_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -9958,6 +10080,250 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-step").unwrap();
         assert_eq!(events.len(), 25);
         assert_eq!(skipped, 32);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn judgment_event_must_state_a_judgment_its_writer_made() {
+        // ADR-550: the Boss-judgment twin of ADR-549.
+        // The step events now state steps their writers
+        // took, but the judgment events beside them
+        // were judged nowhere, so a crafted log stating
+        // a Finder dispatch over no question and forty-
+        // one candidates verifying nine locations, and
+        // a completion review accepting the task beside
+        // a missing item (or rejecting it naming none
+        // under no failure) read clean, and the digest
+        // counted finder dispatches, verified locations,
+        // and completion reviews no writer made. The
+        // writers stamp exactly the judgment shape: a
+        // Finder question is the trimmed one-line
+        // question of at most 300 characters over
+        // 1..=6 trimmed terms of 2..=64 characters
+        // stated once each ignoring case, the sweep
+        // states at most 40 candidates, verified plus
+        // dropped never exceeds the 8 claimed locations
+        // the reply contract allows (either may exceed
+        // the candidate count: claims verify against
+        // the workspace, not the sweep), and the detail
+        // is one of the stamped outcomes (no candidates,
+        // external role, call failure, malformed reply,
+        // capped sweep, or the empty uncapped success),
+        // the failure outcomes verifying and dropping
+        // nothing; and a completion review states an
+        // attempt from the first, an accept naming no
+        // missing item under the exact judged-complete
+        // detail, a rejection naming its missing items
+        // under their capped detail, or a failed call
+        // naming none under the call-failed detail,
+        // every detail inside the 300-character cap
+        // plus its truncation mark. The review attempt's
+        // upper bound and the missing count's ceiling
+        // (deterministic criteria ride beside the
+        // Boss's list) state facts no boundary here
+        // re-derives.
+        let root = temp_root("event-judgment");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-judge", 1, 11, kind);
+        let finder = |question: String,
+                      terms: Vec<String>,
+                      candidates: usize,
+                      verified: usize,
+                      dropped: usize,
+                      detail: &str| {
+            event(AgentEventKind::FinderDispatch {
+                question,
+                terms,
+                candidates,
+                verified,
+                dropped,
+                detail: detail.to_string(),
+            })
+        };
+        let good_finder = |candidates: usize, verified: usize, dropped: usize, detail: &str| {
+            finder(
+                "where is the it_works test?".to_string(),
+                vec!["it_works".to_string()],
+                candidates,
+                verified,
+                dropped,
+                detail,
+            )
+        };
+        let review = |attempt: u32, complete: bool, missing_count: u32, detail: String| {
+            event(AgentEventKind::CompletionReview {
+                attempt,
+                complete,
+                missing_count,
+                detail,
+            })
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: thirty shapes no
+        // writer could leave beside sixteen stated
+        // ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            finder(
+                " ".to_string(),
+                vec!["alpha".to_string()],
+                0,
+                0,
+                0,
+                "no candidates; no model call",
+            ),
+            finder(
+                " where is it? ".to_string(),
+                vec!["alpha".to_string()],
+                0,
+                0,
+                0,
+                "no candidates; no model call",
+            ),
+            finder(
+                "x".repeat(301),
+                vec!["alpha".to_string()],
+                0,
+                0,
+                0,
+                "no candidates; no model call",
+            ),
+            finder(
+                "where\nis it?".to_string(),
+                vec!["alpha".to_string()],
+                0,
+                0,
+                0,
+                "no candidates; no model call",
+            ),
+            finder(
+                "where is it?".to_string(),
+                vec![],
+                0,
+                0,
+                0,
+                "no candidates; no model call",
+            ),
+            finder(
+                "where is it?".to_string(),
+                (0..7).map(|index| format!("term{index}")).collect(),
+                0,
+                0,
+                0,
+                "no candidates; no model call",
+            ),
+            finder(
+                "where is it?".to_string(),
+                vec!["a".to_string()],
+                0,
+                0,
+                0,
+                "no candidates; no model call",
+            ),
+            finder(
+                "where is it?".to_string(),
+                vec!["x".repeat(65)],
+                0,
+                0,
+                0,
+                "no candidates; no model call",
+            ),
+            finder(
+                "where is it?".to_string(),
+                vec![" alpha ".to_string()],
+                0,
+                0,
+                0,
+                "no candidates; no model call",
+            ),
+            finder(
+                "where is it?".to_string(),
+                vec!["alpha".to_string(), "ALPHA".to_string()],
+                0,
+                0,
+                0,
+                "no candidates; no model call",
+            ),
+            finder(
+                "where is it?".to_string(),
+                vec!["al\npha".to_string()],
+                0,
+                0,
+                0,
+                "no candidates; no model call",
+            ),
+            good_finder(41, 0, 0, ""),
+            good_finder(40, 9, 0, ""),
+            good_finder(40, 5, 4, ""),
+            good_finder(0, 0, 0, ""),
+            good_finder(0, 0, 0, "finder role external; no model call"),
+            good_finder(5, 0, 0, "banana"),
+            good_finder(5, 1, 0, "no candidates; no model call"),
+            good_finder(5, 1, 0, "finder role external; no model call"),
+            good_finder(5, 0, 1, "finder call failed: router 503"),
+            good_finder(5, 0, 0, "finder call failed: "),
+            good_finder(5, 1, 0, "malformed finder reply: not bare JSON"),
+            review(0, true, 0, "task judged complete".to_string()),
+            review(1, true, 1, "task judged complete".to_string()),
+            review(1, true, 0, "looks done".to_string()),
+            review(1, false, 0, "missing stuff".to_string()),
+            review(1, false, 0, "completion review call failed: ".to_string()),
+            review(1, false, 2, " ".to_string()),
+            review(1, false, 2, "x".repeat(302)),
+            review(1, false, 2, "x".repeat(301)),
+            good_finder(0, 0, 0, "no candidates; no model call"),
+            good_finder(5, 0, 0, "finder role external; no model call"),
+            good_finder(5, 0, 0, "finder call failed: router 503"),
+            good_finder(5, 0, 0, "malformed finder reply: not bare JSON"),
+            good_finder(40, 8, 0, ""),
+            good_finder(3, 8, 0, ""),
+            good_finder(10, 2, 3, "sweep capped; coverage partial"),
+            good_finder(10, 0, 0, ""),
+            finder(
+                "x".repeat(300),
+                (0..6).map(|index| format!("term{index}")).collect(),
+                1,
+                1,
+                0,
+                "",
+            ),
+            finder(
+                "where is alpha or beta?".to_string(),
+                vec!["alpha".to_string(), "beta".to_string()],
+                2,
+                0,
+                2,
+                "sweep capped; coverage partial",
+            ),
+            review(1, true, 0, "task judged complete".to_string()),
+            review(2, false, 2, "main.rs missing; tests missing".to_string()),
+            review(
+                1,
+                false,
+                0,
+                "completion review call failed: router unreachable".to_string(),
+            ),
+            review(3, false, 1, format!("{}…", "x".repeat(300))),
+            review(1, false, 21, "many items".to_string()),
+            review(9, false, 1, "still missing".to_string()),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(events_path(&root, "run-judge"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-judge").unwrap();
+        assert_eq!(events.len(), 16, "only the stated judgments bind");
+        assert_eq!(skipped, 30, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-judge", &good_finder(41, 0, 0, ""));
+        append_event(
+            &root,
+            "run-judge",
+            &review(1, true, 1, "task judged complete".to_string()),
+        );
+        let (events, skipped) = read_events(&root, "run-judge").unwrap();
+        assert_eq!(events.len(), 16);
+        assert_eq!(skipped, 30);
         let _ = std::fs::remove_dir_all(&root);
     }
 
