@@ -2941,6 +2941,91 @@ fn event_plan_step_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-542: a run-opening event states an opening its
+/// writer made, as a plan event states a step its
+/// writer ran (ADR-541). The writers stamp exactly
+/// the validated opening shape: a stated task in one
+/// of the four execution modes (an empty task is
+/// refused before any event), the parsed role map
+/// under canonical roles naming stated, unpadded
+/// models, limits inside the bounds the roles file
+/// enforces on read (`max_steps` 1..=1000,
+/// `run_timeout_ms` 1000..=3600000; a zero cost cap
+/// is the stated no-cap), a stated resume reason, a
+/// stale recovery under a stated detail and a real
+/// pid or none, and a cost estimate that is zero on
+/// a zero basis or unknown on an unknown basis,
+/// never a priced figure, since the estimator prices
+/// nothing it cannot prove free or external. A
+/// crafted log stating a run started in an invented
+/// mode for no task under a thousand-and-one-step
+/// cap, resumed for no reason after recovering a
+/// stale owner of pid zero, beside a cost estimate
+/// of one micro-dollar on an invented basis read
+/// clean, and the replay certified an opening no
+/// writer made. The boundary limits and each stated
+/// basis bind as before; the estimate is not
+/// re-derived from the advertised models, and
+/// cross-record agreement between a plan step and
+/// its run record stays unjudged.
+fn event_run_opening_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::RunStarted {
+            task,
+            mode,
+            models,
+            max_steps,
+            run_timeout_ms,
+            ..
+        } => {
+            !task.trim().is_empty()
+                && matches!(mode.as_str(), "code" | "web" | "chat" | "debug")
+                && models.iter().all(|(role, model)| {
+                    matches!(
+                        role.as_str(),
+                        "boss" | "code" | "debug" | "judge" | "agent" | "chat" | "finder"
+                    ) && !model.trim().is_empty()
+                        && model.trim() == model.as_str()
+                })
+                && (1..=1000).contains(max_steps)
+                && (1000..=3_600_000).contains(run_timeout_ms)
+        }
+        AgentEventKind::RunResumed { reason, .. } => !reason.trim().is_empty(),
+        AgentEventKind::StaleRunRecovered {
+            previous_owner_pid,
+            detail,
+        } => {
+            !detail.trim().is_empty()
+                && previous_owner_pid.is_none_or(|pid| pid != 0)
+        }
+        AgentEventKind::CostEstimate {
+            estimated_cost_micros,
+            basis,
+        } => match estimated_cost_micros {
+            Some(0) => matches!(
+                basis.as_str(),
+                "offline mock makes no Router calls"
+                    | "every role this run uses is external \u{2014} the caller supplies them, so Assembly makes no Router calls"
+                    | "every model this run will use is local ($0)"
+                    | "every model this run will use is free or local ($0)"
+                    | "every model this run will use is free via the Router"
+            ),
+            Some(_) => false,
+            None => {
+                basis.as_str()
+                    == "the Router publishes no per-model pricing, so the cost of paid models cannot be estimated"
+                    || ["boss", "code", "debug", "chat"].iter().any(|role| {
+                        basis.as_str()
+                            == format!(
+                                "role `{role}` has no mapped model; its cost is unknown"
+                            )
+                    })
+            }
+        },
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -3037,6 +3122,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-541: never persist a plan event stating a
     // step no writer ran.
     if !event_plan_step_coherent(event) {
+        return;
+    }
+    // ADR-542: never persist a run-opening event
+    // stating an opening no writer made.
+    if !event_run_opening_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -3214,6 +3304,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_orientation_round_coherent(&event)
                     && event_gate_decision_coherent(&event)
                     && event_plan_step_coherent(&event)
+                    && event_run_opening_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -7871,7 +7962,7 @@ mod tests {
         };
         // A crafted log, seeded line by line the way a
         // stranger checkout seeds it: fifteen shapes
-        // no writer could leave beside nine stated
+        // no writer could leave beside ten stated
         // ones.
         std::fs::create_dir_all(runs_dir(&root)).unwrap();
         let lines: Vec<String> = [
@@ -8213,6 +8304,162 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-plan").unwrap();
         assert_eq!(events.len(), 12);
         assert_eq!(skipped, 21);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_opening_event_must_state_an_opening_its_writer_made() {
+        // ADR-542: the run-opening twin of ADR-541. The
+        // plan events now state steps their writers ran,
+        // but the opening events beside them were judged
+        // nowhere, so a crafted log stating a run started
+        // in an invented mode for no task under a
+        // thousand-and-one-step cap, resumed for no
+        // reason after recovering a stale owner of pid
+        // zero, beside a cost estimate of one
+        // micro-dollar on an invented basis read clean
+        // and the replay certified an opening no writer
+        // made. The writers stamp exactly the validated
+        // opening shape: a stated task in one of the
+        // four execution modes, the parsed role map
+        // under canonical roles naming stated models,
+        // limits inside the enforced bounds
+        // (max_steps 1..=1000, run_timeout_ms
+        // 1000..=3600000), a stated resume reason, a
+        // stale recovery under a stated detail and a
+        // real pid or none, and a cost estimate that is
+        // zero on a zero basis or unknown on an
+        // unknown basis, never a priced figure, since
+        // the estimator prices nothing it cannot prove
+        // free. The boundary limits, an empty role map
+        // (no roles file stated one), an uncapped cost
+        // cap, and each stated basis bind as before;
+        // the estimate is not re-derived from the
+        // advertised models, and cross-record agreement
+        // between a plan step and its run record stays
+        // unjudged.
+        let root = temp_root("event-opening");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-open", 0, 11, kind);
+        let started = |task: &str,
+                       mode: &str,
+                       models: Vec<(&str, &str)>,
+                       max_steps: u32,
+                       run_timeout_ms: u64| {
+            event(AgentEventKind::RunStarted {
+                task: task.to_string(),
+                mode: mode.to_string(),
+                models: models
+                    .iter()
+                    .map(|(role, model)| (role.to_string(), model.to_string()))
+                    .collect(),
+                max_steps,
+                max_cost_micros: 0,
+                run_timeout_ms,
+            })
+        };
+        let estimate = |estimated_cost_micros: Option<u64>, basis: &str| {
+            event(AgentEventKind::CostEstimate {
+                estimated_cost_micros,
+                basis: basis.to_string(),
+            })
+        };
+        let good_models = vec![("boss", "model-a"), ("code", "model-b")];
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: eighteen shapes
+        // no writer could leave beside ten stated
+        // ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            started(" ", "code", good_models.clone(), 50, 900_000),
+            started("do it", "banana", good_models.clone(), 50, 900_000),
+            started("do it", "coder", good_models.clone(), 50, 900_000),
+            started("do it", "code", vec![("banana", "model-a")], 50, 900_000),
+            started("do it", "code", vec![("code", " ")], 50, 900_000),
+            started("do it", "code", vec![("code", " model-b ")], 50, 900_000),
+            started("do it", "code", good_models.clone(), 0, 900_000),
+            started("do it", "code", good_models.clone(), 1001, 900_000),
+            started("do it", "code", good_models.clone(), 50, 999),
+            started("do it", "code", good_models.clone(), 50, 3_600_001),
+            event(AgentEventKind::RunResumed {
+                from_step: 3,
+                reason: " ".to_string(),
+            }),
+            event(AgentEventKind::StaleRunRecovered {
+                previous_owner_pid: Some(4242),
+                detail: " ".to_string(),
+            }),
+            event(AgentEventKind::StaleRunRecovered {
+                previous_owner_pid: Some(0),
+                detail: "owner pid 0 is gone".to_string(),
+            }),
+            estimate(Some(1), "offline mock makes no Router calls"),
+            estimate(Some(0), "a basis no estimator stamps"),
+            estimate(None, "offline mock makes no Router calls"),
+            estimate(
+                None,
+                "role `banana` has no mapped model; its cost is unknown",
+            ),
+            estimate(
+                Some(0),
+                "the Router publishes no per-model pricing, so the cost of paid models cannot be estimated",
+            ),
+            started("do it", "code", vec![], 50, 900_000),
+            started("do it", "code", good_models.clone(), 1, 1_000),
+            started(
+                "ask it",
+                "chat",
+                vec![("chat", "external"), ("finder", "model-f")],
+                1000,
+                3_600_000,
+            ),
+            event(AgentEventKind::RunResumed {
+                from_step: 3,
+                reason: "resuming from checkpoint at step 3".to_string(),
+            }),
+            event(AgentEventKind::StaleRunRecovered {
+                previous_owner_pid: Some(4242),
+                detail: "owner pid 4242 is gone".to_string(),
+            }),
+            event(AgentEventKind::StaleRunRecovered {
+                previous_owner_pid: None,
+                detail: "recorded owner is gone".to_string(),
+            }),
+            estimate(Some(0), "offline mock makes no Router calls"),
+            estimate(
+                Some(0),
+                "every model this run will use is free via the Router",
+            ),
+            estimate(
+                None,
+                "the Router publishes no per-model pricing, so the cost of paid models cannot be estimated",
+            ),
+            estimate(
+                None,
+                "role `code` has no mapped model; its cost is unknown",
+            ),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(events_path(&root, "run-open"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-open").unwrap();
+        assert_eq!(events.len(), 10, "only the stated openings bind");
+        assert_eq!(skipped, 18, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-open",
+            &started("do it", "banana", good_models.clone(), 50, 900_000),
+        );
+        append_event(
+            &root,
+            "run-open",
+            &estimate(Some(1), "offline mock makes no Router calls"),
+        );
+        let (events, skipped) = read_events(&root, "run-open").unwrap();
+        assert_eq!(events.len(), 10);
+        assert_eq!(skipped, 18);
         let _ = std::fs::remove_dir_all(&root);
     }
 
