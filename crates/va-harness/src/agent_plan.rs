@@ -33,9 +33,9 @@ use crate::agent_run::{
     AgentRunPreview, AgentRunRequest,
 };
 use crate::agent_runs::{
-    acquire_plan_lock, append_event, invalid_plan_id_error, misplaced_plan_files, now_ms,
-    read_registry_file, refuse_symlinked_registry_dirs, runs_dir, RegistryReadError,
-    RUN_RECORD_MAX_BYTES,
+    acquire_plan_lock, append_event, invalid_plan_id_error, load_record, misplaced_plan_files,
+    now_ms, read_registry_file, refuse_symlinked_registry_dirs, runs_dir, RegistryReadError,
+    RunStatus, RUN_RECORD_MAX_BYTES,
 };
 use crate::session::Session;
 
@@ -608,6 +608,146 @@ fn validate_plan_shape(plan: &PlanRecord) -> Result<(), String> {
     Ok(())
 }
 
+/// ADR-552: a plan step and its run record state
+/// the same work, as a step's run_id must already
+/// state one run (ADR-518). The plan was never
+/// judged against that run's record, so a crafted
+/// plan whose done step states a valid run id
+/// whose record states another task, mode, cost,
+/// or file set loaded clean, and plan status and
+/// result certified the step's story beside a
+/// record telling another. The writer runs each
+/// model step as its own run over the step's task
+/// in the step's mode and records the result's
+/// cost, files, and error verbatim, so a stated
+/// run_id names a readable terminal record stating
+/// the same task and mode; a model-done step's
+/// record is ok, a model-failed step's record
+/// states the same error and error_kind, and a
+/// needs-caller or skipped step keeping its failed
+/// attempt states that attempt's cost and files
+/// beside its non-ok ending. A caller outcome
+/// keeps the failed attempt's run_id while its
+/// cost and files are the caller's own, so those
+/// two fields are not judged beside a caller
+/// outcome, and a caller-failed step's error is
+/// its outcome summary; a caller outcome that
+/// omitted its summary beside a failed attempt is
+/// indistinguishable from that shape and binds the
+/// same way. One validator for load and save, so
+/// a writer transition that would leave a plan
+/// disagreeing with its records fails at the save
+/// instead of persisting it.
+fn validate_plan_run_records(root: &Path, plan: &PlanRecord) -> Result<(), String> {
+    for step in &plan.steps {
+        let Some(run_id) = &step.run_id else {
+            continue;
+        };
+        let record = load_record(root, run_id).map_err(|err| {
+            format!(
+                "step `{}` states run_id `{run_id}` but its run record cannot be read ({}: {}); a stated run_id names a recorded run",
+                step.id, err.code, err.message
+            )
+        })?;
+        if record.task != step.task {
+            return Err(format!(
+                "step `{}` states run_id `{run_id}` but its run record states another task; a step's run runs the step's task",
+                step.id
+            ));
+        }
+        let mode = mode_for_step(step);
+        if record.mode != mode.as_str() {
+            return Err(format!(
+                "step `{}` states run_id `{run_id}` but its run record states mode `{}` beside the step's mode `{}`; a step's run runs in the step's mode",
+                step.id,
+                record.mode,
+                mode.as_str()
+            ));
+        }
+        if record.status == RunStatus::Running {
+            return Err(format!(
+                "step `{}` states run_id `{run_id}` but its run record is still running; a recorded step states a run that ended",
+                step.id
+            ));
+        }
+        let record_ok = record.status == RunStatus::Ok;
+        let caller_failed = step.status == PlanStepStatus::Failed
+            && step.error_kind.as_deref() == Some("caller_step_failed");
+        if step.outcome_summary.is_some() && record_ok {
+            return Err(format!(
+                "step `{}` states an outcome summary beside run_id `{run_id}` whose run record is ok; a caller outcome keeps a failed attempt, never an ok run",
+                step.id
+            ));
+        }
+        if caller_failed {
+            if record_ok {
+                return Err(format!(
+                    "step `{}` failed by caller outcome beside run_id `{run_id}` whose run record is ok; a caller outcome keeps a failed attempt, never an ok run",
+                    step.id
+                ));
+            }
+            if step.error != step.outcome_summary {
+                return Err(format!(
+                    "step `{}` failed by caller outcome but its error is not its outcome summary; the caller outcome states one story",
+                    step.id
+                ));
+            }
+            continue;
+        }
+        if step.status == PlanStepStatus::Done && !record_ok {
+            // A caller-done step beside the failed
+            // attempt it keeps: cost and files are the
+            // caller's. A caller outcome that omitted
+            // its summary leaves exactly this shape, so
+            // nothing in the plan distinguishes it from
+            // a model ending the record contradicts.
+            continue;
+        }
+        match step.status {
+            PlanStepStatus::Failed if record_ok => {
+                return Err(format!(
+                    "step `{}` is failed but its run record `{run_id}` is ok; a model-failed step's run states its failure",
+                    step.id
+                ));
+            }
+            PlanStepStatus::NeedsCaller | PlanStepStatus::Skipped if record_ok => {
+                return Err(format!(
+                    "step `{}` is {:?} but its run record `{run_id}` is ok; the attempt a step keeps beside the caller failed, or it would not need the caller",
+                    step.id, step.status
+                ));
+            }
+            _ => {}
+        }
+        if step.cost_micros != record.cost_micros {
+            return Err(format!(
+                "step `{}` states cost_micros {} but its run record `{run_id}` states cost {}; a step states its run's cost",
+                step.id, step.cost_micros, record.cost_micros
+            ));
+        }
+        if step.files_touched != record.files_touched {
+            return Err(format!(
+                "step `{}` states files_touched {:?} but its run record `{run_id}` states files {:?}; a step states its run's files",
+                step.id, step.files_touched, record.files_touched
+            ));
+        }
+        if step.status == PlanStepStatus::Failed {
+            if step.error != record.error {
+                return Err(format!(
+                    "step `{}` states an error its run record `{run_id}` does not; a model-failed step states its run's error",
+                    step.id
+                ));
+            }
+            if step.error_kind != record.error_kind {
+                return Err(format!(
+                    "step `{}` states error_kind {:?} but its run record `{run_id}` states error_kind {:?}; a model-failed step states its run's error_kind",
+                    step.id, step.error_kind, record.error_kind
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn plan_path(root: &Path, plan_id: &str) -> PathBuf {
     runs_dir(root).join(format!("{plan_id}.plan.json"))
 }
@@ -615,6 +755,18 @@ fn plan_path(root: &Path, plan_id: &str) -> PathBuf {
 fn save_plan(root: &Path, plan: &PlanRecord) -> Result<(), AgentError> {
     // ADR-300: never persist a record load would refuse.
     validate_plan_shape(plan).map_err(|reason| {
+        AgentError::new(
+            "plan_unwritable",
+            format!(
+                "refusing to save incoherent plan {}: {reason}",
+                plan.plan_id
+            ),
+            "this is an Assembly bug, not a plan problem — report it with the plan file",
+        )
+    })?;
+    // ADR-552: never persist a plan disagreeing with
+    // the run records its steps state.
+    validate_plan_run_records(root, plan).map_err(|reason| {
         AgentError::new(
             "plan_unwritable",
             format!(
@@ -801,6 +953,16 @@ pub fn load_plan(root: &Path, plan_id: &str) -> Result<PlanRecord, AgentError> {
             "the plan file was edited by hand or truncated — delete it and create a new plan",
         ));
     }
+    // ADR-552: a step and the run record it states
+    // must tell the same story, as the plan's own
+    // fields must above.
+    validate_plan_run_records(root, &plan).map_err(|reason| {
+        AgentError::new(
+            "plan_unreadable",
+            format!("plan `{plan_id}` is incoherent: {reason}"),
+            "the plan file was edited by hand — delete it and create a new plan",
+        )
+    })?;
     Ok(plan)
 }
 
@@ -2410,6 +2572,29 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, value.to_string()).unwrap();
         };
+        // ADR-552: the stated runs state agreeing
+        // records, so this test judges identity alone:
+        // run-aaa finished step-1's task, run-bbb is
+        // the failed attempt step-2 keeps beside the
+        // caller, and my-run_1 is the plain valid id.
+        {
+            use crate::agent_runs::{save_record, RunRecord, RunStatus};
+            std::fs::create_dir_all(runs_dir(&root)).unwrap();
+            for (run_id, task, status) in [
+                ("run-aaa", "one", RunStatus::Ok),
+                ("run-bbb", "two", RunStatus::Error),
+                ("my-run_1", "one", RunStatus::Ok),
+            ] {
+                let mut record = RunRecord::new(run_id, task, "code");
+                record.status = status;
+                record.finished_at_ms = Some(record.started_at_ms);
+                if status == RunStatus::Error {
+                    record.error = Some("boom".to_string());
+                    record.error_kind = Some("gate_failed".to_string());
+                }
+                save_record(&root, &record).unwrap();
+            }
+        }
         let mut cases: Vec<(serde_json::Value, &str)> = Vec::new();
         let mut case = |mutate: &dyn Fn(&mut serde_json::Value), needle: &'static str| {
             let mut value = base.clone();
@@ -2478,6 +2663,397 @@ mod tests {
         for value in &survivors {
             write(value);
             load_plan(&root, "plan-run-ids")
+                .unwrap_or_else(|e| panic!("survivor {value}: {}", e.message));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_step_run_record_must_state_the_same_work() {
+        // ADR-552: a step's run_id must state one run
+        // (ADR-518), but the plan was never judged
+        // against that run's record: a crafted plan
+        // whose done step states a valid run id whose
+        // record states another task, mode, cost, or
+        // file set loaded clean, and plan status and
+        // result certified the step's story beside a
+        // record telling another. The writer runs each
+        // model step as its own run over the step's
+        // task in the step's mode and records the
+        // result's cost, files, and error verbatim, so
+        // a stated run_id names a readable terminal
+        // record stating the same task and mode; a
+        // model-done step's record is ok, a model-
+        // failed step's record states the same error,
+        // and a needs-caller or skipped step keeping
+        // its failed attempt states that attempt's
+        // cost and files beside its non-ok ending. A
+        // caller outcome keeps the failed attempt's
+        // run_id while its cost and files are the
+        // caller's own, so those two fields are not
+        // judged beside a caller outcome; a caller
+        // outcome that omitted its summary beside a
+        // failed attempt is indistinguishable from
+        // that shape and binds the same way.
+        use crate::agent_runs::{save_record, RunRecord, RunStatus};
+        let root = temp_root();
+        #[derive(Clone)]
+        struct Spec {
+            status: &'static str,
+            task: &'static str,
+            mode: &'static str,
+            cost: u64,
+            files: Vec<&'static str>,
+            error: Option<&'static str>,
+            kind: Option<&'static str>,
+        }
+        let ok_record = Spec {
+            status: "ok",
+            task: "one",
+            mode: "code",
+            cost: 500,
+            files: vec!["src/a.rs"],
+            error: None,
+            kind: None,
+        };
+        let failed_record = Spec {
+            status: "error",
+            error: Some("boom"),
+            kind: Some("gate_failed"),
+            ..ok_record.clone()
+        };
+        let base = serde_json::json!({
+            "plan_id": "plan-cross-record",
+            "status": "pending",
+            "steps": [
+                {"id": "step-1", "role": "code", "task": "one", "status": "done",
+                 "run_id": "run-aaa", "cost_micros": 500,
+                 "files_touched": ["src/a.rs"]},
+                {"id": "step-2", "role": "code", "task": "two", "status": "pending"}
+            ],
+            "created_at_ms": 1000,
+            "total_cost_micros": 500,
+            "files_touched": ["src/a.rs"]
+        });
+        let write_plan = |value: &serde_json::Value| {
+            let path = plan_path(&root, "plan-cross-record");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, value.to_string()).unwrap();
+        };
+        let seed_record = |spec: &Option<Spec>| {
+            let path = runs_dir(&root).join("run-aaa.json");
+            let _ = std::fs::remove_file(&path);
+            let Some(spec) = spec else { return };
+            std::fs::create_dir_all(runs_dir(&root)).unwrap();
+            if spec.status == "corrupt" {
+                std::fs::write(&path, "not json").unwrap();
+                return;
+            }
+            let mut record = RunRecord::new("run-aaa", spec.task, spec.mode);
+            record.status = match spec.status {
+                "ok" => RunStatus::Ok,
+                "error" => RunStatus::Error,
+                _ => RunStatus::Running,
+            };
+            if spec.status != "running" {
+                record.finished_at_ms = Some(record.started_at_ms);
+            }
+            record.cost_micros = spec.cost;
+            record.measured_cost_micros = Some(spec.cost);
+            record.files_touched = spec.files.iter().map(|f| f.to_string()).collect();
+            record.error = spec.error.map(str::to_string);
+            record.error_kind = spec.kind.map(str::to_string);
+            save_record(&root, &record).unwrap();
+        };
+        type Mutate = Box<dyn Fn(&mut serde_json::Value)>;
+        let mut cases: Vec<(Mutate, Option<Spec>, &'static str)> = Vec::new();
+        let mut case = |mutate: Mutate, spec: Option<Spec>, needle: &'static str| {
+            cases.push((mutate, spec, needle));
+        };
+        // A stated run with no record, and with a
+        // corrupt one.
+        case(Box::new(|_| {}), None, "run-aaa");
+        case(
+            Box::new(|_| {}),
+            Some(Spec {
+                status: "corrupt",
+                ..ok_record.clone()
+            }),
+            "run-aaa",
+        );
+        // The record states another task, mode, cost,
+        // or file set than the step it supposedly ran.
+        case(
+            Box::new(|_| {}),
+            Some(Spec {
+                task: "another task",
+                ..ok_record.clone()
+            }),
+            "task",
+        );
+        case(
+            Box::new(|_| {}),
+            Some(Spec {
+                mode: "debug",
+                ..ok_record.clone()
+            }),
+            "mode",
+        );
+        case(
+            Box::new(|_| {}),
+            Some(Spec {
+                cost: 900,
+                ..ok_record.clone()
+            }),
+            "cost",
+        );
+        case(
+            Box::new(|_| {}),
+            Some(Spec {
+                files: vec!["src/b.rs"],
+                ..ok_record.clone()
+            }),
+            "files",
+        );
+        // A record still running states no ending a
+        // finished step could record.
+        case(
+            Box::new(|_| {}),
+            Some(Spec {
+                status: "running",
+                ..ok_record.clone()
+            }),
+            "running",
+        );
+        // A caller outcome beside the ok record no
+        // caller outcome can keep.
+        case(
+            Box::new(|v| v["steps"][0]["outcome_summary"] = "caller did it".into()),
+            Some(ok_record.clone()),
+            "outcome",
+        );
+        // A model-failed step beside an ok record, and
+        // beside a record stating another error.
+        let failed_plan: Mutate = Box::new(|v| {
+            v["status"] = "failed".into();
+            v["finished_at_ms"] = 2000.into();
+            v["error"] = "boom".into();
+            v["error_kind"] = "gate_failed".into();
+            v["steps"][0]["status"] = "failed".into();
+            v["steps"][0]["error"] = "boom".into();
+            v["steps"][0]["error_kind"] = "gate_failed".into();
+        });
+        case(
+            Box::new(move |v| failed_plan(v)),
+            Some(ok_record.clone()),
+            "ok",
+        );
+        case(
+            Box::new(|v| {
+                v["status"] = "failed".into();
+                v["finished_at_ms"] = 2000.into();
+                v["error"] = "boom".into();
+                v["error_kind"] = "gate_failed".into();
+                v["steps"][0]["status"] = "failed".into();
+                v["steps"][0]["error"] = "boom".into();
+                v["steps"][0]["error_kind"] = "gate_failed".into();
+            }),
+            Some(Spec {
+                error: Some("another boom"),
+                ..failed_record.clone()
+            }),
+            "error",
+        );
+        case(
+            Box::new(|v| {
+                v["status"] = "failed".into();
+                v["finished_at_ms"] = 2000.into();
+                v["error"] = "boom".into();
+                v["error_kind"] = "gate_failed".into();
+                v["steps"][0]["status"] = "failed".into();
+                v["steps"][0]["error"] = "boom".into();
+                v["steps"][0]["error_kind"] = "gate_failed".into();
+            }),
+            Some(Spec {
+                kind: Some("other_kind"),
+                ..failed_record.clone()
+            }),
+            "error_kind",
+        );
+        // A needs-caller or skipped step keeping an ok
+        // run: the attempt it keeps failed, or it
+        // would not need the caller.
+        case(
+            Box::new(|v| {
+                v["status"] = "awaiting_caller".into();
+                v["steps"][0]["status"] = "needs_caller".into();
+            }),
+            Some(ok_record.clone()),
+            "ok",
+        );
+        case(
+            Box::new(|v| {
+                v["status"] = "cancelled".into();
+                v["finished_at_ms"] = 2000.into();
+                v["steps"][0]["status"] = "skipped".into();
+                v["steps"][1]["status"] = "skipped".into();
+            }),
+            Some(ok_record.clone()),
+            "ok",
+        );
+        // A caller-failed step beside an ok record,
+        // and one whose error is not its summary.
+        case(
+            Box::new(|v| {
+                v["status"] = "failed".into();
+                v["finished_at_ms"] = 2000.into();
+                v["error"] = "caller boom".into();
+                v["error_kind"] = "caller_step_failed".into();
+                v["steps"][0]["status"] = "failed".into();
+                v["steps"][0]["error"] = "caller boom".into();
+                v["steps"][0]["error_kind"] = "caller_step_failed".into();
+                v["steps"][0]["outcome_summary"] = "caller boom".into();
+            }),
+            Some(ok_record.clone()),
+            "ok",
+        );
+        case(
+            Box::new(|v| {
+                v["status"] = "failed".into();
+                v["finished_at_ms"] = 2000.into();
+                v["error"] = "one story".into();
+                v["error_kind"] = "caller_step_failed".into();
+                v["steps"][0]["status"] = "failed".into();
+                v["steps"][0]["error"] = "one story".into();
+                v["steps"][0]["error_kind"] = "caller_step_failed".into();
+                v["steps"][0]["outcome_summary"] = "another story".into();
+            }),
+            Some(failed_record.clone()),
+            "outcome",
+        );
+        let mut loaded_clean = 0usize;
+        for (mutate, spec, needle) in &cases {
+            let mut value = base.clone();
+            mutate(&mut value);
+            write_plan(&value);
+            seed_record(spec);
+            match load_plan(&root, "plan-cross-record") {
+                Ok(_) => loaded_clean += 1,
+                Err(err) => assert!(
+                    err.message.contains(needle),
+                    "case {value}: {} (want {needle})",
+                    err.message
+                ),
+            }
+        }
+        assert_eq!(
+            loaded_clean, 0,
+            "every impossible cross-record shape refuses"
+        );
+        // Survivors: every shape an honest writer
+        // leaves.
+        let mut survivors: Vec<(Mutate, Option<Spec>)> = Vec::new();
+        let mut survivor = |mutate: Mutate, spec: Option<Spec>| {
+            survivors.push((mutate, spec));
+        };
+        survivor(Box::new(|_| {}), Some(ok_record.clone()));
+        survivor(
+            Box::new(|v| {
+                v["status"] = "failed".into();
+                v["finished_at_ms"] = 2000.into();
+                v["error"] = "boom".into();
+                v["error_kind"] = "gate_failed".into();
+                v["steps"][0]["status"] = "failed".into();
+                v["steps"][0]["error"] = "boom".into();
+                v["steps"][0]["error_kind"] = "gate_failed".into();
+            }),
+            Some(failed_record.clone()),
+        );
+        survivor(
+            Box::new(|v| {
+                v["status"] = "awaiting_caller".into();
+                v["steps"][0]["status"] = "needs_caller".into();
+            }),
+            Some(failed_record.clone()),
+        );
+        survivor(
+            Box::new(|v| {
+                v["status"] = "cancelled".into();
+                v["finished_at_ms"] = 2000.into();
+                v["steps"][0]["status"] = "skipped".into();
+                v["steps"][1]["status"] = "skipped".into();
+            }),
+            Some(failed_record.clone()),
+        );
+        // Caller outcomes keep the failed attempt's
+        // run while stating the caller's cost and
+        // files, summary stated or omitted.
+        survivor(
+            Box::new(|v| {
+                v["steps"][0]["cost_micros"] = 700.into();
+                v["steps"][0]["files_touched"] = serde_json::json!(["src/caller.rs"]);
+                v["steps"][0]["outcome_summary"] = "caller did it".into();
+                v["total_cost_micros"] = 700.into();
+                v["files_touched"] = serde_json::json!(["src/a.rs", "src/caller.rs"]);
+            }),
+            Some(failed_record.clone()),
+        );
+        survivor(
+            Box::new(|v| {
+                v["steps"][0]["cost_micros"] = 700.into();
+                v["steps"][0]["files_touched"] = serde_json::json!(["src/caller.rs"]);
+                v["total_cost_micros"] = 700.into();
+                v["files_touched"] = serde_json::json!(["src/a.rs", "src/caller.rs"]);
+            }),
+            Some(failed_record.clone()),
+        );
+        survivor(
+            Box::new(|v| {
+                v["status"] = "failed".into();
+                v["finished_at_ms"] = 2000.into();
+                v["error"] = "caller boom".into();
+                v["error_kind"] = "caller_step_failed".into();
+                v["steps"][0]["status"] = "failed".into();
+                v["steps"][0]["error"] = "caller boom".into();
+                v["steps"][0]["error_kind"] = "caller_step_failed".into();
+                v["steps"][0]["outcome_summary"] = "caller boom".into();
+                v["steps"][0]["cost_micros"] = 700.into();
+                v["steps"][0]["files_touched"] = serde_json::json!(["src/caller.rs"]);
+                v["total_cost_micros"] = 700.into();
+                v["files_touched"] = serde_json::json!(["src/a.rs", "src/caller.rs"]);
+            }),
+            Some(failed_record.clone()),
+        );
+        // The mode a step derives from its role, and
+        // the mode it states outright.
+        survivor(
+            Box::new(|v| {
+                v["steps"][0]["role"] = "chat".into();
+                v["steps"][0]["cost_micros"] = 0.into();
+                v["steps"][0]["files_touched"] = serde_json::json!([]);
+                v["total_cost_micros"] = 0.into();
+                v["files_touched"] = serde_json::json!([]);
+            }),
+            Some(Spec {
+                mode: "chat",
+                cost: 0,
+                files: vec![],
+                ..ok_record.clone()
+            }),
+        );
+        survivor(
+            Box::new(|v| v["steps"][0]["mode"] = "debug".into()),
+            Some(Spec {
+                mode: "debug",
+                ..ok_record.clone()
+            }),
+        );
+        for (mutate, spec) in &survivors {
+            let mut value = base.clone();
+            mutate(&mut value);
+            write_plan(&value);
+            seed_record(spec);
+            load_plan(&root, "plan-cross-record")
                 .unwrap_or_else(|e| panic!("survivor {value}: {}", e.message));
         }
         let _ = std::fs::remove_dir_all(&root);
