@@ -32,7 +32,7 @@ success or a live task once doctor is green. Human surface:
 `vibe-assembly init .`, `vibe-assembly doctor`,
 `vibe-assembly status`, `vibe-assembly run --offline-mock`.
 
-**Current status:** 1714 tests in the workspace (1712 passing locally; the 2
+**Current status:** 1719 tests in the workspace (1717 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -494,8 +494,12 @@ with `target`,
 
 Verdicts are `allowed`, `needs_approval`, `takeover_required`, or `denied`.
 The same dry-run is exposed to other agents as the read-only MCP tool
-`vibe_assembly_computer_use_dry_run`. Live OS input injection (`SendInput`)
-and a Win32 capture driver remain planned for a future release.
+`vibe_assembly_computer_use_dry_run`. The owner-run checklist for the
+pending live Windows trial (harmless Notepad target, exact expected
+output per step, receipt and emergency-stop checks) is
+[`docs/windows-computer-use-live-test.md`](docs/windows-computer-use-live-test.md);
+until it has been run and reported, Windows stays compile-checked
+only and unverified live.
 
 ### Paper & Ink editor workbench
 
@@ -1643,7 +1647,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1714 tests (1712 passing locally; 2 pre-existing sandbox
+Current workspace: **1719 tests (1717 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
