@@ -3169,6 +3169,154 @@ fn event_control_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-548: a declared-structure event states a
+/// declaration its writer made, as a control event
+/// states a control its writer took (ADR-547). The
+/// writers stamp exactly the validated declaration
+/// shape: a `RecipeAttached` name is the recipe
+/// slug (lowercase letters, digits, and hyphens,
+/// at most 64 bytes, neither end a hyphen) from
+/// `builtin` or a top-level `.ai/recipes/*.md`
+/// workspace file; a `SliceSpecDeclared` success
+/// check is stated, and when the Boss declared it
+/// the trimmed command of at most 512 bytes with
+/// no control or spoofing characters, its retry
+/// one of the four `RetryPolicy` spellings
+/// (standard when no spec was declared, since a
+/// legacy `verify` declares no retry), and its
+/// wire and termination refs the three shapes the
+/// ADR-141 registry stamps and the standing
+/// ADR-140 contract; an `AtomicStep` states a
+/// defined symbol (ASCII alphanumerics and
+/// underscores, at most 128 bytes) in one of its
+/// four phases over 2..=6 files stated once each
+/// and none blank under a stated detail, the
+/// atomic file cap every tier sits inside; a
+/// `ParallelStep` states one of its four phases
+/// over singleton groups stated once each and
+/// none blank under a stated detail, 2..=4 groups
+/// once declared (the graph verifies at least two
+/// disjoint files, the strong tier caps a step at
+/// four) and at most 4 beside a serial refusal,
+/// which may state one group or none; and a
+/// `GraphSource` states `text`, `rust-analyzer`,
+/// or `rust-analyzer-cache` under a stated note,
+/// so any other name, source, check, retry, ref,
+/// symbol, phase, file set, group set, detail, or
+/// note is a shape no writer leaves; a crafted
+/// log stating a recipe attached from no source,
+/// a slice spec retrying forever under a wire
+/// contract no registry stamps, an atomic step
+/// over one file in an invented phase, a parallel
+/// step declared over one group, and a graph
+/// source no writer stamps read clean, and the
+/// digest counted declared slice specs no writer
+/// declared. The graph edge count in the note
+/// states a measured fact no boundary here
+/// re-derives, and cross-record agreement between
+/// a plan step and its run record stays unjudged.
+fn event_declared_structure_coherent(event: &AgentEvent) -> bool {
+    fn stated_once_each(files: &[String]) -> bool {
+        files.iter().all(|file| !file.trim().is_empty())
+            && files
+                .iter()
+                .enumerate()
+                .all(|(index, file)| !files[..index].contains(file))
+    }
+    match &event.kind {
+        AgentEventKind::RecipeAttached { name, source } => {
+            let slug = !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                && !name.starts_with('-')
+                && !name.ends_with('-');
+            let workspace_file = source
+                .strip_prefix(".ai/recipes/")
+                .and_then(|file| file.strip_suffix(".md"))
+                .is_some_and(|stem| !stem.is_empty() && !stem.contains('/'));
+            slug && (source.as_str() == "builtin" || workspace_file)
+        }
+        AgentEventKind::SliceSpecDeclared {
+            success_check,
+            success_declared,
+            retry,
+            declared,
+            wire_ref,
+            termination_ref,
+        } => {
+            let check = if *success_declared {
+                success_check.trim() == success_check.as_str()
+                    && !success_check.is_empty()
+                    && success_check.len() <= 512
+                    && success_check.chars().all(|c| {
+                        !c.is_control()
+                            && !matches!(c, '\u{2028}' | '\u{2029}')
+                            && !crate::recipes::prompt_text_spoof(c)
+                    })
+            } else {
+                !success_check.trim().is_empty()
+            };
+            check
+                && matches!(
+                    retry.as_str(),
+                    "standard" | "escalate_early" | "persist" | "abort_on_failure"
+                )
+                && (*declared || retry.as_str() == "standard")
+                && matches!(
+                    wire_ref.as_str(),
+                    "adr141:measured:omit-temperature:reasoning_content"
+                        | "adr141:unmeasured:temperature-0.2:reasoning_content"
+                        | "adr141:unmeasured:temperature-0.2"
+                )
+                && termination_ref.as_str() == "adr140:protocol-termination"
+        }
+        AgentEventKind::AtomicStep {
+            symbol,
+            phase,
+            files,
+            detail,
+        } => {
+            !symbol.is_empty()
+                && symbol.len() <= 128
+                && symbol
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && matches!(
+                    phase.as_str(),
+                    "declared" | "remainder_pending" | "debug_round" | "rolled_back"
+                )
+                && (2..=6).contains(&files.len())
+                && stated_once_each(files)
+                && !detail.trim().is_empty()
+        }
+        AgentEventKind::ParallelStep {
+            phase,
+            groups,
+            detail,
+        } => {
+            let count = match phase.as_str() {
+                "declared" | "completed" | "partial_failure" => (2..=4).contains(&groups.len()),
+                "serial" => groups.len() <= 4,
+                _ => false,
+            };
+            let files: Vec<String> = groups.iter().flatten().cloned().collect();
+            count
+                && groups.iter().all(|group| group.len() == 1)
+                && stated_once_each(&files)
+                && !detail.trim().is_empty()
+        }
+        AgentEventKind::GraphSource { source, note } => {
+            matches!(
+                source.as_str(),
+                "text" | "rust-analyzer" | "rust-analyzer-cache"
+            ) && !note.trim().is_empty()
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -3280,6 +3428,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-547: never persist a control event stating
     // a control no writer took.
     if !event_control_coherent(event) {
+        return;
+    }
+    // ADR-548: never persist a declared-structure
+    // event stating a declaration no writer made.
+    if !event_declared_structure_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -3441,6 +3594,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // control no writer took is corrupt the
             // same way, never counted as a scope
             // denial or a deadline warning.
+            // ADR-548: a declared-structure event
+            // stating a declaration no writer made
+            // is corrupt the same way, never counted
+            // as a declared slice spec.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -3464,6 +3621,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_run_opening_coherent(&event)
                     && event_run_terminal_coherent(&event)
                     && event_control_coherent(&event)
+                    && event_declared_structure_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -9043,6 +9201,301 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-ctl").unwrap();
         assert_eq!(events.len(), 10);
         assert_eq!(skipped, 13);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn declared_event_must_state_a_declaration_its_writer_made() {
+        // ADR-548: the declared-structure twin of
+        // ADR-547. The control events now state
+        // controls their writers took, but the
+        // declaration events beside them were judged
+        // nowhere, so a crafted log stating a recipe
+        // attached from no source, a slice spec
+        // retrying forever under a wire contract no
+        // registry stamps, an atomic step over one
+        // file in an invented phase, a parallel step
+        // declared over one group, and a graph source
+        // no writer stamps read clean and the digest
+        // counted declared slice specs no writer
+        // declared. The writers stamp exactly the
+        // validated declaration shape: a recipe slug
+        // from `builtin` or a top-level
+        // `.ai/recipes/*.md` file, a slice spec whose
+        // declared check is the trimmed bounded
+        // command, whose retry is one of the four
+        // policies (standard when undeclared), and
+        // whose wire and termination refs are the
+        // three registry shapes and the standing
+        // contract, an atomic step over 2..=6 stated
+        // files once each under a defined symbol in
+        // one of its four phases, a parallel step in
+        // one of its four phases over singleton
+        // groups stated once each (2..=4 groups once
+        // declared, at most 4 beside a serial
+        // refusal), and a graph source of `text`,
+        // `rust-analyzer`, or `rust-analyzer-cache`
+        // under a stated note. The graph edge count
+        // in the note and cross-record agreement
+        // between a plan step and its run record stay
+        // unjudged.
+        let root = temp_root("event-declared");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-decl", 1, 11, kind);
+        let recipe = |name: &str, source: &str| {
+            event(AgentEventKind::RecipeAttached {
+                name: name.to_string(),
+                source: source.to_string(),
+            })
+        };
+        let spec = |success_check: String,
+                    success_declared: bool,
+                    retry: &str,
+                    declared: bool,
+                    wire_ref: &str,
+                    termination_ref: &str| {
+            event(AgentEventKind::SliceSpecDeclared {
+                success_check,
+                success_declared,
+                retry: retry.to_string(),
+                declared,
+                wire_ref: wire_ref.to_string(),
+                termination_ref: termination_ref.to_string(),
+            })
+        };
+        let good_spec = |retry: &str, declared: bool| {
+            spec(
+                "cargo test slug".to_string(),
+                true,
+                retry,
+                declared,
+                "adr141:measured:omit-temperature:reasoning_content",
+                "adr140:protocol-termination",
+            )
+        };
+        let atomic = |symbol: &str, phase: &str, files: Vec<&str>, detail: &str| {
+            event(AgentEventKind::AtomicStep {
+                symbol: symbol.to_string(),
+                phase: phase.to_string(),
+                files: files.iter().map(|file| file.to_string()).collect(),
+                detail: detail.to_string(),
+            })
+        };
+        let parallel = |phase: &str, groups: Vec<Vec<&str>>, detail: &str| {
+            event(AgentEventKind::ParallelStep {
+                phase: phase.to_string(),
+                groups: groups
+                    .iter()
+                    .map(|group| group.iter().map(|file| file.to_string()).collect())
+                    .collect(),
+                detail: detail.to_string(),
+            })
+        };
+        let graph = |source: &str, note: &str| {
+            event(AgentEventKind::GraphSource {
+                source: source.to_string(),
+                note: note.to_string(),
+            })
+        };
+        let two = vec!["src/a.rs", "src/b.rs"];
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: thirty shapes no
+        // writer could leave beside sixteen stated
+        // ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            recipe(" ", "builtin"),
+            recipe("Bad_Name", "builtin"),
+            recipe("-fix-test", "builtin"),
+            recipe("fix-test", " "),
+            recipe("fix-test", ".ai/recipes/fix-test.txt"),
+            recipe("fix-test", ".ai/recipes/nested/fix-test.md"),
+            spec(
+                " ".to_string(),
+                true,
+                "standard",
+                true,
+                "adr141:unmeasured:temperature-0.2",
+                "adr140:protocol-termination",
+            ),
+            spec(
+                " cargo test ".to_string(),
+                true,
+                "standard",
+                true,
+                "adr141:unmeasured:temperature-0.2",
+                "adr140:protocol-termination",
+            ),
+            spec(
+                "x".repeat(513),
+                true,
+                "standard",
+                true,
+                "adr141:unmeasured:temperature-0.2",
+                "adr140:protocol-termination",
+            ),
+            good_spec("forever", true),
+            good_spec("persist", false),
+            spec(
+                "cargo test".to_string(),
+                true,
+                "standard",
+                true,
+                "adr141:measured:temperature-0.2",
+                "adr140:protocol-termination",
+            ),
+            spec(
+                "cargo test".to_string(),
+                true,
+                "standard",
+                true,
+                "adr141:unmeasured:temperature-0.2",
+                "none",
+            ),
+            atomic(" ", "declared", two.clone(), "caps raised"),
+            atomic("foo-bar", "declared", two.clone(), "caps raised"),
+            atomic("Shape", "banana", two.clone(), "caps raised"),
+            atomic("Shape", "declared", vec!["src/a.rs"], "caps raised"),
+            atomic(
+                "Shape",
+                "declared",
+                vec![
+                    "src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs", "src/f.rs",
+                    "src/g.rs",
+                ],
+                "caps raised",
+            ),
+            atomic(
+                "Shape",
+                "declared",
+                vec!["src/a.rs", "src/a.rs"],
+                "caps raised",
+            ),
+            atomic("Shape", "declared", vec!["src/a.rs", " "], "caps raised"),
+            atomic("Shape", "declared", two.clone(), " "),
+            parallel(
+                "banana",
+                vec![vec!["src/a.rs"], vec!["src/b.rs"]],
+                "graph verified",
+            ),
+            parallel("declared", vec![vec!["src/a.rs"]], "graph verified"),
+            parallel(
+                "completed",
+                vec![
+                    vec!["src/a.rs"],
+                    vec!["src/b.rs"],
+                    vec!["src/c.rs"],
+                    vec!["src/d.rs"],
+                    vec!["src/e.rs"],
+                ],
+                "batch drained",
+            ),
+            parallel(
+                "declared",
+                vec![vec!["src/a.rs", "src/b.rs"], vec!["src/c.rs"]],
+                "graph verified",
+            ),
+            parallel(
+                "declared",
+                vec![vec!["src/a.rs"], vec!["src/a.rs"]],
+                "graph verified",
+            ),
+            parallel("serial", vec![vec![" "]], "parallel mark refused"),
+            parallel("declared", vec![vec!["src/a.rs"], vec!["src/b.rs"]], " "),
+            graph("banana", "edges carry the plan"),
+            graph("text", " "),
+            recipe("add-cli-command", "builtin"),
+            recipe("fix-failing-test", ".ai/recipes/my-fix.md"),
+            spec(
+                "cargo check".to_string(),
+                false,
+                "standard",
+                false,
+                "adr141:unmeasured:temperature-0.2",
+                "adr140:protocol-termination",
+            ),
+            good_spec("escalate_early", true),
+            spec(
+                "cargo test".to_string(),
+                true,
+                "standard",
+                false,
+                "adr141:unmeasured:temperature-0.2:reasoning_content",
+                "adr140:protocol-termination",
+            ),
+            atomic(
+                "Shape",
+                "declared",
+                two.clone(),
+                "caps raised for this step only",
+            ),
+            atomic(
+                "Shape",
+                "rolled_back",
+                vec![
+                    "src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs", "src/f.rs",
+                ],
+                "restored 6 file(s) to the pre-step snapshot",
+            ),
+            atomic(
+                "Shape",
+                "debug_round",
+                two.clone(),
+                "gate failed after the full atomic set was attempted",
+            ),
+            parallel(
+                "declared",
+                vec![vec!["src/a.rs"], vec!["src/b.rs"]],
+                "graph verified 2 disjoint target file(s)",
+            ),
+            parallel(
+                "serial",
+                vec![vec!["src/a.rs"]],
+                "parallel mark refused by the graph; step stays serial",
+            ),
+            parallel(
+                "serial",
+                vec![],
+                "parallel mark refused by the graph; step stays serial",
+            ),
+            parallel(
+                "completed",
+                vec![
+                    vec!["src/a.rs"],
+                    vec!["src/b.rs"],
+                    vec!["src/c.rs"],
+                    vec!["src/d.rs"],
+                ],
+                "4 group(s), 4 patch(es) queued serially",
+            ),
+            parallel(
+                "partial_failure",
+                vec![vec!["src/a.rs"], vec!["src/b.rs"]],
+                "1 patch(es) from successful groups queued first",
+            ),
+            graph(
+                "text",
+                "rust-analyzer disabled by VIBE_RUST_ANALYZER_TIMEOUT_MS=0",
+            ),
+            graph("rust-analyzer", "12 resolved edges via SCIP"),
+            graph(
+                "rust-analyzer-cache",
+                "12 resolved edges from fingerprint cache",
+            ),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(events_path(&root, "run-decl"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-decl").unwrap();
+        assert_eq!(events.len(), 16, "only the stated declarations bind");
+        assert_eq!(skipped, 30, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-decl", &good_spec("forever", true));
+        append_event(&root, "run-decl", &graph("banana", "edges carry the plan"));
+        let (events, skipped) = read_events(&root, "run-decl").unwrap();
+        assert_eq!(events.len(), 16);
+        assert_eq!(skipped, 30);
         let _ = std::fs::remove_dir_all(&root);
     }
 
