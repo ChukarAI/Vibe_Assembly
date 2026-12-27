@@ -3625,6 +3625,145 @@ fn event_judgment_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-551: a refused-wait event states a wait its
+/// writer took, as a judgment event states a
+/// judgment its writer made (ADR-550). The
+/// ConnectionRefusedWait family was judged nowhere,
+/// so a crafted log stating a wait for a remote
+/// endpoint inside no budget, or a recovery after
+/// no wait beside spend the wait never charged,
+/// read clean and the replay certified a
+/// gateway-restart wait no writer took. The one
+/// writer stamps exactly the wait shape: a named
+/// role and model, a local endpoint (loopback or
+/// unspecified IP, localhost or a *.localhost name)
+/// at a stated port, a budget inside the
+/// roles-file bounds, and one of the four stamped
+/// details naming the same endpoint, wait, and
+/// budget the fields state; the start event's
+/// allowance is at least a millisecond inside a
+/// remaining share of at least 30 ms and never
+/// past that share minus its probe reserve, and an
+/// end event's spent total contains its measured
+/// wait over a pre-wait spend that left the same
+/// share, the recovery and still-refusing endings
+/// after a wait of at least a millisecond, so any
+/// other naming, endpoint, budget, detail, or
+/// number is a shape no writer leaves. A stated
+/// non-canonical role name and a padded model id
+/// stated verbatim bind as before; the measured
+/// wait's scheduling overshoot past the probe
+/// margin states a fact no boundary here
+/// re-derives.
+fn event_connection_refused_wait_coherent(event: &AgentEvent) -> bool {
+    fn local_endpoint(endpoint: &str) -> bool {
+        let port = if let Some(rest) = endpoint.strip_prefix('[') {
+            let Some((host, after)) = rest.split_once(']') else {
+                return false;
+            };
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if !host
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|addr| addr.is_loopback() || addr.is_unspecified())
+            {
+                return false;
+            }
+            port
+        } else {
+            let Some((host, port)) = endpoint.rsplit_once(':') else {
+                return false;
+            };
+            if host.contains(':') || host.trim() != host || host.is_empty() {
+                return false;
+            }
+            let ip_local = host
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|addr| addr.is_loopback() || addr.is_unspecified());
+            let name = host.trim_end_matches('.').to_ascii_lowercase();
+            let name_local = (name == "localhost"
+                || name
+                    .strip_suffix(".localhost")
+                    .is_some_and(|prefix| !prefix.is_empty()))
+                && !host
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/'));
+            if !ip_local && !name_local {
+                return false;
+            }
+            port
+        };
+        port.parse::<u16>()
+            .is_ok_and(|parsed| parsed > 0 && parsed.to_string() == port)
+    }
+    match &event.kind {
+        AgentEventKind::ConnectionRefusedWait {
+            role,
+            model,
+            endpoint,
+            wait_ms,
+            budget_ms,
+            spent_ms,
+            detail,
+        } => {
+            if role.trim().is_empty()
+                || role.trim() != role.as_str()
+                || model.trim().is_empty()
+                || !(10_000..=600_000).contains(budget_ms)
+                || !local_endpoint(endpoint)
+            {
+                return false;
+            }
+            let start = format!(
+                "local endpoint {endpoint} refused the connect; waiting up to {wait_ms} ms inside the {budget_ms} ms per-step transport budget for it to accept connections again"
+            );
+            if detail.as_str() == start {
+                // The allowance buys a wait only inside a
+                // remaining share of at least 30 ms, and
+                // never past that share minus its probe
+                // reserve (a third of the share, at most
+                // 15 s); the deadline cap only shrinks it.
+                let Some(remaining_ms) = budget_ms.checked_sub(*spent_ms) else {
+                    return false;
+                };
+                let reserve_ms = (remaining_ms / 3).min(15_000);
+                return remaining_ms >= 30
+                    && *wait_ms >= 1
+                    && *wait_ms <= remaining_ms - reserve_ms;
+            }
+            let recovered = format!(
+                "local endpoint {endpoint} accepts connections again after {wait_ms} ms; retrying the completion"
+            );
+            let still = format!(
+                "local endpoint {endpoint} still refuses after waiting {wait_ms} ms inside the {budget_ms} ms per-step transport budget"
+            );
+            let stopped = format!("wait for local endpoint {endpoint} stopped after {wait_ms} ms");
+            let waited = if detail.as_str() == recovered || detail.as_str() == still {
+                *wait_ms >= 1
+            } else if detail.as_str() == stopped {
+                true
+            } else {
+                return false;
+            };
+            // The end event charges the measured wait to
+            // the pre-wait spend, which left a remaining
+            // share of at least 30 ms; the measured wait
+            // and the charged total stay inside the
+            // budget plus the probe margin.
+            waited
+                && *wait_ms <= *budget_ms
+                && spent_ms.checked_sub(*wait_ms).is_some_and(|before_ms| {
+                    budget_ms
+                        .checked_sub(before_ms)
+                        .is_some_and(|remaining_ms| remaining_ms >= 30)
+                })
+                && *spent_ms <= budget_ms.saturating_add(250)
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -3751,6 +3890,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-550: never persist a judgment event stating
     // a judgment no writer made.
     if !event_judgment_coherent(event) {
+        return;
+    }
+    // ADR-551: never persist a refused-wait event
+    // stating a wait no writer took.
+    if !event_connection_refused_wait_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -3924,6 +4068,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // judgment no writer made is corrupt
             // the same way, never counted as a
             // finder dispatch or completion review.
+            // ADR-551: a refused-wait event stating
+            // a wait no writer took is corrupt the
+            // same way, never certified as a
+            // gateway-restart wait taken.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -3950,6 +4098,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_declared_structure_coherent(&event)
                     && event_step_coherent(&event)
                     && event_judgment_coherent(&event)
+                    && event_connection_refused_wait_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -10324,6 +10473,330 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-judge").unwrap();
         assert_eq!(events.len(), 16);
         assert_eq!(skipped, 30);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn connection_refused_wait_event_must_state_a_wait_its_writer_took() {
+        // ADR-551: the refused-wait twin of ADR-550.
+        // The judgment events now state judgments their
+        // writers made, but the ConnectionRefusedWait
+        // family beside them was judged nowhere, so a
+        // crafted log stating a wait for a remote
+        // endpoint inside no budget, or a recovery
+        // after no wait beside spend the wait never
+        // charged, read clean and the replay certified
+        // a gateway-restart wait no writer took. The
+        // one writer stamps exactly the wait shape: a
+        // named role and model, a local endpoint
+        // (loopback or unspecified IP, localhost or a
+        // *.localhost name) at a stated port, a budget
+        // inside the roles-file bounds, and one of the
+        // four stamped details naming the same
+        // endpoint, wait, and budget the fields state;
+        // the start event's allowance is at least a
+        // millisecond inside a remaining share of at
+        // least 30 ms and never past that share minus
+        // its probe reserve, and an end event's spent
+        // total contains its measured wait over a
+        // pre-wait spend that left the same share. A
+        // stated non-canonical role name and a padded
+        // model id stated verbatim bind as before; the
+        // measured wait's scheduling overshoot past
+        // the probe margin states a fact no boundary
+        // here re-derives.
+        let root = temp_root("event-refused-wait");
+        let wait = |role: &str,
+                    model: &str,
+                    endpoint: &str,
+                    wait_ms: u64,
+                    budget_ms: u64,
+                    spent_ms: u64,
+                    detail: String| {
+            AgentEvent::new(
+                "run-wait",
+                1,
+                11,
+                AgentEventKind::ConnectionRefusedWait {
+                    role: role.to_string(),
+                    model: model.to_string(),
+                    endpoint: endpoint.to_string(),
+                    wait_ms,
+                    budget_ms,
+                    spent_ms,
+                    detail,
+                },
+            )
+        };
+        let start = |endpoint: &str, wait_ms: u64, budget_ms: u64| {
+            format!(
+                "local endpoint {endpoint} refused the connect; waiting up to {wait_ms} ms inside the {budget_ms} ms per-step transport budget for it to accept connections again"
+            )
+        };
+        let recovered = |endpoint: &str, wait_ms: u64| {
+            format!(
+                "local endpoint {endpoint} accepts connections again after {wait_ms} ms; retrying the completion"
+            )
+        };
+        let still = |endpoint: &str, wait_ms: u64, budget_ms: u64| {
+            format!(
+                "local endpoint {endpoint} still refuses after waiting {wait_ms} ms inside the {budget_ms} ms per-step transport budget"
+            )
+        };
+        let stopped = |endpoint: &str, wait_ms: u64| {
+            format!("wait for local endpoint {endpoint} stopped after {wait_ms} ms")
+        };
+        let good_start = |endpoint: &str, wait_ms: u64, budget_ms: u64, spent_ms: u64| {
+            wait(
+                "code",
+                "primary-model",
+                endpoint,
+                wait_ms,
+                budget_ms,
+                spent_ms,
+                start(endpoint, wait_ms, budget_ms),
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: twenty-nine
+        // shapes no writer could leave beside fourteen
+        // stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            wait(
+                "",
+                "primary-model",
+                "127.0.0.1:20128",
+                100,
+                10_000,
+                0,
+                start("127.0.0.1:20128", 100, 10_000),
+            ),
+            wait(
+                " code ",
+                "primary-model",
+                "127.0.0.1:20128",
+                100,
+                10_000,
+                0,
+                start("127.0.0.1:20128", 100, 10_000),
+            ),
+            wait(
+                "code",
+                " ",
+                "127.0.0.1:20128",
+                100,
+                10_000,
+                0,
+                start("127.0.0.1:20128", 100, 10_000),
+            ),
+            good_start("127.0.0.1:20128", 100, 9_999, 0),
+            good_start("127.0.0.1:20128", 100, 600_001, 0),
+            good_start("example.com:20128", 100, 10_000, 0),
+            good_start("192.168.1.1:20128", 100, 10_000, 0),
+            good_start("localhost.evil.com:20128", 100, 10_000, 0),
+            good_start("127.0.0.1:0", 100, 10_000, 0),
+            good_start("127.0.0.1:020128", 100, 10_000, 0),
+            good_start("127.0.0.1:65536", 100, 10_000, 0),
+            good_start("::1:20128", 100, 10_000, 0),
+            good_start("[127.0.0.1]:20128", 100, 10_000, 0),
+            good_start("localhost", 100, 10_000, 0),
+            good_start(" 127.0.0.1:20128", 100, 10_000, 0),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                30_000,
+                180_000,
+                0,
+                "banana".to_string(),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                30_000,
+                180_000,
+                0,
+                start("127.0.0.1:20128", 29_999, 180_000),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                30_000,
+                180_000,
+                0,
+                start("127.0.0.1:9999", 30_000, 180_000),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                30_000,
+                180_000,
+                30_000,
+                still("127.0.0.1:20128", 30_000, 99_999),
+            ),
+            good_start("127.0.0.1:20128", 0, 10_000, 0),
+            good_start("127.0.0.1:20128", 165_001, 180_000, 0),
+            good_start("127.0.0.1:20128", 20, 10_000, 9_971),
+            good_start("127.0.0.1:20128", 1, 180_000, 180_000),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                0,
+                180_000,
+                0,
+                recovered("127.0.0.1:20128", 0),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                0,
+                180_000,
+                0,
+                still("127.0.0.1:20128", 0, 180_000),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                5_000,
+                180_000,
+                4_999,
+                recovered("127.0.0.1:20128", 5_000),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                100,
+                180_000,
+                180_071,
+                still("127.0.0.1:20128", 100, 180_000),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                1_000,
+                180_000,
+                180_251,
+                recovered("127.0.0.1:20128", 1_000),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                180_001,
+                180_000,
+                180_001,
+                still("127.0.0.1:20128", 180_001, 180_000),
+            ),
+            good_start("127.0.0.1:20128", 30_000, 180_000, 0),
+            good_start("127.0.0.1:20128", 165_000, 180_000, 0),
+            good_start("127.0.0.1:20128", 1, 10_000, 9_970),
+            good_start("localhost:9999", 6_667, 10_000, 0),
+            good_start("[::1]:20129", 100, 10_000, 0),
+            good_start("0.0.0.0:20128", 100, 10_000, 0),
+            good_start("Foo.LocalHost.:20128", 100, 10_000, 0),
+            wait(
+                "coder",
+                " primary-model ",
+                "127.5.0.9:20128",
+                100,
+                10_000,
+                0,
+                start("127.5.0.9:20128", 100, 10_000),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                1_234,
+                180_000,
+                1_234,
+                recovered("127.0.0.1:20128", 1_234),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                5_000,
+                180_000,
+                20_000,
+                recovered("127.0.0.1:20128", 5_000),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                30_000,
+                180_000,
+                30_000,
+                still("127.0.0.1:20128", 30_000, 180_000),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                0,
+                10_000,
+                0,
+                stopped("127.0.0.1:20128", 0),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                42,
+                180_000,
+                10_042,
+                stopped("127.0.0.1:20128", 42),
+            ),
+            wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                165_240,
+                180_000,
+                180_240,
+                still("127.0.0.1:20128", 165_240, 180_000),
+            ),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(events_path(&root, "run-wait"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-wait").unwrap();
+        assert_eq!(events.len(), 14, "only the stated waits bind");
+        assert_eq!(skipped, 29, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-wait",
+            &good_start("example.com:20128", 100, 10_000, 0),
+        );
+        append_event(
+            &root,
+            "run-wait",
+            &wait(
+                "code",
+                "primary-model",
+                "127.0.0.1:20128",
+                0,
+                180_000,
+                0,
+                recovered("127.0.0.1:20128", 0),
+            ),
+        );
+        let (events, skipped) = read_events(&root, "run-wait").unwrap();
+        assert_eq!(events.len(), 14);
+        assert_eq!(skipped, 29);
         let _ = std::fs::remove_dir_all(&root);
     }
 
