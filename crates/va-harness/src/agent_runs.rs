@@ -2662,6 +2662,44 @@ fn event_stagnation_break_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-538: a `PatchApplied` event states a tier its
+/// writer stamps, as a `MeterShown` event states a
+/// stamped surface and a `ProtocolTermination` event
+/// a stamped shape (ADR-531, ADR-536). The one writer
+/// (`finish_file_write`, ADR-088) stamps one of the
+/// five `EditTier` spellings for a block patch,
+/// `rewrite` for a whole-file rewrite, or `hashline`
+/// for a hashline edit (ADR-145), each on the
+/// workspace-relative path it just wrote, so any
+/// other tier or a blank path is a shape no writer
+/// leaves; a crafted log stating a patch applied to
+/// no file by an invented tier read clean, the slice
+/// receipt counted the patch, and the error-recall
+/// match certified a write to a file no writer ever
+/// wrote. The seven stated tiers and a padded path
+/// stated verbatim bind as before; the byte counts
+/// state measured sizes no boundary here re-derives.
+fn event_patch_applied_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::PatchApplied {
+            path, edit_tier, ..
+        } => {
+            !path.trim().is_empty()
+                && matches!(
+                    edit_tier.as_str(),
+                    "exact_hash"
+                        | "exact_anchor"
+                        | "exact_signature"
+                        | "typographic"
+                        | "trailing_whitespace"
+                        | "rewrite"
+                        | "hashline"
+                )
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2738,6 +2776,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-537: never persist a stagnation-break
     // event stating a round no writer takes.
     if !event_stagnation_break_coherent(event) {
+        return;
+    }
+    // ADR-538: never persist a patch-applied event
+    // stating a tier no writer stamps.
+    if !event_patch_applied_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2881,6 +2924,9 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // stating a round no writer takes is
             // corrupt the same way, never matched as
             // a recovery round taken.
+            // ADR-538: a patch-applied event stating
+            // a tier no writer stamps is corrupt the
+            // same way, never counted as a write.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -2897,6 +2943,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_context_budget_trigger_coherent(&event)
                     && event_protocol_termination_coherent(&event)
                     && event_stagnation_break_coherent(&event)
+                    && event_patch_applied_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -7418,6 +7465,83 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-stagnation-break").unwrap();
         assert_eq!(events.len(), 7);
         assert_eq!(skipped, 9);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_applied_event_must_state_a_tier_its_writer_stamps() {
+        // ADR-538: the patch-applied twin of
+        // ADR-531/536. A MeterShown surface and a
+        // ProtocolTermination shape now state the
+        // vocabulary their writers stamp, but the
+        // PatchApplied edit tier beside them was judged
+        // nowhere, so a crafted log stating a patch
+        // applied to no file by an invented tier read
+        // clean, the slice receipt counted the patch,
+        // and the error-recall match certified a write
+        // to a file no writer ever wrote. The one
+        // writer (`finish_file_write`, ADR-088) stamps
+        // one of the five EditTier spellings for a
+        // block patch, `rewrite` for a whole-file
+        // rewrite, or `hashline` for a hashline edit
+        // (ADR-145), each on the workspace-relative
+        // path it just wrote, so any other tier or a
+        // blank path is a shape no writer leaves. The
+        // seven stated tiers and a padded path stated
+        // verbatim bind as before; the byte counts
+        // state measured sizes no boundary here
+        // re-derives.
+        let root = temp_root("event-patch-applied");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-patch-applied", 1, 11, kind);
+        let patch_event = |path: &str, edit_tier: &str| {
+            event(AgentEventKind::PatchApplied {
+                path: path.to_string(),
+                bytes_before: 10,
+                bytes_after: 12,
+                edit_tier: edit_tier.to_string(),
+            })
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: five shapes no
+        // writer could leave beside eight stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            patch_event("src/lib.rs", "banana"),
+            patch_event("src/lib.rs", ""),
+            patch_event("src/lib.rs", " exact_hash"),
+            patch_event("", "exact_hash"),
+            patch_event(" ", "rewrite"),
+            patch_event("src/lib.rs", "exact_hash"),
+            patch_event("src/lib.rs", "exact_anchor"),
+            patch_event("src/lib.rs", "exact_signature"),
+            patch_event("src/lib.rs", "typographic"),
+            patch_event("src/lib.rs", "trailing_whitespace"),
+            patch_event("src/lib.rs", "rewrite"),
+            patch_event("src/lib.rs", "hashline"),
+            patch_event(" src/lib.rs ", "exact_hash"),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-patch-applied"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-patch-applied").unwrap();
+        assert_eq!(events.len(), 8, "only the stated tiers bind");
+        assert_eq!(skipped, 5, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-patch-applied", &patch_event("", "banana"));
+        append_event(
+            &root,
+            "run-patch-applied",
+            &patch_event("src/lib.rs", "banana"),
+        );
+        let (events, skipped) = read_events(&root, "run-patch-applied").unwrap();
+        assert_eq!(events.len(), 8);
+        assert_eq!(skipped, 5);
         let _ = std::fs::remove_dir_all(&root);
     }
 
