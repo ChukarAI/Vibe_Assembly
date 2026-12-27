@@ -2843,6 +2843,104 @@ fn event_gate_decision_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-541: a plan event states a step its writer
+/// ran, as a gate-decision event states a decision
+/// its writer made (ADR-540). The writers stamp
+/// exactly the validated plan shape (ADR-300):
+/// 1..=50 steps, a named unpadded step id under one
+/// of the six canonical roles with a stated task, a
+/// step finished `done` or `failed` under no run id
+/// or its own valid one, never the plan's own
+/// (ADR-518), an outcome `ok` or `failed` with a
+/// stated or omitted summary (ADR-350), a plan
+/// finished `done` with every step done or `failed`
+/// with the failing step not done, its files stated
+/// once each and none blank, and a cancellation
+/// under a stated reason, so any other count, id,
+/// role, status, run id, summary, file list, or
+/// reason is a shape no writer leaves. The hunt also
+/// found the step-finish event itself unreadable:
+/// its inner `run_id` duplicated the envelope key
+/// on the flat line, so the duplicate-key guard
+/// skipped every `PlanStepFinished` ever written,
+/// valid ones included; it now serializes as
+/// `step_run_id`. A crafted log stating a
+/// fifty-one-step plan, a step finished `cancelled`
+/// by no role under the plan's own run id, an
+/// outcome in a status no writer stamps, and a plan
+/// finished done with no step done read clean beside
+/// that loss, and the replay certified plan steps
+/// no writer ran. The boundary step counts, a
+/// failed plan with no step done, and an omitted
+/// summary bind as before; the costs state measured
+/// figures no boundary here re-derives, old
+/// duplicate-key step-finish lines stay skipped and
+/// counted as they always were, and cross-record
+/// agreement between a plan step and its run record
+/// stays unjudged.
+fn event_plan_step_coherent(event: &AgentEvent) -> bool {
+    fn named(step_id: &str) -> bool {
+        !step_id.trim().is_empty() && step_id.trim() == step_id
+    }
+    fn canonical_role(role: &str) -> bool {
+        matches!(role, "boss" | "code" | "debug" | "judge" | "agent" | "chat")
+    }
+    match &event.kind {
+        AgentEventKind::PlanStarted { steps, .. } => (1..=50).contains(steps),
+        AgentEventKind::PlanStepStarted { step_id, role } => named(step_id) && canonical_role(role),
+        AgentEventKind::PlanStepNeedsCaller {
+            step_id,
+            role,
+            task,
+        } => named(step_id) && canonical_role(role) && !task.trim().is_empty(),
+        AgentEventKind::PlanStepFinished {
+            step_id,
+            role,
+            status,
+            run_id,
+            ..
+        } => {
+            named(step_id)
+                && canonical_role(role)
+                && matches!(status.as_str(), "done" | "failed")
+                && run_id
+                    .as_ref()
+                    .is_none_or(|run_id| valid_run_id(run_id) && run_id != &event.run_id)
+        }
+        AgentEventKind::PlanStepOutcome {
+            step_id,
+            status,
+            summary,
+        } => {
+            named(step_id)
+                && matches!(status.as_str(), "ok" | "failed")
+                && summary
+                    .as_ref()
+                    .is_none_or(|summary| !summary.trim().is_empty())
+        }
+        AgentEventKind::PlanFinished {
+            status,
+            steps_done,
+            files_touched,
+            ..
+        } => {
+            let count = match status.as_str() {
+                "done" => (1..=50).contains(steps_done),
+                "failed" => *steps_done <= 49,
+                _ => false,
+            };
+            count
+                && files_touched.iter().all(|file| !file.trim().is_empty())
+                && files_touched
+                    .iter()
+                    .enumerate()
+                    .all(|(index, file)| !files_touched[..index].contains(file))
+        }
+        AgentEventKind::PlanCancelled { reason } => !reason.trim().is_empty(),
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2934,6 +3032,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-540: never persist a gate-decision event
     // stating a decision no writer made.
     if !event_gate_decision_coherent(event) {
+        return;
+    }
+    // ADR-541: never persist a plan event stating a
+    // step no writer ran.
+    if !event_plan_step_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -3088,6 +3191,9 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // a decision no writer made is corrupt
             // the same way, never certified as a
             // baseline, selection, or verdict.
+            // ADR-541: a plan event stating a step
+            // no writer ran is corrupt the same way,
+            // never certified as a plan step taken.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -3107,6 +3213,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_patch_applied_coherent(&event)
                     && event_orientation_round_coherent(&event)
                     && event_gate_decision_coherent(&event)
+                    && event_plan_step_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -7954,6 +8061,158 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-gate").unwrap();
         assert_eq!(events.len(), 13);
         assert_eq!(skipped, 16);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_event_must_state_a_step_its_writer_ran() {
+        // ADR-541: the plan-family twin of ADR-540. The
+        // gate events now state decisions their writers
+        // made, but the plan events beside them were
+        // judged nowhere, so a crafted log stating a
+        // fifty-one-step plan, a step finished
+        // `cancelled` by no role under the plan's own
+        // run id, an outcome in a status no writer
+        // stamps, and a plan finished done with no step
+        // done read clean and the replay certified plan
+        // steps no writer ran. Measured first, twenty-six
+        // of the thirty-three seeded events bound: the
+        // seven PlanStepFinished lines, valid ones
+        // included, were already skipped, because the
+        // inner `run_id` duplicated the envelope key on
+        // the flat line and the duplicate-key guard
+        // refused every step finish ever written; it now
+        // serializes as `step_run_id`. The writers stamp exactly
+        // the validated plan shape (ADR-300): 1..=50
+        // steps, a named unpadded step id under one of
+        // the six canonical roles with a stated task, a
+        // step finished `done` or `failed` under no run
+        // id or its own valid one, never the plan's
+        // (ADR-518), an outcome `ok` or `failed` with a
+        // stated or omitted summary (ADR-350), a plan
+        // finished `done` with every step done or
+        // `failed` with the failing step not done, its
+        // files stated once each, and a cancellation
+        // under a stated reason. The boundary step
+        // counts, a failed plan with no step done, and
+        // an omitted summary bind as before; the costs
+        // state measured figures no boundary here
+        // re-derives, and cross-record agreement between
+        // a plan step and its run record stays unjudged.
+        let root = temp_root("event-plan");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-plan", 1, 11, kind);
+        let started = |step_id: &str, role: &str| {
+            event(AgentEventKind::PlanStepStarted {
+                step_id: step_id.to_string(),
+                role: role.to_string(),
+            })
+        };
+        let finished = |step_id: &str, role: &str, status: &str, run_id: Option<&str>| {
+            event(AgentEventKind::PlanStepFinished {
+                step_id: step_id.to_string(),
+                role: role.to_string(),
+                status: status.to_string(),
+                run_id: run_id.map(str::to_string),
+                cost_micros: 5,
+            })
+        };
+        let outcome = |step_id: &str, status: &str, summary: Option<&str>| {
+            event(AgentEventKind::PlanStepOutcome {
+                step_id: step_id.to_string(),
+                status: status.to_string(),
+                summary: summary.map(str::to_string),
+            })
+        };
+        let plan_finished = |status: &str, steps_done: u32, files: Vec<&str>| {
+            event(AgentEventKind::PlanFinished {
+                status: status.to_string(),
+                steps_done,
+                cost_micros: 10,
+                files_touched: files.iter().map(|file| file.to_string()).collect(),
+            })
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: twenty-one shapes
+        // no writer could leave beside twelve stated
+        // ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            event(AgentEventKind::PlanStarted {
+                plan_id: "run-plan".to_string(),
+                steps: 0,
+            }),
+            event(AgentEventKind::PlanStarted {
+                plan_id: "run-plan".to_string(),
+                steps: 51,
+            }),
+            started("", "code"),
+            started(" s1", "code"),
+            started("s1", "banana"),
+            event(AgentEventKind::PlanStepNeedsCaller {
+                step_id: "s1".to_string(),
+                role: "code".to_string(),
+                task: " ".to_string(),
+            }),
+            finished("s1", "code", "cancelled", None),
+            finished("s1", "code", "banana", None),
+            finished("s1", "code", "done", Some("")),
+            finished("s1", "code", "done", Some("run-plan")),
+            finished("s1", "", "done", None),
+            outcome("s1", "done", None),
+            outcome("s1", "ok", Some(" ")),
+            outcome("", "ok", None),
+            plan_finished("cancelled", 1, vec![]),
+            plan_finished("done", 0, vec![]),
+            plan_finished("failed", 50, vec![]),
+            plan_finished("done", 51, vec![]),
+            plan_finished("done", 2, vec!["a.rs", "a.rs"]),
+            plan_finished("done", 2, vec![" "]),
+            event(AgentEventKind::PlanCancelled {
+                reason: " ".to_string(),
+            }),
+            event(AgentEventKind::PlanStarted {
+                plan_id: "run-plan".to_string(),
+                steps: 1,
+            }),
+            event(AgentEventKind::PlanStarted {
+                plan_id: "run-plan".to_string(),
+                steps: 50,
+            }),
+            started("s1", "boss"),
+            event(AgentEventKind::PlanStepNeedsCaller {
+                step_id: "s1".to_string(),
+                role: "chat".to_string(),
+                task: "do it".to_string(),
+            }),
+            finished("s1", "code", "done", Some("run-step-1")),
+            finished("s1", "debug", "failed", None),
+            outcome("s1", "ok", Some("did it")),
+            outcome("s2", "failed", None),
+            plan_finished("done", 2, vec!["a.rs", "b.rs"]),
+            plan_finished("failed", 0, vec![]),
+            plan_finished("failed", 49, vec![]),
+            event(AgentEventKind::PlanCancelled {
+                reason: "operator stopped".to_string(),
+            }),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(events_path(&root, "run-plan"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-plan").unwrap();
+        assert_eq!(events.len(), 12, "only the stated steps bind");
+        assert_eq!(skipped, 21, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-plan",
+            &finished("s1", "code", "cancelled", None),
+        );
+        append_event(&root, "run-plan", &plan_finished("done", 0, vec![]));
+        let (events, skipped) = read_events(&root, "run-plan").unwrap();
+        assert_eq!(events.len(), 12);
+        assert_eq!(skipped, 21);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -805,12 +805,18 @@ pub enum AgentEventKind {
         role: String,
     },
     /// One plan step finished. `status` is the step's terminal state
-    /// (`done` | `failed` | `cancelled`); `run_id` is the step run's id
-    /// for model steps, empty for caller steps.
+    /// (`done` | `failed`); `run_id` is the step run's id for model
+    /// steps, absent for caller steps and pre-record refusals. It
+    /// serializes as `step_run_id` (ADR-541): as `run_id` it
+    /// duplicated the envelope key on the same flat line, so the
+    /// loader's duplicate-key guard skipped every such event and
+    /// no plan step finish ever read back. The alias and default
+    /// keep a hand-stated single-key line parseable.
     PlanStepFinished {
         step_id: String,
         role: String,
         status: String,
+        #[serde(default, rename = "step_run_id", alias = "run_id")]
         run_id: Option<String>,
         cost_micros: u64,
     },
