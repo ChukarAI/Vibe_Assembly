@@ -2758,6 +2758,91 @@ fn event_orientation_round_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-540: a gate-decision event states a decision
+/// its writer made, as a `MeterShown` event states a
+/// stamped surface and a `PatchApplied` event a
+/// stamped tier (ADR-531, ADR-538). The writers stamp
+/// exactly the six `BaselineSource` spellings with a
+/// stated detail, `off`/`skipped` exclude nothing and
+/// carry no fingerprint or capture cost, `config`
+/// carries only declared names, and `cache`/`resumed`
+/// reuse at zero capture cost (ADR-118, the ADR-303
+/// record shape restated at the event boundary, minus
+/// the command pair the chat-mode skipped shape
+/// legitimately leaves empty), an update names at
+/// least one newly-fixed test under a stated detail,
+/// a selection is a subset of the known tests under
+/// a stated reason (ADR-099), and excluded baseline
+/// failures ride only a passing verdict (`judge_gate`
+/// excludes only to pass), so any other source,
+/// exclusion, cost, count, or blank detail or reason
+/// is a shape no writer leaves; a crafted log stating
+/// a baseline from an invented source excluding
+/// failures it never captured, a baseline update
+/// fixing no test, a selection of five of three
+/// tests, and a failed verification excluding
+/// baseline failures read clean and the digest
+/// certified gate decisions no writer made. The six
+/// stated sources, the chat-mode skipped shape, a
+/// whole-suite selection, and a passing verdict with
+/// exclusions bind as before; the commands,
+/// signatures, and fingerprint state measured facts
+/// no boundary here re-derives.
+fn event_gate_decision_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::GateBaseline {
+            source,
+            failing_tests,
+            failing_test_fingerprints,
+            check_signature,
+            test_signature,
+            duration_ms,
+            fingerprint,
+            detail,
+            ..
+        } => {
+            if detail.trim().is_empty() {
+                return false;
+            }
+            let excludes =
+                !failing_tests.is_empty() || check_signature.is_some() || test_signature.is_some();
+            match source.as_str() {
+                "captured" => true,
+                "cache" | "resumed" => *duration_ms == 0,
+                "config" => {
+                    failing_test_fingerprints.is_empty()
+                        && check_signature.is_none()
+                        && test_signature.is_none()
+                        && fingerprint.is_empty()
+                        && *duration_ms == 0
+                }
+                "off" | "skipped" => {
+                    !excludes
+                        && failing_test_fingerprints.is_empty()
+                        && fingerprint.is_empty()
+                        && *duration_ms == 0
+                }
+                _ => false,
+            }
+        }
+        AgentEventKind::GateBaselineUpdate {
+            fixed_tests,
+            detail,
+        } => !fixed_tests.is_empty() && !detail.trim().is_empty(),
+        AgentEventKind::TestSelection {
+            selected,
+            total,
+            reason,
+        } => selected <= total && !reason.trim().is_empty(),
+        AgentEventKind::Verification {
+            passed,
+            excluded_baseline_failures,
+            ..
+        } => *passed || excluded_baseline_failures.is_empty(),
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2844,6 +2929,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-539: never persist an orientation event
     // stating a round no writer spends.
     if !event_orientation_round_coherent(event) {
+        return;
+    }
+    // ADR-540: never persist a gate-decision event
+    // stating a decision no writer made.
+    if !event_gate_decision_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2994,6 +3084,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // a round no writer spends is corrupt
             // the same way, never counted as a read
             // or graph query.
+            // ADR-540: a gate-decision event stating
+            // a decision no writer made is corrupt
+            // the same way, never certified as a
+            // baseline, selection, or verdict.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -3012,6 +3106,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_stagnation_break_coherent(&event)
                     && event_patch_applied_coherent(&event)
                     && event_orientation_round_coherent(&event)
+                    && event_gate_decision_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -7720,6 +7815,145 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-orientation").unwrap();
         assert_eq!(events.len(), 9);
         assert_eq!(skipped, 15);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gate_decision_event_must_state_a_decision_its_writer_made() {
+        // ADR-540: the gate-decision twin of ADR-531/538.
+        // The MeterShown surface and PatchApplied tier now
+        // state vocabularies their writers stamp, but the
+        // gate events beside them were judged nowhere, so
+        // a crafted log stating a baseline from an
+        // invented source excluding failures it never
+        // captured, a baseline update fixing no test, a
+        // selection of five of three tests, and a failed
+        // verification excluding baseline failures read
+        // clean and the digest certified gate decisions
+        // no writer made. The writers stamp exactly the
+        // six BaselineSource spellings with a stated
+        // detail, off/skipped exclude nothing and carry
+        // no fingerprint or capture cost, config carries
+        // only declared names, cache/resumed reuse at
+        // zero capture cost (ADR-118/303), an update
+        // names at least one newly-fixed test, a
+        // selection is a subset of the known tests under
+        // a stated reason (ADR-099), and excluded
+        // baseline failures ride only a passing verdict
+        // (judge_gate). The six stated sources, the
+        // chat-mode skipped shape with no commands, a
+        // whole-suite selection, and a passing verdict
+        // with exclusions bind as before; the commands,
+        // signatures, and fingerprint state measured
+        // facts no boundary here re-derives.
+        let root = temp_root("event-gate-decision");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-gate", 1, 11, kind);
+        let baseline = |source: &str,
+                        failing: Vec<&str>,
+                        fingerprints: bool,
+                        check_signature: bool,
+                        duration_ms: u64,
+                        fingerprint: &str,
+                        detail: &str| {
+            event(AgentEventKind::GateBaseline {
+                source: source.to_string(),
+                commands: vec!["cargo check".to_string(), "cargo test".to_string()],
+                failing_tests: failing.iter().map(|name| name.to_string()).collect(),
+                failing_test_fingerprints: if fingerprints {
+                    [("t".to_string(), "abc".to_string())].into_iter().collect()
+                } else {
+                    Default::default()
+                },
+                check_signature: check_signature.then(|| "core".to_string()),
+                test_signature: None,
+                duration_ms,
+                fingerprint: fingerprint.to_string(),
+                detail: detail.to_string(),
+            })
+        };
+        let update = |fixed: Vec<&str>, detail: &str| {
+            event(AgentEventKind::GateBaselineUpdate {
+                fixed_tests: fixed.iter().map(|name| name.to_string()).collect(),
+                detail: detail.to_string(),
+            })
+        };
+        let selection = |selected: usize, total: usize, reason: &str| {
+            event(AgentEventKind::TestSelection {
+                selected,
+                total,
+                reason: reason.to_string(),
+            })
+        };
+        let verification = |passed: bool, excluded: Vec<&str>| {
+            event(AgentEventKind::Verification {
+                command: "cargo test".to_string(),
+                passed,
+                excluded_baseline_failures: excluded.iter().map(|name| name.to_string()).collect(),
+            })
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: sixteen shapes no
+        // writer could leave beside thirteen stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            baseline("banana", vec![], false, false, 0, "", "invented source"),
+            baseline("off", vec!["t"], false, false, 0, "", "off excludes"),
+            baseline("off", vec![], true, false, 0, "", "off fingerprints"),
+            baseline("skipped", vec![], false, false, 5, "", "skipped cost"),
+            baseline("skipped", vec![], false, false, 0, "abc", "skipped print"),
+            baseline("config", vec!["t"], false, true, 0, "", "config signature"),
+            baseline("config", vec!["t"], false, false, 5, "", "config cost"),
+            baseline("cache", vec!["t"], false, false, 5, "abc", "cache cost"),
+            baseline("resumed", vec!["t"], false, false, 5, "abc", "resumed cost"),
+            baseline("captured", vec!["t"], false, false, 5, "abc", ""),
+            update(vec![], "nothing fixed"),
+            update(vec!["t"], " "),
+            selection(5, 3, "five of three"),
+            selection(1, 0, "one of none"),
+            selection(0, 0, ""),
+            verification(false, vec!["t"]),
+            baseline("captured", vec!["t"], false, false, 120, "abc", "captured"),
+            baseline("cache", vec![], false, false, 0, "abc", "reused cache"),
+            baseline("config", vec!["declared"], false, false, 0, "", "declared"),
+            baseline("off", vec![], false, false, 0, "", "baseline off"),
+            event(AgentEventKind::GateBaseline {
+                source: "skipped".to_string(),
+                commands: Vec::new(),
+                failing_tests: Vec::new(),
+                failing_test_fingerprints: Default::default(),
+                check_signature: None,
+                test_signature: None,
+                duration_ms: 0,
+                fingerprint: String::new(),
+                detail: "baseline skipped: chat mode".to_string(),
+            }),
+            baseline("resumed", vec!["t"], false, false, 0, "abc", "resumed"),
+            update(vec!["t"], "1 baseline failing test no longer failing: t"),
+            selection(0, 0, "always_full opt-out; full suite alone"),
+            selection(3, 10, "graph-connected to 1 changed file(s)"),
+            selection(10, 10, "selection is the whole suite; full run stands"),
+            verification(true, vec!["t"]),
+            verification(false, vec![]),
+            verification(true, vec![]),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(events_path(&root, "run-gate"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-gate").unwrap();
+        assert_eq!(events.len(), 13, "only the stated decisions bind");
+        assert_eq!(skipped, 16, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-gate",
+            &baseline("off", vec!["t"], false, false, 0, "", "off excludes"),
+        );
+        append_event(&root, "run-gate", &selection(5, 3, "five of three"));
+        let (events, skipped) = read_events(&root, "run-gate").unwrap();
+        assert_eq!(events.len(), 13);
+        assert_eq!(skipped, 16);
         let _ = std::fs::remove_dir_all(&root);
     }
 
