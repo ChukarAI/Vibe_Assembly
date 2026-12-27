@@ -5045,6 +5045,71 @@ fn is_empty_vec<T>(v: &[T]) -> bool {
     v.is_empty()
 }
 
+/// ADR-554/556: the per-role, per-field floor union of
+/// a record's stated usage and the usage its ModelCall
+/// events state, one derivation for the digest and the
+/// savings meter. Neither source lags the other by
+/// writer design alone: the planner counts each attempt
+/// before the wire and stamps the terminal record from
+/// that count, the sink accumulates the same attempts
+/// from their ModelCall events into checkpoint records,
+/// and both seed from the base record on resume, so
+/// honest sources agree or one is a prefix of the other
+/// and every stated field floors the attempts that
+/// happened. The union raises, never lowers either
+/// source; unknown stays unknown only when neither
+/// source states usage, and a recorded empty map beside
+/// no events stays recorded zero.
+fn usage_floor_union(
+    recorded: Option<&BTreeMap<String, RolePromptUsage>>,
+    event_usage: &BTreeMap<String, RolePromptUsage>,
+) -> Option<BTreeMap<String, RolePromptUsage>> {
+    match (recorded, event_usage.is_empty()) {
+        (None, true) => None,
+        (recorded, _) => {
+            let mut union = recorded.cloned().unwrap_or_default();
+            for (role, event) in event_usage {
+                let stated = union.entry(role.clone()).or_default();
+                stated.calls = stated.calls.max(event.calls);
+                stated.system_bytes = stated.system_bytes.max(event.system_bytes);
+                stated.user_bytes = stated.user_bytes.max(event.user_bytes);
+                stated.completion_bytes = stated.completion_bytes.max(event.completion_bytes);
+                stated.latency_ms_total = stated.latency_ms_total.max(event.latency_ms_total);
+                stated.latency_ms_max = stated.latency_ms_max.max(event.latency_ms_max);
+            }
+            Some(union)
+        }
+    }
+}
+
+/// The usage a surviving event log states, accumulated
+/// from its ModelCall events (ADR-111). Events the
+/// loader skips as incoherent never reach this slice,
+/// so they floor nothing.
+fn event_usage_of(events: &[AgentEvent]) -> BTreeMap<String, RolePromptUsage> {
+    let mut event_usage: BTreeMap<String, RolePromptUsage> = BTreeMap::new();
+    for event in events {
+        if let AgentEventKind::ModelCall {
+            role,
+            system_bytes,
+            user_bytes,
+            completion_bytes,
+            latency_ms,
+            ..
+        } = &event.kind
+        {
+            let usage = event_usage.entry(role.clone()).or_default();
+            usage.calls = usage.calls.saturating_add(1);
+            usage.system_bytes = usage.system_bytes.saturating_add(*system_bytes);
+            usage.user_bytes = usage.user_bytes.saturating_add(*user_bytes);
+            usage.completion_bytes = usage.completion_bytes.saturating_add(*completion_bytes);
+            usage.latency_ms_total = usage.latency_ms_total.saturating_add(*latency_ms);
+            usage.latency_ms_max = usage.latency_ms_max.max(*latency_ms);
+        }
+    }
+    event_usage
+}
+
 /// Build the digest for a finished (or in-flight) run. The record is
 /// required; a missing event log is reported, not fatal.
 pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError> {
@@ -5312,23 +5377,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     // either; a recorded empty map beside no events
     // stays recorded zero, and unknown stays unknown
     // only when neither source states usage.
-    let usage_by_role: Option<BTreeMap<String, RolePromptUsage>> =
-        match (&record.usage_by_role, event_usage.is_empty()) {
-            (None, true) => None,
-            (recorded, _) => {
-                let mut union = recorded.clone().unwrap_or_default();
-                for (role, event) in &event_usage {
-                    let stated = union.entry(role.clone()).or_default();
-                    stated.calls = stated.calls.max(event.calls);
-                    stated.system_bytes = stated.system_bytes.max(event.system_bytes);
-                    stated.user_bytes = stated.user_bytes.max(event.user_bytes);
-                    stated.completion_bytes = stated.completion_bytes.max(event.completion_bytes);
-                    stated.latency_ms_total = stated.latency_ms_total.max(event.latency_ms_total);
-                    stated.latency_ms_max = stated.latency_ms_max.max(event.latency_ms_max);
-                }
-                Some(union)
-            }
-        };
+    let usage_by_role = usage_floor_union(record.usage_by_role.as_ref(), &event_usage);
     // ADR-553: the digest spend never lags its own
     // receipts. The record's per-role map copies in only
     // at a checkpoint or finished step and the terminal
@@ -5952,9 +6001,12 @@ pub struct SavingsEntry {
 }
 
 /// Cumulative savings meter over a period (ADR-193), derived
-/// on read from local run records only — no telemetry, no new
-/// storage. Runs with unknown usage are counted as excluded,
-/// never estimated.
+/// on read from local run records and their event logs — no
+/// telemetry, no new storage. Each run's usage is the
+/// floor union of its record and its ModelCall events
+/// (ADR-556), the same derivation the digest states; runs
+/// where neither source states usage are counted as
+/// excluded, never estimated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavingsMeter {
     /// `7d` | `30d` | `all`.
@@ -6044,10 +6096,28 @@ pub fn savings_meter(root: &Path, period_days: Option<u64>, now_ms: u64) -> Savi
                 continue;
             }
         }
-        let Some(by_role) = &record.usage_by_role else {
+        // ADR-556: the meter usage never lags a stated
+        // source, as the digest usage never does
+        // (ADR-554). Aggregating the records alone
+        // certified the smaller Boss/coder split beside
+        // a log stating more attempts, and excluded a
+        // record stating no usage beside a log stating
+        // every attempt as unknown while its own digest
+        // stated the usage. The same floor union the
+        // digest states decides: excluded only when
+        // neither source states usage, and a missing or
+        // unreadable log beside a stated record keeps
+        // the record, since the floor raises and never
+        // lowers.
+        let event_usage = match read_events(root, &record.run_id) {
+            Ok((events, _skipped)) => event_usage_of(&events),
+            Err(_) => BTreeMap::new(),
+        };
+        let Some(by_role) = usage_floor_union(record.usage_by_role.as_ref(), &event_usage) else {
             excluded_unknown_usage += 1;
             continue;
         };
+        let by_role = &by_role;
         let boss = by_role.get("boss").cloned().unwrap_or_default();
         let mut coder = RolePromptUsage::default();
         for (role, usage) in by_role {
@@ -13192,6 +13262,177 @@ mod tests {
         let meter7 = savings_meter(&root, Some(7), now);
         assert_eq!(meter7.entries.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn savings_meter_must_not_lag_record_or_model_call_events() {
+        // ADR-556: the meter twin of ADR-554. The digest
+        // usage floors at the per-role, per-field union
+        // of record and ModelCall events, but the savings
+        // meter still aggregated the records alone, so a
+        // terminal record whose usage lagged its log (a
+        // checkpoint snapshot finalized beside later
+        // attempts, an imported record beside a fuller
+        // log) certified the smaller Boss/coder split,
+        // and a record stating no usage beside a log
+        // stating every attempt was excluded as unknown
+        // while its own digest stated the usage. Neither
+        // source lags the other by writer design alone
+        // (ADR-554): the planner counts each attempt
+        // before the wire and stamps the terminal record
+        // from that count, the sink accumulates the same
+        // attempts from their ModelCall events into
+        // checkpoint records, and both seed from the base
+        // record on resume, so every stated field is a
+        // floor on the attempts that happened. Fixed at
+        // the meter boundary with the same floor union
+        // the digest states, one derivation for both
+        // surfaces: a run is excluded as unknown only
+        // when neither its record nor its log states
+        // usage, a missing or unreadable log beside a
+        // stated record keeps the record (the floor
+        // raises, never lowers), and a ModelCall the
+        // loader skips as nameless floors nothing.
+        let now = 100 * 86_400_000u64;
+        let usage = |calls: u64, prompt_bytes: u64| RolePromptUsage {
+            calls,
+            system_bytes: prompt_bytes,
+            user_bytes: 0,
+            completion_bytes: 0,
+            latency_ms_total: 0,
+            latency_ms_max: 0,
+        };
+        let call = |run_id: &str, role: &str, prompt_bytes: u64| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: role.to_string(),
+                    model: "model-x".to_string(),
+                    system_bytes: prompt_bytes,
+                    user_bytes: 0,
+                    completion_bytes: 0,
+                    latency_ms: 0,
+                    succeeded: true,
+                },
+            )
+        };
+        // Seed one terminal record beside its log in its
+        // own registry, the way a stranger checkout seeds
+        // both files, and read the meter over it.
+        let seed = |tag: &str,
+                    stated: Option<Vec<(&str, RolePromptUsage)>>,
+                    events: Vec<AgentEvent>| {
+            let root = temp_root(tag);
+            let run_id = format!("run-{tag}");
+            let finished = now - 86_400_000;
+            let mut record = RunRecord::new(&run_id, "task", "code");
+            record.status = RunStatus::Ok;
+            record.created_at_ms = finished;
+            record.started_at_ms = finished;
+            record.last_heartbeat_ms = finished;
+            record.finished_at_ms = Some(finished);
+            record.usage_by_role = stated.map(|pairs| {
+                pairs
+                    .into_iter()
+                    .map(|(role, usage)| (role.to_string(), usage))
+                    .collect()
+            });
+            save_record(&root, &record).unwrap();
+            if !events.is_empty() {
+                std::fs::create_dir_all(runs_dir(&root)).unwrap();
+                let lines: Vec<String> = events.iter().map(|event| event.to_json_line()).collect();
+                std::fs::write(events_path(&root, &run_id), lines.join("\n") + "\n").unwrap();
+            }
+            let meter = savings_meter(&root, None, now);
+            let _ = std::fs::remove_dir_all(&root);
+            meter
+        };
+        // Entries, excluded-unknown, and the split the
+        // meter certifies: Boss calls and prompt bytes,
+        // coder calls and prompt bytes.
+        type MeterShape = (usize, usize, u64, u64, u64, u64);
+        let stated = |meter: &SavingsMeter| -> MeterShape {
+            (
+                meter.entries.len(),
+                meter.excluded_unknown_usage,
+                meter.totals.boss_calls,
+                meter.totals.boss_prompt_bytes,
+                meter.totals.coder_calls,
+                meter.totals.coder_prompt_bytes,
+            )
+        };
+        let mut shapes: Vec<(MeterShape, MeterShape)> = Vec::new();
+        // Each source ahead on different fields, and a
+        // Boss seat stated only by the record beside
+        // coder events: every field floors at the
+        // higher stated value.
+        let meter = seed(
+            "meter-field-floors",
+            Some(vec![("boss", usage(2, 2_000)), ("code", usage(5, 1_000))]),
+            vec![
+                call("run-meter-field-floors", "code", 2_000),
+                call("run-meter-field-floors", "code", 2_000),
+            ],
+        );
+        shapes.push((stated(&meter), (1, 0, 2, 2_000, 5, 4_000)));
+        // No recorded usage beside a log stating every
+        // attempt: the run binds instead of reading
+        // excluded-unknown beside its own digest.
+        let meter = seed(
+            "meter-events-only",
+            None,
+            vec![
+                call("run-meter-events-only", "boss", 1_000),
+                call("run-meter-events-only", "code", 4_000),
+                call("run-meter-events-only", "code", 4_000),
+            ],
+        );
+        shapes.push((stated(&meter), (1, 0, 1, 1_000, 2, 8_000)));
+        // Recorded empty beside events: the events
+        // state the attempts the empty map denies.
+        let meter = seed(
+            "meter-empty-beside-events",
+            Some(Vec::new()),
+            vec![call("run-meter-empty-beside-events", "code", 4_000)],
+        );
+        shapes.push((stated(&meter), (1, 0, 0, 0, 1, 4_000)));
+        // Survivors bind as before: a record ahead of
+        // its log, a stated record beside no log, a
+        // recorded empty beside no events, unknown
+        // beside neither source, and a ModelCall the
+        // loader skips as nameless floors nothing.
+        let meter = seed(
+            "meter-record-ahead",
+            Some(vec![("boss", usage(2, 2_000)), ("code", usage(5, 8_000))]),
+            vec![call("run-meter-record-ahead", "code", 1_000)],
+        );
+        shapes.push((stated(&meter), (1, 0, 2, 2_000, 5, 8_000)));
+        let meter = seed(
+            "meter-record-only",
+            Some(vec![("boss", usage(1, 1_000)), ("code", usage(2, 8_000))]),
+            Vec::new(),
+        );
+        shapes.push((stated(&meter), (1, 0, 1, 1_000, 2, 8_000)));
+        let meter = seed("meter-recorded-zero", Some(Vec::new()), Vec::new());
+        shapes.push((stated(&meter), (1, 0, 0, 0, 0, 0)));
+        let meter = seed("meter-unknown", None, Vec::new());
+        shapes.push((stated(&meter), (0, 1, 0, 0, 0, 0)));
+        let meter = seed(
+            "meter-skipped",
+            None,
+            vec![call("run-meter-skipped", "", 8_000)],
+        );
+        shapes.push((stated(&meter), (0, 1, 0, 0, 0, 0)));
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted)| actual != wanted)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "savings meter lagging a stated source: {lagging:?}"
+        );
     }
 
     #[test]
