@@ -3026,6 +3026,85 @@ fn event_run_opening_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-546: a run-terminal event states an ending
+/// its writer made, as a run-opening event states an
+/// opening its writer made (ADR-542). The writers
+/// stamp exactly the finalized shape: a RunFinished
+/// status of `ok`, `error`, `stagnation`,
+/// `router_unreachable`, or `refused` (a cancelled
+/// run ends as RunCancelled, never as a finished
+/// status), an ok ending with no error, kind, or
+/// failure category, a failed ending stating its
+/// error and, when it states one, its kind (a
+/// stagnation ending states no kind), a budget kind exactly
+/// when the stop reason is budget-exhausted, files
+/// stated once each and none blank, and a
+/// next-action detail stated or, in old logs,
+/// omitted; a RunCancelled ending under the
+/// cancelled stop reason, no category or the
+/// cancelled one, and inspect as its next action. A
+/// crafted log stating a run finished `banana`, or
+/// finished ok beside an error and a transport
+/// failure category, or cancelled under a complete
+/// stop reason with a resume as its next action
+/// read clean, and the replay certified an ending
+/// no writer made. The old-log shapes (an ok ending
+/// under the other stop reason with no detail, a
+/// cancellation with no category) bind as before;
+/// the counters and cost are not re-derived, and
+/// cross-record agreement between a plan step and
+/// its run record stays unjudged.
+fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
+    fn detail_stated_or_omitted(detail: &str) -> bool {
+        detail.is_empty() || !detail.trim().is_empty()
+    }
+    match &event.kind {
+        AgentEventKind::RunFinished {
+            status,
+            files_touched,
+            error,
+            error_kind,
+            stop_reason,
+            budget_kind,
+            failure_category,
+            next_action_detail,
+            ..
+        } => {
+            let ending = match status.as_str() {
+                "ok" => error.is_none() && error_kind.is_none() && failure_category.is_none(),
+                "error" | "stagnation" | "router_unreachable" | "refused" => {
+                    error.as_ref().is_some_and(|error| !error.trim().is_empty())
+                        && error_kind
+                            .as_ref()
+                            .is_none_or(|kind| !kind.trim().is_empty())
+                }
+                _ => false,
+            };
+            ending
+                && budget_kind.is_some() == matches!(stop_reason, StopReason::BudgetExhausted)
+                && files_touched.iter().all(|file| !file.trim().is_empty())
+                && files_touched
+                    .iter()
+                    .enumerate()
+                    .all(|(index, file)| !files_touched[..index].contains(file))
+                && detail_stated_or_omitted(next_action_detail)
+        }
+        AgentEventKind::RunCancelled {
+            stop_reason,
+            failure_category,
+            next_action,
+            next_action_detail,
+            ..
+        } => {
+            matches!(stop_reason, StopReason::Cancelled)
+                && failure_category.is_none_or(|category| category == FailureCategory::Cancelled)
+                && matches!(next_action, NextAction::Inspect)
+                && detail_stated_or_omitted(next_action_detail)
+        }
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -3127,6 +3206,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-542: never persist a run-opening event
     // stating an opening no writer made.
     if !event_run_opening_coherent(event) {
+        return;
+    }
+    // ADR-546: never persist a run-terminal event
+    // stating an ending no writer made.
+    if !event_run_terminal_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -3305,6 +3389,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_gate_decision_coherent(&event)
                     && event_plan_step_coherent(&event)
                     && event_run_opening_coherent(&event)
+                    && event_run_terminal_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -8460,6 +8545,299 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-open").unwrap();
         assert_eq!(events.len(), 10);
         assert_eq!(skipped, 18);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_terminal_event_must_state_an_ending_its_writer_made() {
+        // ADR-546: the run-terminal twin of ADR-542.
+        // The opening events now state openings their
+        // writers made, but the terminal events beside
+        // them were judged nowhere, so a crafted log
+        // stating a run finished `banana`, or finished
+        // ok beside an error and a transport failure
+        // category, or cancelled under a complete stop
+        // reason with a resume as its next action read
+        // clean and the replay certified an ending no
+        // writer made. The writers stamp exactly the
+        // finalized shape: a RunFinished status of
+        // `ok`, `error`, `stagnation`,
+        // `router_unreachable`, or `refused` (a
+        // cancelled run ends as RunCancelled), an ok
+        // ending with no error, kind, or failure
+        // category, a failed ending stating both its
+        // error and, when stated, its kind (a
+        // stagnation ending states no kind), a budget kind exactly
+        // when the stop reason is budget-exhausted,
+        // files stated once each and none blank, and
+        // a next-action detail stated or, in old logs,
+        // omitted; a RunCancelled ending under the
+        // cancelled stop reason, no category or the
+        // cancelled one, and inspect as its next
+        // action. The old-log shapes (an ok ending
+        // under the other stop reason with no detail,
+        // a cancellation with no category) bind as
+        // before; the counters and cost are not
+        // re-derived, and cross-record agreement
+        // between a plan step and its run record stays
+        // unjudged.
+        let root = temp_root("event-terminal");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-end", 1, 11, kind);
+        #[allow(clippy::too_many_arguments)]
+        let finished = |status: &str,
+                        error: Option<&str>,
+                        error_kind: Option<&str>,
+                        stop_reason: StopReason,
+                        budget_kind: Option<BudgetKind>,
+                        failure_category: Option<FailureCategory>,
+                        files: Vec<&str>,
+                        detail: &str| {
+            event(AgentEventKind::RunFinished {
+                status: status.to_string(),
+                steps: 1,
+                patches: 0,
+                verifications: 0,
+                cost_micros: 0,
+                duration_ms: 10,
+                files_touched: files.iter().map(|file| file.to_string()).collect(),
+                error: error.map(str::to_string),
+                error_kind: error_kind.map(str::to_string),
+                stop_reason,
+                budget_kind,
+                failure_category,
+                next_action: NextAction::Inspect,
+                next_action_detail: detail.to_string(),
+                summary: None,
+            })
+        };
+        let cancelled = |stop_reason: StopReason,
+                         failure_category: Option<FailureCategory>,
+                         next_action: NextAction,
+                         detail: &str| {
+            event(AgentEventKind::RunCancelled {
+                steps: 1,
+                cost_micros: 0,
+                duration_ms: 10,
+                stop_reason,
+                failure_category,
+                next_action,
+                next_action_detail: detail.to_string(),
+            })
+        };
+        let ok = |files: Vec<&str>, detail: &str| {
+            finished(
+                "ok",
+                None,
+                None,
+                StopReason::Complete,
+                None,
+                None,
+                files,
+                detail,
+            )
+        };
+        let failed = |error: Option<&str>, error_kind: Option<&str>| {
+            finished(
+                "error",
+                error,
+                error_kind,
+                StopReason::Other,
+                None,
+                Some(FailureCategory::Unclassified),
+                vec![],
+                "inspect the error",
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: nineteen shapes no
+        // writer could leave beside ten stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            finished(
+                "banana",
+                None,
+                None,
+                StopReason::Other,
+                None,
+                None,
+                vec![],
+                "inspect",
+            ),
+            finished(
+                "cancelled",
+                Some("run cancelled"),
+                Some("cancelled"),
+                StopReason::Cancelled,
+                None,
+                Some(FailureCategory::Cancelled),
+                vec![],
+                "inspect",
+            ),
+            finished(
+                "running",
+                None,
+                None,
+                StopReason::Other,
+                None,
+                None,
+                vec![],
+                "inspect",
+            ),
+            finished(
+                "ok",
+                Some("it failed"),
+                Some("error"),
+                StopReason::Complete,
+                None,
+                None,
+                vec![],
+                "inspect",
+            ),
+            finished(
+                "ok",
+                None,
+                Some("error"),
+                StopReason::Complete,
+                None,
+                None,
+                vec![],
+                "inspect",
+            ),
+            finished(
+                "ok",
+                None,
+                None,
+                StopReason::Complete,
+                None,
+                Some(FailureCategory::Transport),
+                vec![],
+                "inspect",
+            ),
+            failed(None, Some("error")),
+            failed(Some(" "), Some("error")),
+            failed(Some("it failed"), Some(" ")),
+            finished(
+                "error",
+                Some("cap hit"),
+                Some("cost_cap_exceeded"),
+                StopReason::Other,
+                Some(BudgetKind::Cost),
+                Some(FailureCategory::Budget),
+                vec![],
+                "raise the cap",
+            ),
+            finished(
+                "error",
+                Some("cap hit"),
+                Some("cost_cap_exceeded"),
+                StopReason::BudgetExhausted,
+                None,
+                Some(FailureCategory::Budget),
+                vec![],
+                "raise the cap",
+            ),
+            ok(vec!["a.rs", "a.rs"], "run complete"),
+            ok(vec![" "], "run complete"),
+            ok(vec![], " "),
+            cancelled(StopReason::Complete, None, NextAction::Inspect, "inspect"),
+            cancelled(StopReason::Other, None, NextAction::Inspect, "inspect"),
+            cancelled(
+                StopReason::Cancelled,
+                Some(FailureCategory::Transport),
+                NextAction::Inspect,
+                "inspect",
+            ),
+            cancelled(
+                StopReason::Cancelled,
+                Some(FailureCategory::Cancelled),
+                NextAction::Resume,
+                "resume it",
+            ),
+            cancelled(
+                StopReason::Cancelled,
+                Some(FailureCategory::Cancelled),
+                NextAction::Inspect,
+                " ",
+            ),
+            ok(vec!["a.rs"], "run complete"),
+            finished("ok", None, None, StopReason::Other, None, None, vec![], ""),
+            failed(Some("it failed"), Some("error")),
+            finished(
+                "stagnation",
+                Some("stagnation detected"),
+                None,
+                StopReason::Other,
+                None,
+                Some(FailureCategory::StagnationIdentical),
+                vec![],
+                "inspect the stagnation",
+            ),
+            finished(
+                "error",
+                Some("cap hit"),
+                Some("cost_cap_exceeded"),
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                Some(FailureCategory::Budget),
+                vec![],
+                "raise the cap",
+            ),
+            finished(
+                "stagnation",
+                Some("gate kept failing"),
+                Some("error"),
+                StopReason::VerificationFailed,
+                None,
+                Some(FailureCategory::GatePressure),
+                vec!["a.rs"],
+                "fix the task",
+            ),
+            finished(
+                "refused",
+                Some("empty task"),
+                Some("empty_task"),
+                StopReason::Other,
+                None,
+                Some(FailureCategory::Unclassified),
+                vec![],
+                "inspect the error",
+            ),
+            finished(
+                "router_unreachable",
+                Some("router did not answer"),
+                Some("router_unreachable"),
+                StopReason::UpstreamUnavailable,
+                None,
+                Some(FailureCategory::Transport),
+                vec![],
+                "resume later",
+            ),
+            cancelled(
+                StopReason::Cancelled,
+                Some(FailureCategory::Cancelled),
+                NextAction::Inspect,
+                "inspect the cancellation",
+            ),
+            cancelled(StopReason::Cancelled, None, NextAction::Inspect, ""),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(events_path(&root, "run-end"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-end").unwrap();
+        assert_eq!(events.len(), 10, "only the stated endings bind");
+        assert_eq!(skipped, 19, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-end", &ok(vec!["a.rs", "a.rs"], "run complete"));
+        append_event(
+            &root,
+            "run-end",
+            &cancelled(StopReason::Complete, None, NextAction::Inspect, "inspect"),
+        );
+        let (events, skipped) = read_events(&root, "run-end").unwrap();
+        assert_eq!(events.len(), 10);
+        assert_eq!(skipped, 19);
         let _ = std::fs::remove_dir_all(&root);
     }
 
