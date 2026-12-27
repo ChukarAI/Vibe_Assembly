@@ -5101,6 +5101,20 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     // run total any surviving receipt carries.
     let mut receipt_role_spend: BTreeMap<String, u64> = BTreeMap::new();
     let mut receipt_total_floor: u64 = 0;
+    // ADR-555: the counter floors the event log states
+    // — step endings, patch applications, verifications,
+    // judged endings, the files those patches wrote, and
+    // the cumulative counters a terminal event finalized.
+    let mut event_steps = 0u32;
+    let mut event_patches = 0u32;
+    let mut event_verifications = 0u32;
+    let mut event_judge_rejections = 0u32;
+    let mut terminal_steps = 0u32;
+    let mut terminal_patches = 0u32;
+    let mut terminal_verifications = 0u32;
+    let mut terminal_cost_floor: u64 = 0;
+    let mut terminal_duration_floor: u64 = 0;
+    let mut event_files: Vec<String> = Vec::new();
     // ADR-143: slice receipts from the log, plus a whole-log
     // accumulator as the cost-honesty fallback for runs recorded
     // before receipts existed (and for a tail that died before
@@ -5140,6 +5154,45 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
                 usage.completion_bytes = usage.completion_bytes.saturating_add(*completion_bytes);
                 usage.latency_ms_total = usage.latency_ms_total.saturating_add(*latency_ms);
                 usage.latency_ms_max = usage.latency_ms_max.max(*latency_ms);
+            }
+            AgentEventKind::StepFinished { judge, .. } => {
+                event_steps = event_steps.saturating_add(1);
+                if judge.is_some() {
+                    event_judge_rejections = event_judge_rejections.saturating_add(1);
+                }
+            }
+            AgentEventKind::PatchApplied { path, .. } => {
+                event_patches = event_patches.saturating_add(1);
+                event_files.push(path.clone());
+            }
+            AgentEventKind::Verification { .. } => {
+                event_verifications = event_verifications.saturating_add(1);
+            }
+            AgentEventKind::RunFinished {
+                steps,
+                patches,
+                verifications,
+                cost_micros,
+                duration_ms,
+                files_touched,
+                ..
+            } => {
+                terminal_steps = terminal_steps.max(*steps);
+                terminal_patches = terminal_patches.max(*patches);
+                terminal_verifications = terminal_verifications.max(*verifications);
+                terminal_cost_floor = terminal_cost_floor.max(*cost_micros);
+                terminal_duration_floor = terminal_duration_floor.max(*duration_ms);
+                event_files.extend(files_touched.iter().cloned());
+            }
+            AgentEventKind::RunCancelled {
+                steps,
+                cost_micros,
+                duration_ms,
+                ..
+            } => {
+                terminal_steps = terminal_steps.max(*steps);
+                terminal_cost_floor = terminal_cost_floor.max(*cost_micros);
+                terminal_duration_floor = terminal_duration_floor.max(*duration_ms);
             }
             AgentEventKind::ScopeDenied { .. } => scope_denials += 1,
             AgentEventKind::CostExceeded { .. } => cost_exceeded_events += 1,
@@ -5303,7 +5356,59 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         *stated = (*stated).max(*floor);
     }
     cost_by_role.retain(|role, spent| *spent > 0 || record.cost_by_role.contains_key(role));
-    let cost_micros = record.cost_micros.max(receipt_total_floor);
+    let cost_micros = record
+        .cost_micros
+        .max(receipt_total_floor)
+        .max(terminal_cost_floor);
+    // ADR-555: the digest counters never lag a stated
+    // source, as the digest spend and usage never lag
+    // theirs (ADR-553, ADR-554). The sink checkpoints
+    // steps and cost at a finished step, but patches,
+    // verifications, judge rejections, and touched
+    // files land on the record only at the terminal
+    // write, so a segment that died mid-run stated
+    // fewer patches than its PatchApplied events,
+    // fewer verifications than its Verification
+    // events, fewer judge rejections than its judged
+    // step endings, and none of the files those
+    // patches wrote; a terminal event states the
+    // cumulative counters its segment finalized (base
+    // plus segment, exactly as the terminal record
+    // stamps), so beside a lagging snapshot its
+    // counters, cost, duration, and files floor the
+    // digest, and a cancellation states its steps,
+    // cost, and duration likewise. Every event count
+    // is a floor, never an overstate: the engine
+    // increments steps once per loop round and ends at
+    // most one StepFinished per round, increments
+    // patches only beside its PatchApplied event,
+    // increments verifications at least as often as it
+    // emits Verification (the Done configured commands
+    // count with no event), and increments judge
+    // rejections only beside a StepFinished stating
+    // the findings. The floor raises, never lowers: a
+    // record ahead of its log keeps its stated
+    // counters, and a file stated under either
+    // separator is stated once, in its first stated
+    // form.
+    let steps = record.steps.max(event_steps).max(terminal_steps);
+    let patches = record.patches.max(event_patches).max(terminal_patches);
+    let verifications = record
+        .verifications
+        .max(event_verifications)
+        .max(terminal_verifications);
+    let judge_rejections = record.judge_rejections.max(event_judge_rejections);
+    let duration_ms = record.duration_ms.max(terminal_duration_floor);
+    let mut files_touched = record.files_touched.clone();
+    for file in event_files {
+        let stated = crate::normalize_path_separators(&file);
+        if !files_touched
+            .iter()
+            .any(|kept| crate::normalize_path_separators(kept) == stated)
+        {
+            files_touched.push(file);
+        }
+    }
     let usage_total = usage_by_role.as_ref().map(|by_role| {
         let mut total = RolePromptUsage::default();
         for usage in by_role.values() {
@@ -5500,9 +5605,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         record.run_id,
         status.as_str(),
         record.mode,
-        record.steps,
+        steps,
         headline_cost,
-        record.duration_ms
+        duration_ms
     );
     let mut lines: Vec<String> = vec![headline.clone()];
     lines.push(match budget_kind {
@@ -5615,21 +5720,20 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             .collect();
         lines.push(format!("models: {}", parts.join(", ")));
     }
-    if record.files_touched.is_empty() {
+    if files_touched.is_empty() {
         lines.push("files touched: none".to_string());
     } else {
         // ADR-056: forward slashes on every platform, even for
         // records written before the normalization.
-        let shown: Vec<String> = record
-            .files_touched
+        let shown: Vec<String> = files_touched
             .iter()
             .take(10)
             .map(|f| crate::normalize_path_separators(f))
             .collect();
-        let extra = record.files_touched.len().saturating_sub(shown.len());
+        let extra = files_touched.len().saturating_sub(shown.len());
         lines.push(format!(
             "files touched ({}): {}{}",
-            record.files_touched.len(),
+            files_touched.len(),
             shown.join(", "),
             if extra > 0 {
                 format!(" …and {extra} more")
@@ -5640,7 +5744,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     }
     lines.push(format!(
         "patches: {} applied · {} verifications · {} judge rejections",
-        record.patches, record.verifications, record.judge_rejections
+        patches, verifications, judge_rejections
     ));
     if fallbacks_used > 0 {
         lines.push(format!(
@@ -5771,14 +5875,14 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         status: status.as_str().to_string(),
         headline,
         lines,
-        steps: record.steps,
-        patches: record.patches,
-        verifications: record.verifications,
-        judge_rejections: record.judge_rejections,
+        steps,
+        patches,
+        verifications,
+        judge_rejections,
         cost_micros,
         cost_by_role,
         models_used: record.models_used.clone(),
-        files_touched: record.files_touched.clone(),
+        files_touched,
         fallbacks_used,
         fallback_detail,
         scope_denials,
@@ -5794,7 +5898,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         next_action_detail,
         events_seen: events.len(),
         events_skipped: skipped,
-        duration_ms: record.duration_ms,
+        duration_ms,
         resumes: record.resumes,
         json_repairs,
         json_extractions,
@@ -8214,6 +8318,336 @@ mod tests {
         );
         assert_eq!(ahead_totals, (Some(5), Some(5_000)));
         assert_eq!(savings_split, Some((2, 1)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_counters_must_not_lag_events_or_terminal_statements() {
+        // ADR-555: the counter twin of ADR-553/554. The
+        // digest spend floors at its Completion receipts
+        // and its usage at both stated sources, but its
+        // steps, patches, verifications, judge
+        // rejections, touched files, cost, and duration
+        // still stated the record verbatim. The lag is a
+        // writer shape: the sink checkpoints steps and
+        // cost at a finished step, but patches,
+        // verifications, judge rejections, and touched
+        // files land on the record only at the terminal
+        // write, so a segment that died mid-run (or a
+        // snapshot beside a partial log) states fewer
+        // patches than its PatchApplied events, fewer
+        // verifications than its Verification events,
+        // fewer judge rejections than its judged step
+        // endings, and none of the files those patches
+        // wrote. A terminal event states the cumulative
+        // counters its segment finalized (base plus
+        // segment, exactly as the terminal record
+        // stamps), so beside a lagging snapshot its
+        // steps, patches, verifications, cost, duration,
+        // and files floor the digest the same way; a
+        // cancellation states its steps, cost, and
+        // duration likewise. Every event-derived count
+        // is a floor, never an overstate: the engine
+        // increments steps once per loop round and ends
+        // at most one StepFinished per round, increments
+        // patches only beside its PatchApplied event,
+        // increments verifications at least as often as
+        // it emits Verification (the Done configured
+        // commands count with no event), and increments
+        // judge rejections only beside a StepFinished
+        // stating the findings. The floor raises, never
+        // lowers: a record ahead of its log keeps its
+        // stated counters and files.
+        let root = temp_root("summary-counter-floor");
+        let step = |run_id: &str, action: &str, verified: bool, judge: Option<&str>| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::StepFinished {
+                    action: action.to_string(),
+                    verified,
+                    judge: judge.map(str::to_string),
+                    gate_command: None,
+                    gate_tree: None,
+                },
+            )
+        };
+        let patch = |run_id: &str, path: &str| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::PatchApplied {
+                    path: path.to_string(),
+                    bytes_before: 10,
+                    bytes_after: 12,
+                    edit_tier: "exact_hash".to_string(),
+                },
+            )
+        };
+        let verification = |run_id: &str| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::Verification {
+                    command: "cargo test".to_string(),
+                    passed: true,
+                    excluded_baseline_failures: Vec::new(),
+                },
+            )
+        };
+        #[allow(clippy::too_many_arguments)]
+        let finished = |run_id: &str,
+                        steps: u32,
+                        patches: u32,
+                        verifications: u32,
+                        cost_micros: u64,
+                        duration_ms: u64,
+                        files: Vec<&str>| {
+            AgentEvent::new(
+                run_id,
+                steps,
+                10,
+                AgentEventKind::RunFinished {
+                    status: "ok".to_string(),
+                    steps,
+                    patches,
+                    verifications,
+                    cost_micros,
+                    duration_ms,
+                    files_touched: files.iter().map(|file| file.to_string()).collect(),
+                    error: None,
+                    error_kind: None,
+                    stop_reason: StopReason::Complete,
+                    budget_kind: None,
+                    failure_category: None,
+                    next_action: NextAction::NoneComplete,
+                    next_action_detail: "run finished".to_string(),
+                    summary: None,
+                },
+            )
+        };
+        let cancelled = |run_id: &str, steps: u32, cost_micros: u64, duration_ms: u64| {
+            AgentEvent::new(
+                run_id,
+                steps,
+                10,
+                AgentEventKind::RunCancelled {
+                    steps,
+                    cost_micros,
+                    duration_ms,
+                    stop_reason: StopReason::Cancelled,
+                    failure_category: Some(FailureCategory::Cancelled),
+                    next_action: NextAction::Inspect,
+                    next_action_detail: "inspect the cancelled run".to_string(),
+                },
+            )
+        };
+        // Seed one record beside its log, the way a
+        // stranger checkout seeds both files. The record
+        // counters ride in one tuple: steps, patches,
+        // verifications, judge rejections, cost,
+        // duration.
+        let seed = |run_id: &str,
+                    counters: (u32, u32, u32, u32, u64, u64),
+                    files: Vec<&str>,
+                    events: Vec<AgentEvent>| {
+            let mut record = RunRecord::new(run_id, "task", "code");
+            record.status = RunStatus::Ok;
+            record.finished_at_ms = Some(record.started_at_ms);
+            record.steps = counters.0;
+            record.patches = counters.1;
+            record.verifications = counters.2;
+            record.judge_rejections = counters.3;
+            record.cost_micros = counters.4;
+            record.duration_ms = counters.5;
+            record.files_touched = files.iter().map(|file| file.to_string()).collect();
+            save_record(&root, &record).unwrap();
+            std::fs::create_dir_all(runs_dir(&root)).unwrap();
+            let lines: Vec<String> = events.iter().map(|event| event.to_json_line()).collect();
+            std::fs::write(
+                events_path(&root, run_id),
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    lines.join("\n") + "\n"
+                },
+            )
+            .unwrap();
+            summarize_run(&root, run_id).unwrap()
+        };
+        type CounterShape = (u32, u32, u32, u32, u64, u64, Vec<String>);
+        let stated = |summary: &RunSummary| -> CounterShape {
+            (
+                summary.steps,
+                summary.patches,
+                summary.verifications,
+                summary.judge_rejections,
+                summary.cost_micros,
+                summary.duration_ms,
+                summary.files_touched.clone(),
+            )
+        };
+        let expect = |counters: (u32, u32, u32, u32, u64, u64), files: Vec<&str>| -> CounterShape {
+            (
+                counters.0,
+                counters.1,
+                counters.2,
+                counters.3,
+                counters.4,
+                counters.5,
+                files.iter().map(|file| file.to_string()).collect(),
+            )
+        };
+        let mut shapes: Vec<(CounterShape, CounterShape)> = Vec::new();
+        // A segment that died mid-run: the snapshot
+        // states the checkpointed steps and cost, but
+        // no patches, verifications, judge rejections,
+        // or files beside the events that state them.
+        let summary = seed(
+            "run-counter-died",
+            (2, 0, 0, 0, 100, 500),
+            vec![],
+            vec![
+                patch("run-counter-died", "src/a.rs"),
+                step(
+                    "run-counter-died",
+                    "patch src/a.rs",
+                    false,
+                    Some("judge rejected the delta"),
+                ),
+                patch("run-counter-died", "src/b.rs"),
+                step("run-counter-died", "patch src/b.rs", true, None),
+                verification("run-counter-died"),
+                step("run-counter-died", "verify `cargo test`", true, None),
+            ],
+        );
+        let died_lines = summary.lines.clone();
+        let died_headline = summary.headline.clone();
+        shapes.push((
+            stated(&summary),
+            expect((3, 2, 1, 1, 100, 500), vec!["src/a.rs", "src/b.rs"]),
+        ));
+        // A prior segment's terminal statement beside a
+        // lagging snapshot: its cumulative counters,
+        // cost, duration, and files floor the digest.
+        let summary = seed(
+            "run-counter-terminal",
+            (1, 0, 0, 0, 10, 50),
+            vec!["src/kept.rs"],
+            vec![finished(
+                "run-counter-terminal",
+                7,
+                4,
+                3,
+                900,
+                5_000,
+                vec!["src/a.rs", "src/kept.rs"],
+            )],
+        );
+        shapes.push((
+            stated(&summary),
+            expect((7, 4, 3, 0, 900, 5_000), vec!["src/kept.rs", "src/a.rs"]),
+        ));
+        // A cancellation statement floors steps, cost,
+        // and duration the same way.
+        let summary = seed(
+            "run-counter-cancelled",
+            (1, 1, 1, 0, 10, 50),
+            vec!["src/a.rs"],
+            vec![cancelled("run-counter-cancelled", 5, 700, 4_000)],
+        );
+        shapes.push((
+            stated(&summary),
+            expect((5, 1, 1, 0, 700, 4_000), vec!["src/a.rs"]),
+        ));
+        // Survivors bind as before: a record ahead of
+        // its log keeps its stated counters and files,
+        // a record with no log states its own, a patch
+        // to a file the record already states (under
+        // either separator) states it once, and events
+        // the loader skips as incoherent floor nothing.
+        let summary = seed(
+            "run-counter-ahead",
+            (9, 6, 4, 2, 900, 5_000),
+            vec!["src/a.rs"],
+            vec![
+                patch("run-counter-ahead", "src/a.rs"),
+                step("run-counter-ahead", "patch src/a.rs", true, None),
+                finished("run-counter-ahead", 3, 1, 1, 100, 500, vec!["src/a.rs"]),
+            ],
+        );
+        shapes.push((
+            stated(&summary),
+            expect((9, 6, 4, 2, 900, 5_000), vec!["src/a.rs"]),
+        ));
+        let summary = seed(
+            "run-counter-no-log",
+            (2, 1, 1, 0, 100, 500),
+            vec!["src/a.rs"],
+            Vec::new(),
+        );
+        shapes.push((
+            stated(&summary),
+            expect((2, 1, 1, 0, 100, 500), vec!["src/a.rs"]),
+        ));
+        let summary = seed(
+            "run-counter-separator",
+            (1, 1, 0, 0, 0, 0),
+            vec![r"src\a.rs"],
+            vec![patch("run-counter-separator", "src/a.rs")],
+        );
+        shapes.push((
+            stated(&summary),
+            expect((1, 1, 0, 0, 0, 0), vec![r"src\a.rs"]),
+        ));
+        let summary = seed(
+            "run-counter-skipped",
+            (1, 0, 0, 0, 0, 0),
+            vec![],
+            vec![
+                step("run-counter-skipped", "banana", true, None),
+                AgentEvent::new(
+                    "run-counter-skipped",
+                    1,
+                    10,
+                    AgentEventKind::PatchApplied {
+                        path: "src/a.rs".to_string(),
+                        bytes_before: 10,
+                        bytes_after: 12,
+                        edit_tier: "invented".to_string(),
+                    },
+                ),
+            ],
+        );
+        assert_eq!(summary.events_skipped, 2);
+        shapes.push((stated(&summary), expect((1, 0, 0, 0, 0, 0), vec![])));
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted)| actual != wanted)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "digest counters lagging a stated source: {lagging:?}"
+        );
+        assert!(
+            died_headline.contains("3 steps"),
+            "headline: {died_headline}"
+        );
+        assert!(
+            died_lines
+                .iter()
+                .any(|line| line == "patches: 2 applied · 1 verifications · 1 judge rejections"),
+            "lines: {died_lines:?}"
+        );
+        assert!(
+            died_lines
+                .iter()
+                .any(|line| line == "files touched (2): src/a.rs, src/b.rs"),
+            "lines: {died_lines:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
