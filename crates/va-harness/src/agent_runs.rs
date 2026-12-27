@@ -2530,6 +2530,52 @@ fn event_transport_budget_trigger_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-535: a context-budget event states a trigger
+/// that could fire, as the downgrade, cost-cap, and
+/// transport-budget events now must (ADR-526,
+/// ADR-529, ADR-534). The one writer (the ADR-138
+/// assertion in `complete`) refuses a candidate only
+/// when the estimated prompt plus the resolved
+/// output cap exceeds the served window the Router
+/// stated for that model — a stated zero window
+/// reads as unknown, never as exceeded — and names
+/// the canonical role and the candidate model it
+/// refused, while its `ContextWindowUnknown` twin
+/// names the same pair for the call sent unchecked,
+/// so a fitting estimate, a zero window, or a blank
+/// or padded role or blank model is a shape no
+/// writer leaves; a crafted log stating a prompt
+/// refused for exceeding a window it fits inside,
+/// for no role and no model, read clean, and the
+/// replay certified a completion never sent that
+/// the assertion would have sent. An estimate one
+/// token over the window, a stated non-canonical
+/// role name, and a padded model id stated verbatim
+/// bind as before; the estimate is not re-derived
+/// from the stated prompt bytes.
+fn event_context_budget_trigger_coherent(event: &AgentEvent) -> bool {
+    fn named(role: &str, model: &str) -> bool {
+        !role.trim().is_empty() && role.trim() == role && !model.trim().is_empty()
+    }
+    match &event.kind {
+        AgentEventKind::ContextBudgetExceeded {
+            role,
+            model,
+            estimated_prompt_tokens,
+            output_cap_tokens,
+            window_tokens,
+            ..
+        } => {
+            named(role, model)
+                && *window_tokens > 0
+                && estimated_prompt_tokens.saturating_add(u64::from(*output_cap_tokens))
+                    > *window_tokens
+        }
+        AgentEventKind::ContextWindowUnknown { role, model, .. } => named(role, model),
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -2591,6 +2637,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-534: never persist a transport retry budget
     // event whose stated trigger could never fire.
     if !event_transport_budget_trigger_coherent(event) {
+        return;
+    }
+    // ADR-535: never persist a context-budget event
+    // whose stated trigger could never fire.
+    if !event_context_budget_trigger_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -2722,6 +2773,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // whose stated trigger could never fire is
             // corrupt the same way, never certified as
             // a structured stop.
+            // ADR-535: a context-budget event whose
+            // stated trigger could never fire is
+            // corrupt the same way, never certified as
+            // a completion refused before sending.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -2735,6 +2790,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_repair_family_coherent(&event)
                     && event_step_role_coherent(&event)
                     && event_transport_budget_trigger_coherent(&event)
+                    && event_context_budget_trigger_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -7008,6 +7064,93 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-transport-budget").unwrap();
         assert_eq!(events.len(), 3);
         assert_eq!(skipped, 6);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_budget_event_must_state_a_trigger_that_could_fire() {
+        // ADR-535: the context-budget twin of
+        // ADR-526/529/534. The downgrade, cost-cap, and
+        // transport-budget triggers now refuse a shape
+        // that could never fire, but the
+        // ContextBudgetExceeded trigger beside them was
+        // judged nowhere, so a crafted log stating a
+        // prompt refused for exceeding a window it fits
+        // inside, or a zero window, for no role and no
+        // model read clean, and the replay certified a
+        // completion never sent that the assertion
+        // would have sent. The one writer (the ADR-138
+        // assertion in `complete`) fires only when the
+        // estimated prompt plus the resolved output cap
+        // exceeds a stated nonzero served window, and
+        // names the canonical role and the candidate
+        // model it refused; its ContextWindowUnknown
+        // twin names the same pair for the call sent
+        // unchecked. An estimate one token over the
+        // window, a stated non-canonical role name, and
+        // a padded model id stated verbatim bind as
+        // before.
+        let root = temp_root("event-context-budget");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-context-budget", 1, 11, kind);
+        let exceeded = |role: &str, model: &str, estimated: u64, cap: u32, window: u64| {
+            event(AgentEventKind::ContextBudgetExceeded {
+                role: role.to_string(),
+                model: model.to_string(),
+                prompt_bytes: 4_000,
+                estimated_prompt_tokens: estimated,
+                output_cap_tokens: cap,
+                window_tokens: window,
+                detail: "not sent; no candidate remains".to_string(),
+            })
+        };
+        let unknown = |role: &str, model: &str| {
+            event(AgentEventKind::ContextWindowUnknown {
+                role: role.to_string(),
+                model: model.to_string(),
+                detail: "no stated served window; sent unchecked".to_string(),
+            })
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: eight shapes no
+        // writer could leave beside five stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            exceeded("", "model-x", 1_000, 8_192, 4_096),
+            exceeded(" code", "model-x", 1_000, 8_192, 4_096),
+            exceeded("code", "", 1_000, 8_192, 4_096),
+            exceeded("code", "model-x", 1_000, 8_192, 0),
+            exceeded("code", "model-x", 1_000, 8_192, 9_192),
+            exceeded("code", "model-x", 100, 100, 100_000),
+            unknown("", "model-x"),
+            unknown("code", " "),
+            exceeded("code", "model-x", 1_001, 8_192, 9_192),
+            exceeded("reviewer", " model-x ", 5_000, 8_192, 4_096),
+            exceeded("debug", "model-y", 10_000, 2_048, 4_096),
+            unknown("code", "model-x"),
+            unknown("reviewer", " model-x "),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-context-budget"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-context-budget").unwrap();
+        assert_eq!(events.len(), 5, "only the stated triggers bind");
+        assert_eq!(skipped, 8, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-context-budget",
+            &exceeded("code", "model-x", 100, 100, 100_000),
+        );
+        append_event(&root, "run-context-budget", &unknown("", "model-x"));
+        let (events, skipped) = read_events(&root, "run-context-budget").unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(skipped, 8);
         let _ = std::fs::remove_dir_all(&root);
     }
 
