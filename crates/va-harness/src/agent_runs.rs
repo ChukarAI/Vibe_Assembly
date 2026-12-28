@@ -5121,6 +5121,52 @@ fn event_model_call_wire_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-597: a repair, switch, refusal, or stop
+/// event states the evidence its writer took, as
+/// a gate-decision event states a decision its
+/// writer made (ADR-540) and a judgment event a
+/// judgment its writer made (ADR-550). The
+/// boundary judged the attempt, trigger, shape,
+/// and naming beside the detail, never the detail
+/// itself, so a crafted log stating a fallback,
+/// repair, extraction, rejection, budget stop,
+/// context refusal, and protocol surrender under
+/// no stated reason or detail read clean, and the
+/// digest counted each beside a replay certifying
+/// evidence no writer took. Every writer stamps
+/// a stated classification, upstream failure, or
+/// exact refusal wording: the repair family its
+/// parse, truncation, empty-action, abort-claim,
+/// or malformed-read classification, the format
+/// budget its last failure, the extraction where
+/// the discarded data sat, the rejection its
+/// denial hint, the fallback the failure or
+/// advance reason that walked the chain, the
+/// transport and context stops the models tried
+/// or refused, and the protocol event the shape
+/// wording. A padded detail stated verbatim
+/// binds as before; the wording beyond stated
+/// is not re-derived here.
+fn event_stated_detail_coherent(event: &AgentEvent) -> bool {
+    let detail = match &event.kind {
+        AgentEventKind::FallbackUsed { reason, .. } => reason,
+        AgentEventKind::JsonRepair { detail, .. }
+        | AgentEventKind::TruncationRecovery { detail, .. }
+        | AgentEventKind::EmptyAction { detail, .. }
+        | AgentEventKind::AbortReprompt { detail, .. }
+        | AgentEventKind::MalformedRead { detail, .. }
+        | AgentEventKind::FormatBudgetExhausted { detail, .. }
+        | AgentEventKind::JsonExtraction { detail, .. }
+        | AgentEventKind::EnvelopeRejected { detail, .. }
+        | AgentEventKind::TransportRetryBudgetExhausted { detail, .. }
+        | AgentEventKind::ContextBudgetExceeded { detail, .. }
+        | AgentEventKind::ContextWindowUnknown { detail, .. }
+        | AgentEventKind::ProtocolTermination { detail, .. } => detail,
+        _ => return true,
+    };
+    !detail.trim().is_empty()
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -5264,6 +5310,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-577: never persist a ModelCall event
     // stating a wire attempt no writer sent.
     if !event_model_call_wire_coherent(event) {
+        return;
+    }
+    // ADR-597: never persist a repair, switch,
+    // refusal, or stop event stating no evidence.
+    if !event_stated_detail_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -5458,6 +5509,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // stating evidence no dead owner proved
             // is corrupt the same way, never counted
             // as a recovery taken.
+            // ADR-597: a repair, switch, refusal, or
+            // stop event stating no evidence is
+            // corrupt the same way, never counted as
+            // evidence its writer took.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -5487,6 +5542,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_connection_refused_wait_coherent(&event)
                     && event_envelope_step_coherent(&event)
                     && event_model_call_wire_coherent(&event)
+                    && event_stated_detail_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -20950,6 +21006,127 @@ mod tests {
             std::fs::read_to_string(run_lock_path(&root)).unwrap(),
             clean
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stated_detail_event_must_state_the_evidence_its_writer_took() {
+        // ADR-597: a repair, switch, refusal, or stop
+        // event states the evidence its writer took.
+        // The boundary judged the attempt, trigger,
+        // shape, and naming beside the detail, never
+        // the detail itself, so a crafted log stating
+        // a fallback, repair, extraction, rejection,
+        // budget stop, context refusal, and protocol
+        // surrender under no stated reason or detail
+        // read clean, and the digest counted each
+        // beside a replay certifying evidence no
+        // writer took. Every writer stamps a stated
+        // classification, upstream failure, or exact
+        // refusal wording; a padded detail stated
+        // verbatim binds as before.
+        let root = temp_root("event-stated-detail");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-detail", 1, 11, kind);
+        let kinds = |detail: &str| {
+            vec![
+                AgentEventKind::FallbackUsed {
+                    role: "code".to_string(),
+                    failed_model: "model-a".to_string(),
+                    reason: detail.to_string(),
+                    next_model: "model-b".to_string(),
+                },
+                AgentEventKind::JsonRepair {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: true,
+                    detail: detail.to_string(),
+                },
+                AgentEventKind::TruncationRecovery {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: true,
+                    detail: detail.to_string(),
+                },
+                AgentEventKind::EmptyAction {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: true,
+                    detail: detail.to_string(),
+                },
+                AgentEventKind::AbortReprompt {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: true,
+                    detail: detail.to_string(),
+                },
+                AgentEventKind::MalformedRead {
+                    role: "code".to_string(),
+                    attempt: 1,
+                    succeeded: true,
+                    detail: detail.to_string(),
+                },
+                AgentEventKind::FormatBudgetExhausted {
+                    role: "code".to_string(),
+                    failures: 3,
+                    detail: detail.to_string(),
+                },
+                AgentEventKind::JsonExtraction {
+                    role: "code".to_string(),
+                    discarded_bytes: 0,
+                    detail: detail.to_string(),
+                },
+                AgentEventKind::EnvelopeRejected {
+                    role: "code".to_string(),
+                    field: "thought".to_string(),
+                    detail: detail.to_string(),
+                },
+                AgentEventKind::TransportRetryBudgetExhausted {
+                    role: "code".to_string(),
+                    budget_ms: 10_000,
+                    spent_ms: 10_000,
+                    detail: detail.to_string(),
+                },
+                AgentEventKind::ContextBudgetExceeded {
+                    role: "code".to_string(),
+                    model: "model-a".to_string(),
+                    prompt_bytes: 400,
+                    estimated_prompt_tokens: 100,
+                    output_cap_tokens: 10,
+                    window_tokens: 50,
+                    detail: detail.to_string(),
+                },
+                AgentEventKind::ContextWindowUnknown {
+                    role: "code".to_string(),
+                    model: "model-a".to_string(),
+                    detail: detail.to_string(),
+                },
+                AgentEventKind::ProtocolTermination {
+                    role: "code".to_string(),
+                    shape: "empty_content".to_string(),
+                    attempt: 1,
+                    detail: detail.to_string(),
+                },
+            ]
+        };
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = kinds(" ")
+            .into_iter()
+            .chain(kinds("stated evidence"))
+            .map(|kind| event(kind).to_json_line())
+            .collect();
+        std::fs::write(events_path(&root, "run-detail"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-detail").unwrap();
+        assert_eq!(events.len(), 13, "only the stated-evidence events bind");
+        assert_eq!(
+            skipped, 13,
+            "the blank-evidence shapes are skipped and counted"
+        );
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-detail", &event(kinds("").remove(0)));
+        let (events, skipped) = read_events(&root, "run-detail").unwrap();
+        assert_eq!(events.len(), 13);
+        assert_eq!(skipped, 13);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
