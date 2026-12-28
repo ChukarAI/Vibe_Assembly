@@ -515,8 +515,8 @@ fn validate_plan_shape(plan: &PlanRecord) -> Result<(), String> {
     // ending than its failed step, or a blank error,
     // kind, or summary, validated clean and plan status
     // and result certified two endings at once. The
-    // error kind's vocabulary is not judged beyond its
-    // stated shape, and caller-attested file paths state
+    // error kind's vocabulary is judged at ADR-573
+    // below, and caller-attested file paths state
     // facts no boundary here re-derives.
     if plan.error.as_deref().is_some_and(|e| e.trim().is_empty()) {
         return Err("plan error is blank; a stated error names the failure".to_string());
@@ -573,6 +573,87 @@ fn validate_plan_shape(plan: &PlanRecord) -> Result<(), String> {
                     plan.error, plan.error_kind, step.id, step.error, step.error_kind
                 ));
             }
+        }
+    }
+    // ADR-573: the failed step states an error kind
+    // its writer stamped, the vocabulary ADR-568 and
+    // ADR-571 named as their residual. The plan
+    // judged a stated kind's shape and that plan and
+    // step state one ending, never the kind itself:
+    // a crafted failed plan stating an invented
+    // kind, a model kind beside no run, a
+    // pre-record refusal kind beside a run, a caller
+    // kind beside another summary, and a model kind
+    // beside a caller summary validated clean, and
+    // plan status certified an ending no writer
+    // stamped. The writer shape: a model step stamps
+    // its run result's kind beside that run (the
+    // record kinds ADR-571 judges, the structured
+    // refusal codes included), a step refused before
+    // its record existed stamps the refusal code
+    // beside no run (the sub-request states no run
+    // id, so the invalid/duplicate-id codes never
+    // ride a step), and a caller failure stamps
+    // caller_step_failed beside its summary as both
+    // error and outcome, keeping a failed attempt's
+    // run or none. Only that caller failure, beside
+    // an omitted summary, states a kind with no
+    // error; an absent kind binds as before (the
+    // plain refusal, stagnation, an old record).
+    for step in plan
+        .steps
+        .iter()
+        .filter(|step| step.status == PlanStepStatus::Failed)
+    {
+        let kind = step.error_kind.as_deref();
+        let caller = kind == Some("caller_step_failed");
+        let model_kind = matches!(
+            kind,
+            Some(
+                "error"
+                    | "cancelled"
+                    | "cost_cap_exceeded"
+                    | "deadline_exceeded"
+                    | "scope_denied"
+                    | "role_external"
+                    | "router_unreachable"
+                    | "unknown_model"
+                    | "local_unavailable"
+                    | "invalid_router_endpoint"
+                    | "invalid_models_timeout"
+            )
+        );
+        let pre_record_kind = matches!(
+            kind,
+            Some(
+                "empty_task"
+                    | "invalid_role_file"
+                    | "unknown_role"
+                    | "role_without_model"
+                    | "invalid_limit"
+                    | "depth_exceeded"
+                    | "invalid_configuration"
+                    | "workspace_busy"
+                    | "run_record_unreadable"
+            )
+        );
+        let binds = match kind {
+            None => step.outcome_summary.is_none(),
+            Some(_) if caller => step.error == step.outcome_summary,
+            Some(_) if model_kind => {
+                step.run_id.is_some() && step.error.is_some() && step.outcome_summary.is_none()
+            }
+            Some(_) if pre_record_kind => {
+                step.run_id.is_none() && step.error.is_some() && step.outcome_summary.is_none()
+            }
+            Some(_) => false,
+        };
+        if !binds {
+            return Err(format!(
+                "step `{}` error_kind states {:?} beside run_id {:?}, error {:?}, and outcome_summary {:?}; \
+                 a stated error kind is the one its writer stamps; refusing",
+                step.id, step.error_kind, step.run_id, step.error, step.outcome_summary
+            ));
         }
     }
     let count = |wanted: PlanStepStatus| {
@@ -3173,7 +3254,7 @@ mod tests {
                     task: "do it".to_string(),
                     mode: None,
                     status: PlanStepStatus::Failed,
-                    run_id: None,
+                    run_id: Some("run-ending".to_string()),
                     cost_micros: 0,
                     files_touched: vec!["a.rs".to_string()],
                     error: Some("boom".to_string()),
@@ -3266,6 +3347,7 @@ mod tests {
         plan.steps[0].status = PlanStepStatus::NeedsCaller;
         plan.steps[0].error = None;
         plan.steps[0].error_kind = None;
+        plan.steps[0].run_id = None;
         plan.steps[0].files_touched = Vec::new();
         plan.files_touched = Vec::new();
         save_plan(&root, &plan).unwrap();
@@ -3278,5 +3360,174 @@ mod tests {
         let err = submit_plan_step_outcome(&root, &plan.plan_id, outcome).unwrap_err();
         assert_eq!(err.code, "invalid_outcome");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn plan_step_must_state_an_error_kind_its_writer_stamped() {
+        // ADR-573: the plan-step kind vocabulary
+        // ADR-568 and ADR-571 named as their residual.
+        // The plan judged a stated kind's shape and
+        // that plan and step state one ending, never
+        // the kind itself: a crafted failed plan
+        // stating an invented kind, a model kind
+        // beside no run, a pre-record refusal kind
+        // beside a run, a caller kind beside another
+        // summary, and a model kind beside a caller
+        // summary validated clean, and plan status
+        // certified an ending no writer stamped. The
+        // writer shape: a model step stamps its run
+        // result's kind beside that run (the record
+        // kinds ADR-571 judges), a step refused
+        // before its record existed stamps the
+        // refusal code beside no run, and a caller
+        // failure stamps caller_step_failed beside
+        // its summary as both error and outcome.
+        fn failed_plan(kind: Option<&str>, run_id: Option<&str>) -> PlanRecord {
+            PlanRecord {
+                plan_id: "plan-kind".to_string(),
+                status: PlanStatus::Failed,
+                steps: vec![PlanStepRecord {
+                    id: "step-1".to_string(),
+                    role: "code".to_string(),
+                    task: "do it".to_string(),
+                    mode: None,
+                    status: PlanStepStatus::Failed,
+                    run_id: run_id.map(str::to_string),
+                    cost_micros: 0,
+                    files_touched: Vec::new(),
+                    error: Some("boom".to_string()),
+                    error_kind: kind.map(str::to_string),
+                    outcome_summary: None,
+                }],
+                created_at_ms: 1_000,
+                finished_at_ms: Some(2_000),
+                total_cost_micros: 0,
+                files_touched: Vec::new(),
+                error: Some("boom".to_string()),
+                error_kind: kind.map(str::to_string),
+            }
+        }
+        let mut refused: Vec<PlanRecord> = Vec::new();
+        // An invented kind, beside a run and beside none.
+        refused.push(failed_plan(Some("banana"), Some("run-aaa")));
+        refused.push(failed_plan(Some("banana"), None));
+        refused.push(failed_plan(Some("gate_failed"), Some("run-aaa")));
+        // A model/record kind beside no run: the run
+        // that stamped it would be stated.
+        for kind in [
+            "error",
+            "cancelled",
+            "cost_cap_exceeded",
+            "deadline_exceeded",
+            "scope_denied",
+            "role_external",
+            "router_unreachable",
+            "unknown_model",
+            "local_unavailable",
+            "invalid_router_endpoint",
+            "invalid_models_timeout",
+        ] {
+            refused.push(failed_plan(Some(kind), None));
+        }
+        // A pre-record refusal kind beside a run: the
+        // refusal states no run id.
+        for kind in [
+            "empty_task",
+            "invalid_role_file",
+            "unknown_role",
+            "role_without_model",
+            "invalid_limit",
+            "depth_exceeded",
+            "invalid_configuration",
+            "workspace_busy",
+            "run_record_unreadable",
+        ] {
+            refused.push(failed_plan(Some(kind), Some("run-aaa")));
+        }
+        // A caller kind beside another story than its
+        // summary, and a summary beside no caller kind.
+        let mut plan = failed_plan(Some("caller_step_failed"), None);
+        plan.steps[0].outcome_summary = Some("another story".to_string());
+        refused.push(plan);
+        let mut plan = failed_plan(Some("caller_step_failed"), Some("run-aaa"));
+        plan.steps[0].outcome_summary = None;
+        refused.push(plan);
+        let mut plan = failed_plan(Some("error"), Some("run-aaa"));
+        plan.steps[0].outcome_summary = Some("caller did it".to_string());
+        refused.push(plan);
+        let mut plan = failed_plan(None, Some("run-aaa"));
+        plan.steps[0].outcome_summary = Some("caller did it".to_string());
+        refused.push(plan);
+        // A stated kind beside no error: only the
+        // caller failure that omitted its summary
+        // states a kind alone.
+        let mut plan = failed_plan(Some("workspace_busy"), None);
+        plan.error = None;
+        plan.steps[0].error = None;
+        refused.push(plan);
+        let mut plan = failed_plan(Some("error"), Some("run-aaa"));
+        plan.error = None;
+        plan.steps[0].error = None;
+        refused.push(plan);
+        for (index, plan) in refused.iter().enumerate() {
+            let error = validate_plan_shape(plan).unwrap_err();
+            assert!(
+                error.contains("error_kind"),
+                "seeded plan {index} refused for another reason: {error}"
+            );
+        }
+        // Stated histories bind: every model kind
+        // beside its run, every pre-record code beside
+        // no run, the caller failure with and without
+        // its summary and its kept failed attempt, and
+        // the absent kind (plain refusal, stagnation,
+        // old record) beside either.
+        let mut bound: Vec<PlanRecord> = Vec::new();
+        for kind in [
+            "error",
+            "cancelled",
+            "cost_cap_exceeded",
+            "deadline_exceeded",
+            "scope_denied",
+            "role_external",
+            "router_unreachable",
+            "unknown_model",
+            "local_unavailable",
+            "invalid_router_endpoint",
+            "invalid_models_timeout",
+        ] {
+            bound.push(failed_plan(Some(kind), Some("run-aaa")));
+        }
+        for kind in [
+            "empty_task",
+            "invalid_role_file",
+            "unknown_role",
+            "role_without_model",
+            "invalid_limit",
+            "depth_exceeded",
+            "invalid_configuration",
+            "workspace_busy",
+            "run_record_unreadable",
+        ] {
+            bound.push(failed_plan(Some(kind), None));
+        }
+        for run_id in [None, Some("run-aaa")] {
+            let mut plan = failed_plan(Some("caller_step_failed"), run_id);
+            plan.steps[0].outcome_summary = Some("boom".to_string());
+            bound.push(plan);
+            let mut plan = failed_plan(Some("caller_step_failed"), run_id);
+            plan.error = None;
+            plan.steps[0].error = None;
+            bound.push(plan);
+        }
+        bound.push(failed_plan(None, Some("run-aaa")));
+        bound.push(failed_plan(None, None));
+        for (index, plan) in bound.iter().enumerate() {
+            assert!(
+                validate_plan_shape(plan).is_ok(),
+                "stated plan {index} refused: {:?}",
+                validate_plan_shape(plan)
+            );
+        }
     }
 }
