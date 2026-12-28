@@ -1111,6 +1111,29 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
             record.current_step, record.steps
         ));
     }
+    // ADR-594: the record states steps its segments
+    // ran, as an engine event states the step its
+    // writer stamped (ADR-593). A segment runs at
+    // most the remaining steps under the bounded
+    // 1..=1000 cap, or one step when a lowered cap
+    // already sits behind the base count, and each
+    // resume states its count before the segment
+    // runs, so the count states at most 1000 steps
+    // plus one per resume; a crafted record stating
+    // 99999 steps beside no resume validated clean
+    // and list, status, and the digest certified a
+    // run no segments ran. The cap itself and a
+    // lowered cap's one step per resume bind as
+    // before; the terminal and receipt logical
+    // step state no resume count beside them and
+    // stay stated.
+    if u64::from(record.steps) > 1000 + u64::from(record.resumes) {
+        return Err(format!(
+            "run record steps is {} beside {} resume(s); \
+             a run states at most 1000 steps plus one per resume; refusing",
+            record.steps, record.resumes
+        ));
+    }
     if let Some(action) = &record.current_action {
         // ADR-588: the record states a current action
         // its step finished, as a step event states a
@@ -9073,6 +9096,70 @@ mod tests {
         r.steps = 1;
         r.files_touched = vec!["src/a.rs".to_string()];
         assert!(validate_record_shape(&r).is_ok());
+    }
+
+    #[test]
+    fn run_record_must_state_steps_its_segments_ran() {
+        // ADR-594: the record twin of the engine
+        // envelope step ADR-593 judges. A segment
+        // runs at most the remaining steps under the
+        // bounded 1..=1000 cap, or one step when a
+        // lowered cap already sits behind the base
+        // count, and each resume states its count
+        // before the segment runs, so a record
+        // states at most 1000 steps plus one per
+        // resume; the validator bound the current
+        // step and checkpoints by the step count,
+        // never the count itself, so a crafted record
+        // stating 99999 steps beside no resume
+        // validated clean and list, status, and the
+        // digest certified a run no segments ran,
+        // and a resume seeded its step cap from the
+        // invented count. The cap itself, a lowered
+        // cap's one step per resume, and a chat
+        // record's one step bind as before; the
+        // terminal and receipt logical step state no
+        // resume count beside them and stay stated,
+        // and a crafted log flooring the seed past
+        // the bound refuses at the resume save
+        // instead of restamping the invented count.
+        let record = |steps: u32, resumes: u32| {
+            let mut r = RunRecord::new("run-steps-bound", "task", "code");
+            r.steps = steps;
+            r.resumes = resumes;
+            r
+        };
+        let impossible = [
+            record(1001, 0),
+            record(1002, 1),
+            record(2000, 5),
+            record(99999, 0),
+        ];
+        let refused = impossible
+            .iter()
+            .filter(|r| {
+                validate_record_shape(r)
+                    .err()
+                    .is_some_and(|error| error.contains("steps"))
+            })
+            .count();
+        assert_eq!(
+            refused,
+            impossible.len(),
+            "every impossible step count refuses naming it: {refused} of {}",
+            impossible.len()
+        );
+        for r in &impossible {
+            let root = temp_root("record-steps-bound");
+            assert!(save_record(&root, r).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        for (steps, resumes) in [(0, 0), (3, 0), (1000, 0), (1001, 1), (1005, 5)] {
+            assert!(
+                validate_record_shape(&record(steps, resumes)).is_ok(),
+                "steps {steps} beside {resumes} resumes binds"
+            );
+        }
     }
 
     #[test]
