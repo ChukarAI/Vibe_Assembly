@@ -3704,8 +3704,15 @@ fn event_plan_step_coherent(event: &AgentEvent) -> bool {
                 "failed" => *steps_done <= 49,
                 _ => false,
             };
+            // ADR-598: the finished plan states the
+            // confined workspace-relative files its
+            // writer recorded (ADR-590/591), never an
+            // escaped write beside the boundary
+            // check_write refuses.
             count
-                && files_touched.iter().all(|file| !file.trim().is_empty())
+                && files_touched
+                    .iter()
+                    .all(|file| crate::stated_write_path_binds(file))
                 && files_touched
                     .iter()
                     .enumerate()
@@ -21127,6 +21134,75 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-detail").unwrap();
         assert_eq!(events.len(), 13);
         assert_eq!(skipped, 13);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_finished_event_must_state_files_inside_the_workspace() {
+        // ADR-598: a plan finish states the files
+        // its writer recorded, as a terminal event
+        // states the files its writer wrote
+        // (ADR-590) and a plan record states its
+        // steps' files (ADR-591). The plan-event
+        // boundary judged the finish status, done
+        // count, and files stated once each, never
+        // the files themselves, so a crafted log
+        // stating a plan finished beside
+        // ../outside.rs and /etc/passwd read clean,
+        // and the replay certified a plan touching
+        // files outside the boundary check_write
+        // refuses. The writers stamp the plan
+        // record's deduplicated touched files, each
+        // a confined workspace-relative path. A
+        // ./-prefixed, separator-variant, padded, or
+        // secret-named path binds as before.
+        let root = temp_root("event-plan-files");
+        let finished = |file: &str| {
+            AgentEvent::new(
+                "run-plan-files",
+                2,
+                11,
+                AgentEventKind::PlanFinished {
+                    status: "done".to_string(),
+                    steps_done: 2,
+                    cost_micros: 10,
+                    files_touched: vec![file.to_string()],
+                },
+            )
+        };
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            "../outside.rs",
+            "/etc/passwd",
+            "src/../../outside.rs",
+            "C:file.rs",
+            "file.rs:stream",
+            "..\\outside.rs",
+            ".",
+            "src/..",
+            "src/lib.rs",
+            "./src/lib.rs",
+            " src/lib.rs ",
+            ".env",
+            "src\\lib.rs",
+        ]
+        .iter()
+        .map(|file| finished(file).to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-plan-files"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-plan-files").unwrap();
+        assert_eq!(events.len(), 5, "only the confined files bind");
+        assert_eq!(skipped, 8, "the escaped files are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-plan-files", &finished("../outside.rs"));
+        let (events, skipped) = read_events(&root, "run-plan-files").unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(skipped, 8);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
