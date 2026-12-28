@@ -5137,7 +5137,18 @@ fn event_usage_of(events: &[AgentEvent]) -> BTreeMap<String, RolePromptUsage> {
 /// under either separator is stated once in its first
 /// stated form, and events the loader skips as
 /// incoherent never reach this slice, so they floor
-/// nothing.
+/// nothing. ADR-561: the cost also floors at the
+/// disjoint per-role sum the honesty derivation
+/// states beside it (record spend floored at each
+/// Completion receipt's role total): the planner
+/// accumulates each priced completion into exactly
+/// one role entry beside the run total, seeds both
+/// from the base record on resume, and merges
+/// parallel children by per-role deltas, so the
+/// floored role spends are disjoint floors and
+/// their sum floors the run cost and, through the
+/// counters, the measured sum, exactly as ADR-560
+/// floors the resume seed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlooredRunCounters {
     pub steps: u32,
@@ -5149,6 +5160,21 @@ pub struct FlooredRunCounters {
     pub files_touched: Vec<String>,
 }
 
+/// ADR-561: the sum of the floored per-role spends
+/// (record spend raised at each receipt's role
+/// total), a floor on the run cost since the roles
+/// are disjoint.
+fn floored_role_sum(record: &RunRecord, receipt_role_spend: &BTreeMap<String, u64>) -> u64 {
+    let mut floored = record.cost_by_role.clone();
+    for (role, floor) in receipt_role_spend {
+        let stated = floored.entry(role.clone()).or_default();
+        *stated = (*stated).max(*floor);
+    }
+    floored
+        .values()
+        .fold(0u64, |sum, spent| sum.saturating_add(*spent))
+}
+
 fn counter_floors(record: &RunRecord, events: &[AgentEvent]) -> FlooredRunCounters {
     let mut event_steps = 0u32;
     let mut event_patches = 0u32;
@@ -5158,6 +5184,7 @@ fn counter_floors(record: &RunRecord, events: &[AgentEvent]) -> FlooredRunCounte
     let mut terminal_patches = 0u32;
     let mut terminal_verifications = 0u32;
     let mut cost_floor: u64 = 0;
+    let mut receipt_role_spend: BTreeMap<String, u64> = BTreeMap::new();
     let mut terminal_duration_floor: u64 = 0;
     let mut event_files: Vec<String> = Vec::new();
     for event in events {
@@ -5176,9 +5203,14 @@ fn counter_floors(record: &RunRecord, events: &[AgentEvent]) -> FlooredRunCounte
                 event_verifications = event_verifications.saturating_add(1);
             }
             AgentEventKind::Completion {
-                total_cost_micros, ..
+                role,
+                total_cost_micros,
+                role_total_cost_micros,
+                ..
             } => {
                 cost_floor = cost_floor.max(*total_cost_micros);
+                let floor = receipt_role_spend.entry(role.clone()).or_default();
+                *floor = (*floor).max(*role_total_cost_micros);
             }
             AgentEventKind::RunFinished {
                 steps,
@@ -5227,7 +5259,10 @@ fn counter_floors(record: &RunRecord, events: &[AgentEvent]) -> FlooredRunCounte
             .max(event_verifications)
             .max(terminal_verifications),
         judge_rejections: record.judge_rejections.max(event_judge_rejections),
-        cost_micros: record.cost_micros.max(cost_floor),
+        cost_micros: record
+            .cost_micros
+            .max(cost_floor)
+            .max(floored_role_sum(record, &receipt_role_spend)),
         duration_ms: record.duration_ms.max(terminal_duration_floor),
         files_touched,
     }
@@ -9146,6 +9181,184 @@ mod tests {
         assert!(
             lagging.is_empty(),
             "unreceipted/cost honesty lagging a stated source: {lagging:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_cost_must_not_lag_the_disjoint_role_sum() {
+        // ADR-561: the surface twin of ADR-560. Resume
+        // floors its seed at the disjoint per-role sum,
+        // but the digest, status, and list still floored
+        // their cost at the highest stated total alone,
+        // so a log whose Completion receipts state two
+        // roles at 100 each beside totals stating 100
+        // certified cost 100 beside its own floored
+        // cost_by_role summing to 200. Per-role spend is
+        // disjoint by writer construction: the planner
+        // accumulates each priced completion into exactly
+        // one role entry beside the run total, seeds both
+        // from the base record on resume, and merges
+        // parallel children by their per-role deltas, so
+        // every floored role spend is a floor on that
+        // role and their sum floors the run cost and the
+        // measured sum. The floor raises, never lowers:
+        // an honest run and a record ahead of its log
+        // read exactly as before, and a measured sum
+        // raised past the record's stated measured field
+        // with no unpriced count stated reads partial,
+        // never measured.
+        let root = temp_root("summary-role-sum-floor");
+        let priced = |run_id: &str, role: &str, role_total: u64, total: u64| {
+            AgentEvent::new(
+                run_id,
+                1,
+                11,
+                AgentEventKind::Completion {
+                    role: role.to_string(),
+                    model: "coder:free".to_string(),
+                    cost_micros: role_total,
+                    total_cost_micros: total,
+                    role_total_cost_micros: role_total,
+                },
+            )
+        };
+        // Seed one record beside its log: cost fields,
+        // per-role spend, and events.
+        let seed = |run_id: &str,
+                    fields: (CostState, Option<u64>, Option<u64>, u64),
+                    cost_by_role: &[(&str, u64)],
+                    events: Vec<AgentEvent>| {
+            let mut record = RunRecord::new(run_id, "task", "code");
+            record.status = RunStatus::Ok;
+            record.finished_at_ms = Some(record.started_at_ms);
+            record.cost_state = fields.0;
+            record.measured_cost_micros = fields.1;
+            record.unknown_cost_calls = fields.2;
+            record.cost_micros = fields.3;
+            record.cost_by_role = cost_by_role
+                .iter()
+                .map(|(role, spent)| (role.to_string(), *spent))
+                .collect();
+            record.usage_by_role = Some(
+                cost_by_role
+                    .iter()
+                    .map(|(role, _)| {
+                        (
+                            role.to_string(),
+                            RolePromptUsage {
+                                calls: 1,
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            );
+            save_record(&root, &record).unwrap();
+            std::fs::create_dir_all(runs_dir(&root)).unwrap();
+            let lines: Vec<String> = events.iter().map(|event| event.to_json_line()).collect();
+            std::fs::write(
+                events_path(&root, run_id),
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    lines.join("\n") + "\n"
+                },
+            )
+            .unwrap();
+            let summary = summarize_run(&root, run_id).unwrap();
+            let (counters, honesty) = floored_run_state(&root, &record);
+            (summary, counters, honesty)
+        };
+        type CostShape = (u64, CostState, Option<u64>, Option<u64>, u64);
+        let stated = |summary: &RunSummary,
+                      counters: &FlooredRunCounters,
+                      honesty: &FlooredRunHonesty|
+         -> CostShape {
+            (
+                summary.cost_micros.max(counters.cost_micros),
+                summary.cost_state,
+                summary.measured_cost_micros,
+                summary.unknown_cost_calls,
+                honesty.cost_by_role.values().sum(),
+            )
+        };
+        let mut shapes: Vec<(CostShape, CostShape)> = Vec::new();
+        // Disjoint receipts ahead of every stated total:
+        // two roles at 100 beside totals stating 100.
+        let (summary, counters, honesty) = seed(
+            "run-role-sum-receipts",
+            (CostState::Measured, Some(100), Some(0), 100),
+            &[("boss", 50), ("code", 50)],
+            vec![
+                priced("run-role-sum-receipts", "boss", 100, 100),
+                priced("run-role-sum-receipts", "code", 100, 100),
+            ],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (200, CostState::Measured, Some(200), Some(0), 200),
+        ));
+        // One role stated by the record, the other by a
+        // receipt: the floored map sums past the total.
+        let (summary, counters, honesty) = seed(
+            "run-role-sum-mixed",
+            (CostState::Measured, Some(100), Some(0), 100),
+            &[("boss", 100)],
+            vec![priced("run-role-sum-mixed", "code", 100, 100)],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (200, CostState::Measured, Some(200), Some(0), 200),
+        ));
+        // No unpriced count stated: the raised measured
+        // sum reads partial, never measured.
+        let (summary, counters, honesty) = seed(
+            "run-role-sum-partial",
+            (CostState::Partial, Some(100), None, 100),
+            &[("boss", 50), ("code", 50)],
+            vec![
+                priced("run-role-sum-partial", "boss", 100, 100),
+                priced("run-role-sum-partial", "code", 100, 100),
+            ],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (200, CostState::Partial, Some(200), None, 200),
+        ));
+        // Survivors bind as before: an honest run whose
+        // totals state the role sum, and a record ahead
+        // of its log.
+        let (summary, counters, honesty) = seed(
+            "run-role-sum-honest",
+            (CostState::Measured, Some(200), Some(0), 200),
+            &[("boss", 100), ("code", 100)],
+            vec![
+                priced("run-role-sum-honest", "boss", 100, 100),
+                priced("run-role-sum-honest", "code", 100, 200),
+            ],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (200, CostState::Measured, Some(200), Some(0), 200),
+        ));
+        let (summary, counters, honesty) = seed(
+            "run-role-sum-ahead",
+            (CostState::Measured, Some(900), Some(0), 900),
+            &[("code", 900)],
+            vec![priced("run-role-sum-ahead", "code", 100, 100)],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (900, CostState::Measured, Some(900), Some(0), 900),
+        ));
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted)| actual != wanted)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "summary cost lagging the disjoint role sum: {lagging:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
