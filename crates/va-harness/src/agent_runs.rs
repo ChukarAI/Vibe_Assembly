@@ -1153,6 +1153,91 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
             ));
         }
     }
+    // ADR-571: the record states an error kind its
+    // ending stamped, the vocabulary ADR-564 and
+    // ADR-565 named as their residual. Finalize
+    // stamps the kind the typed ending proves: the
+    // engine/chat kinds beside an error ending
+    // (`error_kind_for` and the typed budget, scope,
+    // and cancellation kinds), no kind beside
+    // stagnation, `cancelled` beside a cancellation
+    // (cancel-finalize included), the unreachable
+    // kind beside an unreachable Router, and the
+    // structured refusal codes beside a refusal,
+    // each beside the stop that ending proves; a
+    // crafted stagnation record stating a cost-cap
+    // kind, or an error record stating an invented
+    // kind beside a scope stop, validated clean and
+    // status certified two endings at once. An
+    // absent kind binds as before: old records and
+    // the plain refusal state none, and a stated
+    // kind beside no stop is the pre-ADR-061 shape
+    // the derivation reads. A plan step's kind is
+    // not judged here: pre-record refusal codes ride
+    // it beside the model kinds.
+    if let Some(kind) = record.error_kind.as_deref() {
+        let kind_binds_status = match record.status {
+            RunStatus::Stagnation => false,
+            RunStatus::Cancelled => kind == "cancelled",
+            RunStatus::RouterUnreachable => kind == "router_unreachable",
+            RunStatus::Error => matches!(
+                kind,
+                "cancelled"
+                    | "cost_cap_exceeded"
+                    | "deadline_exceeded"
+                    | "scope_denied"
+                    | "role_external"
+                    | "error"
+            ),
+            RunStatus::Refused => matches!(
+                kind,
+                "invalid_router_endpoint"
+                    | "invalid_models_timeout"
+                    | "unknown_model"
+                    | "local_unavailable"
+            ),
+            // A running or ok record states no kind;
+            // the terminal-fields check above refuses
+            // it before this point.
+            RunStatus::Running | RunStatus::Ok | RunStatus::Interrupted => false,
+        };
+        let kind_binds_stop = match (kind, record.stop_reason) {
+            (_, None) => true,
+            ("cancelled", Some(stop)) => stop == StopReason::Cancelled,
+            ("cost_cap_exceeded", Some(stop)) => {
+                stop == StopReason::BudgetExhausted && record.budget_kind == Some(BudgetKind::Cost)
+            }
+            ("deadline_exceeded", Some(stop)) => {
+                stop == StopReason::BudgetExhausted
+                    && record.budget_kind == Some(BudgetKind::Deadline)
+            }
+            ("scope_denied", Some(stop)) => stop == StopReason::ScopeDenied,
+            ("role_external", Some(stop)) => stop == StopReason::Other,
+            ("error", Some(stop)) => {
+                !matches!(
+                    stop,
+                    StopReason::Complete | StopReason::Cancelled | StopReason::ScopeDenied
+                ) && (stop != StopReason::BudgetExhausted
+                    || record.budget_kind == Some(BudgetKind::Steps))
+            }
+            ("router_unreachable" | "local_unavailable", Some(stop)) => {
+                stop == StopReason::UpstreamUnavailable
+            }
+            (
+                "invalid_router_endpoint" | "invalid_models_timeout" | "unknown_model",
+                Some(stop),
+            ) => stop == StopReason::Other,
+            _ => false,
+        };
+        if !kind_binds_status || !kind_binds_stop {
+            return Err(format!(
+                "run record error_kind states `{kind}` beside status `{}` and stop_reason {:?}; \
+                 a stated error kind is the one its ending stamps; refusing",
+                record.status.as_str(),
+                record.stop_reason
+            ));
+        }
+    }
     // ADR-513: the cost trio must agree the way the
     // writer's combined-cost rule leaves it (ADR-143),
     // as slice receipts already must (ADR-305): measured
@@ -8329,6 +8414,174 @@ mod tests {
                 record.status.as_str(),
                 record.stop_reason,
                 record.failure_category
+            );
+        }
+    }
+
+    #[test]
+    fn run_record_must_state_an_error_kind_its_ending_stamped() {
+        // ADR-571: the error-kind vocabulary ADR-564
+        // and ADR-565 named as their residual. The
+        // record judged a stated kind's shape, never
+        // the ending it names: a crafted stagnation
+        // record stating a cost-cap kind, a cancelled
+        // record stating a deadline kind, and an
+        // error record stating an invented kind
+        // beside a scope stop validated clean, and
+        // status certified two endings at once. The
+        // writer shape: finalize stamps the kind the
+        // typed ending proves (the engine/chat kinds
+        // beside an error, no kind beside stagnation,
+        // `cancelled` beside a cancellation,
+        // `router_unreachable` beside an unreachable
+        // Router, and the structured refusal codes
+        // beside a refusal), each beside the stop it
+        // proves; cancel-finalize and old records may
+        // state no kind.
+        let terminal = |status: RunStatus| {
+            let mut r = RunRecord::new("run-kind-shape", "task", "code");
+            r.status = status;
+            r.finished_at_ms = Some(r.created_at_ms);
+            r.error = Some("ended".to_string());
+            r
+        };
+        let mut cases: Vec<RunRecord> = Vec::new();
+        for (status, kind) in [
+            (RunStatus::Stagnation, "cost_cap_exceeded"),
+            (RunStatus::Stagnation, "error"),
+            (RunStatus::Cancelled, "deadline_exceeded"),
+            (RunStatus::Cancelled, "error"),
+            (RunStatus::RouterUnreachable, "error"),
+            (RunStatus::RouterUnreachable, "cancelled"),
+            (RunStatus::Error, "banana"),
+            (RunStatus::Error, "gate_failed"),
+            (RunStatus::Error, "router_unreachable"),
+            (RunStatus::Error, "unknown_model"),
+            (RunStatus::Error, "caller_step_failed"),
+            (RunStatus::Refused, "error"),
+            (RunStatus::Refused, "cancelled"),
+            (RunStatus::Refused, "banana"),
+        ] {
+            let mut r = terminal(status);
+            r.error_kind = Some(kind.to_string());
+            cases.push(r);
+        }
+        for (kind, stop, budget) in [
+            ("cost_cap_exceeded", StopReason::ScopeDenied, None),
+            (
+                "cost_cap_exceeded",
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Deadline),
+            ),
+            (
+                "deadline_exceeded",
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Steps),
+            ),
+            ("scope_denied", StopReason::Other, None),
+            ("cancelled", StopReason::Other, None),
+            ("role_external", StopReason::ScopeDenied, None),
+            ("error", StopReason::Cancelled, None),
+            ("error", StopReason::ScopeDenied, None),
+            ("error", StopReason::BudgetExhausted, Some(BudgetKind::Cost)),
+        ] {
+            let mut r = terminal(RunStatus::Error);
+            r.error_kind = Some(kind.to_string());
+            r.stop_reason = Some(stop);
+            r.budget_kind = budget;
+            cases.push(r);
+        }
+        for (kind, stop) in [
+            ("unknown_model", StopReason::UpstreamUnavailable),
+            ("local_unavailable", StopReason::Other),
+            ("invalid_router_endpoint", StopReason::UpstreamUnavailable),
+        ] {
+            let mut r = terminal(RunStatus::Refused);
+            r.error_kind = Some(kind.to_string());
+            r.stop_reason = Some(stop);
+            cases.push(r);
+        }
+        for record in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(
+                error.contains("error_kind"),
+                "error `{error}` must name error_kind (status {} kind {:?} stop {:?})",
+                record.status.as_str(),
+                record.error_kind,
+                record.stop_reason
+            );
+            let root = temp_root("record-kind-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: every kind/stop pair the writer
+        // stamps, and the absent kind old records and
+        // cancel-finalize state.
+        let mut survivors: Vec<RunRecord> = Vec::new();
+        for status in [
+            RunStatus::Error,
+            RunStatus::Stagnation,
+            RunStatus::Cancelled,
+            RunStatus::RouterUnreachable,
+            RunStatus::Refused,
+        ] {
+            survivors.push(terminal(status));
+        }
+        for (kind, stop, budget) in [
+            (
+                "cost_cap_exceeded",
+                Some(StopReason::BudgetExhausted),
+                Some(BudgetKind::Cost),
+            ),
+            (
+                "deadline_exceeded",
+                Some(StopReason::BudgetExhausted),
+                Some(BudgetKind::Deadline),
+            ),
+            ("scope_denied", Some(StopReason::ScopeDenied), None),
+            ("cancelled", Some(StopReason::Cancelled), None),
+            ("role_external", Some(StopReason::Other), None),
+            ("error", Some(StopReason::VerificationFailed), None),
+            ("error", Some(StopReason::UpstreamUnavailable), None),
+            (
+                "error",
+                Some(StopReason::BudgetExhausted),
+                Some(BudgetKind::Steps),
+            ),
+            ("error", None, None),
+            ("cost_cap_exceeded", None, None),
+        ] {
+            let mut r = terminal(RunStatus::Error);
+            r.error_kind = Some(kind.to_string());
+            r.stop_reason = stop;
+            r.budget_kind = budget;
+            survivors.push(r);
+        }
+        for (kind, stop) in [
+            ("invalid_router_endpoint", StopReason::Other),
+            ("invalid_models_timeout", StopReason::Other),
+            ("unknown_model", StopReason::Other),
+            ("local_unavailable", StopReason::UpstreamUnavailable),
+        ] {
+            let mut r = terminal(RunStatus::Refused);
+            r.error_kind = Some(kind.to_string());
+            r.stop_reason = Some(stop);
+            survivors.push(r);
+        }
+        let mut r = terminal(RunStatus::Cancelled);
+        r.error_kind = Some("cancelled".to_string());
+        survivors.push(r);
+        let mut r = terminal(RunStatus::RouterUnreachable);
+        r.error_kind = Some("router_unreachable".to_string());
+        r.stop_reason = Some(StopReason::UpstreamUnavailable);
+        survivors.push(r);
+        for record in &survivors {
+            assert!(
+                validate_record_shape(record).is_ok(),
+                "status {} kind {:?} stop {:?} must bind",
+                record.status.as_str(),
+                record.error_kind,
+                record.stop_reason
             );
         }
     }

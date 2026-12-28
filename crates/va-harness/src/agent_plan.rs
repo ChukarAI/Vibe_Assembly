@@ -2690,7 +2690,7 @@ mod tests {
                 record.finished_at_ms = Some(record.started_at_ms);
                 if status == RunStatus::Error {
                     record.error = Some("boom".to_string());
-                    record.error_kind = Some("gate_failed".to_string());
+                    record.error_kind = Some("error".to_string());
                 }
                 save_record(&root, &record).unwrap();
             }
@@ -2819,7 +2819,7 @@ mod tests {
         let failed_record = Spec {
             status: "error",
             error: Some("boom"),
-            kind: Some("gate_failed"),
+            kind: Some("error"),
             ..ok_record.clone()
         };
         let base = serde_json::json!({
@@ -2938,10 +2938,10 @@ mod tests {
             v["status"] = "failed".into();
             v["finished_at_ms"] = 2000.into();
             v["error"] = "boom".into();
-            v["error_kind"] = "gate_failed".into();
+            v["error_kind"] = "error".into();
             v["steps"][0]["status"] = "failed".into();
             v["steps"][0]["error"] = "boom".into();
-            v["steps"][0]["error_kind"] = "gate_failed".into();
+            v["steps"][0]["error_kind"] = "error".into();
         });
         case(
             Box::new(move |v| failed_plan(v)),
@@ -2953,10 +2953,10 @@ mod tests {
                 v["status"] = "failed".into();
                 v["finished_at_ms"] = 2000.into();
                 v["error"] = "boom".into();
-                v["error_kind"] = "gate_failed".into();
+                v["error_kind"] = "error".into();
                 v["steps"][0]["status"] = "failed".into();
                 v["steps"][0]["error"] = "boom".into();
-                v["steps"][0]["error_kind"] = "gate_failed".into();
+                v["steps"][0]["error_kind"] = "error".into();
             }),
             Some(Spec {
                 error: Some("another boom"),
@@ -2969,13 +2969,13 @@ mod tests {
                 v["status"] = "failed".into();
                 v["finished_at_ms"] = 2000.into();
                 v["error"] = "boom".into();
-                v["error_kind"] = "gate_failed".into();
+                v["error_kind"] = "error".into();
                 v["steps"][0]["status"] = "failed".into();
                 v["steps"][0]["error"] = "boom".into();
-                v["steps"][0]["error_kind"] = "gate_failed".into();
+                v["steps"][0]["error_kind"] = "error".into();
             }),
             Some(Spec {
-                kind: Some("other_kind"),
+                kind: Some("scope_denied"),
                 ..failed_record.clone()
             }),
             "error_kind",
@@ -3062,10 +3062,10 @@ mod tests {
                 v["status"] = "failed".into();
                 v["finished_at_ms"] = 2000.into();
                 v["error"] = "boom".into();
-                v["error_kind"] = "gate_failed".into();
+                v["error_kind"] = "error".into();
                 v["steps"][0]["status"] = "failed".into();
                 v["steps"][0]["error"] = "boom".into();
-                v["steps"][0]["error_kind"] = "gate_failed".into();
+                v["steps"][0]["error_kind"] = "error".into();
             }),
             Some(failed_record.clone()),
         );
@@ -3177,7 +3177,7 @@ mod tests {
                     cost_micros: 0,
                     files_touched: vec!["a.rs".to_string()],
                     error: Some("boom".to_string()),
-                    error_kind: Some("gate_failed".to_string()),
+                    error_kind: Some("error".to_string()),
                     outcome_summary: None,
                 }],
                 created_at_ms: 1_000,
@@ -3185,7 +3185,7 @@ mod tests {
                 total_cost_micros: 0,
                 files_touched: vec!["a.rs".to_string()],
                 error: Some("boom".to_string()),
-                error_kind: Some("gate_failed".to_string()),
+                error_kind: Some("error".to_string()),
             }
         }
         let mut refused: Vec<PlanRecord> = Vec::new();
@@ -3205,8 +3205,8 @@ mod tests {
         plan.steps[0].error = Some("  ".to_string());
         refused.push(plan);
         let mut plan = failed_plan();
-        plan.error_kind = Some(" gate_failed".to_string());
-        plan.steps[0].error_kind = Some(" gate_failed".to_string());
+        plan.error_kind = Some(" error".to_string());
+        plan.steps[0].error_kind = Some(" error".to_string());
         refused.push(plan);
         let mut plan = failed_plan();
         plan.steps[0].outcome_summary = Some(" ".to_string());
