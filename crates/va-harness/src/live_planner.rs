@@ -32351,9 +32351,11 @@ mod tests {
     ) {
         use crate::agent_runs::{save_record, RunRecord, RunStatus};
         let mut record = RunRecord::new(run_id, task, "code");
+        // The honest writer shape (ADR-565): a
+        // refusal-exhausted engine ending finalizes
+        // as error.
         record.status = match stop_reason {
             StopReason::Complete => RunStatus::Ok,
-            StopReason::RefusalExhausted => RunStatus::Refused,
             _ => RunStatus::Error,
         };
         record.created_at_ms = finished_at_ms;
@@ -32361,6 +32363,9 @@ mod tests {
         record.last_heartbeat_ms = finished_at_ms;
         record.finished_at_ms = Some(finished_at_ms);
         record.stop_reason = Some(stop_reason);
+        if stop_reason == StopReason::BudgetExhausted {
+            record.budget_kind = Some(crate::engine::BudgetKind::Cost);
+        }
         if record.status != RunStatus::Ok {
             record.error = Some("finished with an error".to_string());
         }

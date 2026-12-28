@@ -2597,13 +2597,18 @@ mod tests {
         finished_at_ms: u64,
     ) -> RunRecord {
         let mut record = RunRecord::new(run_id, task, "code");
+        // The honest writer shape (ADR-565): a
+        // refusal-exhausted engine ending finalizes
+        // as error, and a budget stop states its kind.
         record.status = match stop_reason {
             StopReason::Complete => RunStatus::Ok,
             StopReason::Cancelled => RunStatus::Cancelled,
             StopReason::UpstreamUnavailable => RunStatus::RouterUnreachable,
-            StopReason::RefusalExhausted => RunStatus::Refused,
             _ => RunStatus::Error,
         };
+        if stop_reason == StopReason::BudgetExhausted {
+            record.budget_kind = Some(BudgetKind::Cost);
+        }
         record.created_at_ms = finished_at_ms;
         record.started_at_ms = finished_at_ms;
         record.last_heartbeat_ms = finished_at_ms;

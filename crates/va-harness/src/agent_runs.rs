@@ -889,6 +889,146 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
                 .to_string(),
         );
     }
+    // ADR-565: the record states a stop its ending
+    // stamped, as a terminal event already must
+    // (ADR-546). Finalize stamps the stop reason the
+    // typed ending proves, a budget stop always
+    // beside its kind, and the exact failure
+    // category or the category the stop reason
+    // proves; cancel-finalize and pre-ADR-061
+    // records state neither field, and a pre-ADR-157
+    // record states the stop with no category. A
+    // crafted cancelled record stating a
+    // budget-exhausted stop validated clean, and
+    // status derived a raise-the-cap next action
+    // for a run the operator cancelled. The
+    // eval-only slice_coverage category is never
+    // stamped on a record, and the stagnation
+    // categories ride only a stagnation ending; an
+    // error ending stating a cancelled stop binds,
+    // since a chat ask cancelled mid-completion
+    // finalizes as error, and the error kind's
+    // vocabulary stays unjudged beyond its shape
+    // (ADR-564).
+    if record.stop_reason == Some(StopReason::BudgetExhausted) && record.budget_kind.is_none() {
+        return Err(
+            "run record stop_reason is `budget_exhausted` but budget_kind is absent; \
+             a budget stop states which budget fired; refusing"
+                .to_string(),
+        );
+    }
+    if record.failure_category.is_some() && record.stop_reason.is_none() {
+        return Err(format!(
+            "run record failure_category is `{}` but stop_reason is absent; \
+             a stated category rides the stop it classifies; refusing",
+            record
+                .failure_category
+                .map(|category| category.as_str())
+                .unwrap_or("")
+        ));
+    }
+    if record.failure_category == Some(FailureCategory::SliceCoverage) {
+        return Err("run record failure_category is `slice_coverage`; \
+             that category is eval-only and never stamped on a record; refusing"
+            .to_string());
+    }
+    let stated_stop_binds = match record.status {
+        RunStatus::Cancelled => matches!(record.stop_reason, None | Some(StopReason::Cancelled)),
+        RunStatus::Stagnation => matches!(
+            record.stop_reason,
+            None | Some(StopReason::VerificationFailed | StopReason::Other)
+        ),
+        RunStatus::RouterUnreachable => matches!(
+            record.stop_reason,
+            None | Some(StopReason::UpstreamUnavailable)
+        ),
+        RunStatus::Refused => matches!(
+            record.stop_reason,
+            None | Some(StopReason::Other | StopReason::UpstreamUnavailable)
+        ),
+        _ => true,
+    };
+    if !stated_stop_binds {
+        return Err(format!(
+            "run record is `{}` but stop_reason is `{}`; \
+             a stated stop is the one its ending stamps; refusing",
+            record.status.as_str(),
+            record
+                .stop_reason
+                .map(|reason| reason.as_str())
+                .unwrap_or("")
+        ));
+    }
+    let stated_category_binds = match record.status {
+        RunStatus::Cancelled => matches!(
+            record.failure_category,
+            None | Some(FailureCategory::Cancelled)
+        ),
+        RunStatus::Stagnation => matches!(
+            record.failure_category,
+            None | Some(FailureCategory::StagnationIdentical | FailureCategory::GatePressure)
+        ),
+        RunStatus::RouterUnreachable => matches!(
+            record.failure_category,
+            None | Some(FailureCategory::Transport)
+        ),
+        RunStatus::Refused => matches!(
+            record.failure_category,
+            None | Some(FailureCategory::Unclassified | FailureCategory::Transport)
+        ),
+        RunStatus::Error => !matches!(
+            record.failure_category,
+            Some(FailureCategory::StagnationIdentical | FailureCategory::GatePressure)
+        ),
+        _ => true,
+    };
+    if !stated_category_binds {
+        return Err(format!(
+            "run record is `{}` but failure_category is `{}`; \
+             a stated category is the one its ending stamps; refusing",
+            record.status.as_str(),
+            record
+                .failure_category
+                .map(|category| category.as_str())
+                .unwrap_or("")
+        ));
+    }
+    if let (Some(stop_reason), Some(category)) = (record.stop_reason, record.failure_category) {
+        // The exact label refines the category the
+        // stop reason proves only where the terminal
+        // variant proves it: the stagnation shape
+        // beside a verification or plain stagnation
+        // stop, and the completion review beside a
+        // review rejection. Every other stated pair
+        // is the stop reason's own category.
+        let category_binds = match stop_reason {
+            StopReason::VerificationFailed => matches!(
+                category,
+                FailureCategory::GateFailure
+                    | FailureCategory::StagnationIdentical
+                    | FailureCategory::GatePressure
+            ),
+            StopReason::ReviewRejected => matches!(
+                category,
+                FailureCategory::ReviewReject | FailureCategory::CriterionUnmet
+            ),
+            StopReason::Other => matches!(
+                category,
+                FailureCategory::Unclassified
+                    | FailureCategory::StagnationIdentical
+                    | FailureCategory::GatePressure
+            ),
+            _ => FailureCategory::from_stop_reason(stop_reason) == Some(category),
+        };
+        if !category_binds {
+            return Err(format!(
+                "run record failure_category is `{}` beside stop_reason `{}`; \
+                 a stated category is the one its stop proves; refusing",
+                category.as_str(),
+                stop_reason.as_str()
+            ));
+        }
+    }
     // ADR-564: the record states progress and an
     // ending its writer made, as a step or terminal
     // event already must (ADR-549, ADR-546). The sink
@@ -7909,6 +8049,198 @@ mod tests {
         r.steps = 1;
         r.files_touched = vec!["src/a.rs".to_string()];
         assert!(validate_record_shape(&r).is_ok());
+    }
+
+    #[test]
+    fn run_record_must_state_a_stop_its_ending_stamped() {
+        // ADR-565: the record twin of the terminal
+        // event shape ADR-546 judges. A RunCancelled
+        // event stating a budget stop is skipped and
+        // counted, and a RunFinished event stating a
+        // budget stop with no budget kind likewise,
+        // but the record stating the same ending was
+        // judged nowhere beyond the complete/ok pair:
+        // a crafted cancelled record stating a
+        // budget-exhausted stop validated clean, and
+        // status derived a raise-the-cap next action
+        // for a run the operator cancelled, while a
+        // stagnation record stating a transport
+        // category and a refused record stating a
+        // budget category certified endings no writer
+        // stamped. The writer shape: finalize stamps
+        // the stop reason the typed ending proves
+        // (a budget stop always beside its kind) and
+        // the exact failure category, or the category
+        // the stop reason proves where no exact label
+        // exists; cancel-finalize and pre-ADR-061
+        // records state neither, and a pre-ADR-157
+        // record states the stop with no category.
+        // The eval-only slice_coverage category is
+        // never stamped on a record, and the
+        // stagnation categories ride only a stagnation
+        // ending. An error ending stating a cancelled
+        // stop binds as before: a chat ask cancelled
+        // mid-completion finalizes as error.
+        let terminal = |status: RunStatus| {
+            let mut r = RunRecord::new("run-stop-shape", "task", "code");
+            r.status = status;
+            r.finished_at_ms = Some(r.created_at_ms);
+            if status != RunStatus::Ok {
+                r.error = Some("ended".to_string());
+            }
+            r
+        };
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        let mut r = terminal(RunStatus::Error);
+        r.stop_reason = Some(StopReason::BudgetExhausted);
+        cases.push((r, "budget_kind"));
+        let mut r = terminal(RunStatus::Cancelled);
+        r.stop_reason = Some(StopReason::BudgetExhausted);
+        r.budget_kind = Some(BudgetKind::Cost);
+        cases.push((r, "stop_reason"));
+        let mut r = terminal(RunStatus::Cancelled);
+        r.stop_reason = Some(StopReason::Cancelled);
+        r.failure_category = Some(FailureCategory::Transport);
+        cases.push((r, "failure_category"));
+        let mut r = terminal(RunStatus::Cancelled);
+        r.failure_category = Some(FailureCategory::Cancelled);
+        cases.push((r, "failure_category"));
+        let mut r = terminal(RunStatus::Stagnation);
+        r.stop_reason = Some(StopReason::BudgetExhausted);
+        r.budget_kind = Some(BudgetKind::Steps);
+        cases.push((r, "stop_reason"));
+        let mut r = terminal(RunStatus::Stagnation);
+        r.stop_reason = Some(StopReason::Cancelled);
+        cases.push((r, "stop_reason"));
+        let mut r = terminal(RunStatus::Stagnation);
+        r.stop_reason = Some(StopReason::VerificationFailed);
+        r.failure_category = Some(FailureCategory::Transport);
+        cases.push((r, "failure_category"));
+        let mut r = terminal(RunStatus::RouterUnreachable);
+        r.stop_reason = Some(StopReason::ScopeDenied);
+        cases.push((r, "stop_reason"));
+        let mut r = terminal(RunStatus::RouterUnreachable);
+        r.stop_reason = Some(StopReason::UpstreamUnavailable);
+        r.failure_category = Some(FailureCategory::Budget);
+        cases.push((r, "failure_category"));
+        let mut r = terminal(RunStatus::Refused);
+        r.stop_reason = Some(StopReason::BudgetExhausted);
+        r.budget_kind = Some(BudgetKind::Cost);
+        cases.push((r, "stop_reason"));
+        let mut r = terminal(RunStatus::Refused);
+        r.stop_reason = Some(StopReason::Other);
+        r.failure_category = Some(FailureCategory::Budget);
+        cases.push((r, "failure_category"));
+        let mut r = terminal(RunStatus::Refused);
+        r.stop_reason = Some(StopReason::Other);
+        r.failure_category = Some(FailureCategory::Transport);
+        cases.push((r, "failure_category"));
+        let mut r = terminal(RunStatus::Error);
+        r.stop_reason = Some(StopReason::BudgetExhausted);
+        r.budget_kind = Some(BudgetKind::Cost);
+        r.failure_category = Some(FailureCategory::Transport);
+        cases.push((r, "failure_category"));
+        let mut r = terminal(RunStatus::Error);
+        r.stop_reason = Some(StopReason::Other);
+        r.failure_category = Some(FailureCategory::SliceCoverage);
+        cases.push((r, "failure_category"));
+        let mut r = terminal(RunStatus::Error);
+        r.stop_reason = Some(StopReason::VerificationFailed);
+        r.failure_category = Some(FailureCategory::StagnationIdentical);
+        cases.push((r, "failure_category"));
+        let mut r = terminal(RunStatus::Error);
+        r.failure_category = Some(FailureCategory::Transport);
+        cases.push((r, "failure_category"));
+        let mut r = terminal(RunStatus::Error);
+        r.stop_reason = Some(StopReason::ReviewRejected);
+        r.failure_category = Some(FailureCategory::GateFailure);
+        cases.push((r, "failure_category"));
+        let mut r = terminal(RunStatus::Error);
+        r.stop_reason = Some(StopReason::VerificationFailed);
+        r.failure_category = Some(FailureCategory::ReviewReject);
+        cases.push((r, "failure_category"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-stop-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: the stop and category pairs the
+        // writer stamps, the absent pairs old records
+        // and cancel-finalize state, and the stop
+        // stated with no category a pre-ADR-157
+        // record states.
+        let survivors: Vec<RunRecord> = {
+            let mut all = Vec::new();
+            let mut r = terminal(RunStatus::Ok);
+            r.stop_reason = Some(StopReason::Complete);
+            all.push(r);
+            all.push(terminal(RunStatus::Ok));
+            let mut r = terminal(RunStatus::Error);
+            r.stop_reason = Some(StopReason::BudgetExhausted);
+            r.budget_kind = Some(BudgetKind::Cost);
+            r.failure_category = Some(FailureCategory::Budget);
+            all.push(r);
+            let mut r = terminal(RunStatus::Error);
+            r.stop_reason = Some(StopReason::BudgetExhausted);
+            r.budget_kind = Some(BudgetKind::Deadline);
+            all.push(r);
+            let mut r = terminal(RunStatus::Cancelled);
+            r.stop_reason = Some(StopReason::Cancelled);
+            r.failure_category = Some(FailureCategory::Cancelled);
+            all.push(r);
+            all.push(terminal(RunStatus::Cancelled));
+            let mut r = terminal(RunStatus::Stagnation);
+            r.stop_reason = Some(StopReason::VerificationFailed);
+            r.failure_category = Some(FailureCategory::StagnationIdentical);
+            all.push(r);
+            let mut r = terminal(RunStatus::Stagnation);
+            r.stop_reason = Some(StopReason::Other);
+            r.failure_category = Some(FailureCategory::GatePressure);
+            all.push(r);
+            all.push(terminal(RunStatus::Stagnation));
+            let mut r = terminal(RunStatus::RouterUnreachable);
+            r.stop_reason = Some(StopReason::UpstreamUnavailable);
+            r.failure_category = Some(FailureCategory::Transport);
+            all.push(r);
+            all.push(terminal(RunStatus::RouterUnreachable));
+            let mut r = terminal(RunStatus::Refused);
+            r.stop_reason = Some(StopReason::Other);
+            r.failure_category = Some(FailureCategory::Unclassified);
+            all.push(r);
+            let mut r = terminal(RunStatus::Refused);
+            r.stop_reason = Some(StopReason::UpstreamUnavailable);
+            r.failure_category = Some(FailureCategory::Transport);
+            all.push(r);
+            all.push(terminal(RunStatus::Refused));
+            let mut r = terminal(RunStatus::Error);
+            r.stop_reason = Some(StopReason::ReviewRejected);
+            r.failure_category = Some(FailureCategory::CriterionUnmet);
+            all.push(r);
+            let mut r = terminal(RunStatus::Error);
+            r.stop_reason = Some(StopReason::VerificationFailed);
+            r.failure_category = Some(FailureCategory::GateFailure);
+            all.push(r);
+            let mut r = terminal(RunStatus::Error);
+            r.stop_reason = Some(StopReason::Other);
+            r.failure_category = Some(FailureCategory::Unclassified);
+            all.push(r);
+            let mut r = terminal(RunStatus::Error);
+            r.stop_reason = Some(StopReason::Cancelled);
+            r.failure_category = Some(FailureCategory::Cancelled);
+            all.push(r);
+            all
+        };
+        for record in &survivors {
+            assert!(
+                validate_record_shape(record).is_ok(),
+                "status {} stop {:?} category {:?} must bind",
+                record.status.as_str(),
+                record.stop_reason,
+                record.failure_category
+            );
+        }
     }
 
     #[test]
