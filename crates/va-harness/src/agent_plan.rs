@@ -369,10 +369,19 @@ fn validate_plan_shape(plan: &PlanRecord) -> Result<(), String> {
     // a subset bound, not equality. A blank entry names
     // no file, as the outcome boundary already refuses.
     for file in &plan.files_touched {
+        // ADR-591: a stated plan file is the confined
+        // workspace-relative path its writer recorded
+        // (ADR-590 residual), never an escaped write.
         if file.trim().is_empty() {
             return Err(
                 "plan files_touched carries a blank entry; a blank entry names no file".to_string(),
             );
+        }
+        if !crate::stated_write_path_binds(file) {
+            return Err(format!(
+                "plan files_touched carries `{file}`, not a workspace-relative file; \
+                 a stated file stays inside the workspace"
+            ));
         }
     }
     for step in &plan.steps {
@@ -388,6 +397,13 @@ fn validate_plan_shape(plan: &PlanRecord) -> Result<(), String> {
             if file.trim().is_empty() {
                 return Err(format!(
                     "step `{}` files_touched carries a blank entry; a blank entry names no file",
+                    step.id
+                ));
+            }
+            if !crate::stated_write_path_binds(file) {
+                return Err(format!(
+                    "step `{}` files_touched carries `{file}`, not a workspace-relative \
+                     file; a stated file stays inside the workspace",
                     step.id
                 ));
             }
@@ -1703,6 +1719,23 @@ pub fn submit_plan_step_outcome(
             "invalid_outcome",
             "outcome files_touched carries an empty entry; name each file touched, or omit the list",
             "submit only real file paths in files_touched",
+        ));
+    }
+    // ADR-591: a caller-attested file states the
+    // workspace-relative path it touched, never an
+    // escaped write plan status would certify.
+    if let Some(file) = outcome
+        .files_touched
+        .iter()
+        .find(|f| !crate::stated_write_path_binds(f))
+    {
+        return Err(AgentError::new(
+            "invalid_outcome",
+            format!(
+                "outcome files_touched carries `{file}`, not a workspace-relative file; \
+                 name each touched file inside the workspace"
+            ),
+            "submit workspace-relative file paths in files_touched",
         ));
     }
     let status = outcome.status.as_deref().unwrap_or("ok");
@@ -3355,6 +3388,87 @@ mod tests {
             status: Some("ok".to_string()),
             summary: Some("did it".to_string()),
             files_touched: vec!["a.rs".to_string(), "a.rs".to_string()],
+            cost_micros: Some(0),
+        };
+        let err = submit_plan_step_outcome(&root, &plan.plan_id, outcome).unwrap_err();
+        assert_eq!(err.code, "invalid_outcome");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn plan_files_must_stay_inside_the_workspace() {
+        // ADR-591: the plan twin of the stated write
+        // path ADR-590 judges, its named residual.
+        // The plan validator judged the touched-file
+        // lists for blank, repeated, and unstated
+        // entries (ADR-517/568), never the paths, and
+        // the caller-outcome boundary refused only a
+        // blank or repeated entry, so a crafted plan
+        // stating ../outside.rs or /etc/passwd, and a
+        // caller outcome attesting the same, loaded
+        // and recorded clean, and plan status
+        // certified a write outside the workspace.
+        // A model step states its run record's
+        // confined files and a caller step states
+        // the workspace files it touched, so an
+        // escaped entry is a shape no writer leaves;
+        // a stated workspace-relative file binds.
+        fn done_plan(files: Vec<&str>) -> PlanRecord {
+            PlanRecord {
+                plan_id: "plan-files".to_string(),
+                status: PlanStatus::Pending,
+                steps: vec![PlanStepRecord {
+                    id: "step-1".to_string(),
+                    role: "code".to_string(),
+                    task: "do it".to_string(),
+                    mode: None,
+                    status: PlanStepStatus::Done,
+                    run_id: None,
+                    cost_micros: 0,
+                    files_touched: files.iter().map(|file| file.to_string()).collect(),
+                    error: None,
+                    error_kind: None,
+                    outcome_summary: Some("did it".to_string()),
+                }],
+                created_at_ms: 1_000,
+                finished_at_ms: None,
+                total_cost_micros: 0,
+                files_touched: files.iter().map(|file| file.to_string()).collect(),
+                error: None,
+                error_kind: None,
+            }
+        }
+        for files in [
+            vec!["../outside.rs"],
+            vec!["/etc/passwd"],
+            vec!["src/a.rs", "C:\\outside.rs"],
+            vec!["src/a.rs:stream"],
+            vec!["."],
+        ] {
+            assert!(
+                validate_plan_shape(&done_plan(files.clone())).is_err(),
+                "escaped plan files validated clean: {files:?}"
+            );
+        }
+        // The plan list alone stating an escaped file
+        // no step states refuses the same way.
+        let mut plan = done_plan(vec!["src/a.rs"]);
+        plan.files_touched.push("../outside.rs".to_string());
+        assert!(validate_plan_shape(&plan).is_err());
+        validate_plan_shape(&done_plan(vec!["src/a.rs", ".env"])).unwrap();
+        // The caller outcome boundary refuses an
+        // escaped attested file instead of recording
+        // it, naming the workspace-relative shape.
+        let root = temp_root();
+        let mut plan = done_plan(vec![]);
+        plan.status = PlanStatus::AwaitingCaller;
+        plan.steps[0].status = PlanStepStatus::NeedsCaller;
+        plan.steps[0].outcome_summary = None;
+        save_plan(&root, &plan).unwrap();
+        let outcome = PlanStepOutcome {
+            status: Some("ok".to_string()),
+            summary: Some("did it".to_string()),
+            files_touched: vec!["../outside.rs".to_string()],
             cost_micros: Some(0),
         };
         let err = submit_plan_step_outcome(&root, &plan.plan_id, outcome).unwrap_err();

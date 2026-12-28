@@ -90,7 +90,9 @@ pub(crate) fn display_rel_path(path: &Path) -> String {
 /// absolute path, a drive prefix, and a colon stream
 /// before any write, and `finish_file_write` stamps
 /// the display path it wrote, so a recorded patch,
-/// step label, receipt, or touched file stating a
+/// step label, receipt, touched file, declared or
+/// restored file set, plan file, or session patch
+/// node (ADR-591) stating a
 /// parent component under either separator, a
 /// leading separator, a colon, or no file component
 /// is a write outside the boundary no writer made.

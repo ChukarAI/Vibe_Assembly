@@ -4283,7 +4283,12 @@ fn event_control_coherent(event: &AgentEvent) -> bool {
 /// a plan step and its run record stays unjudged.
 fn event_declared_structure_coherent(event: &AgentEvent) -> bool {
     fn stated_once_each(files: &[String]) -> bool {
-        files.iter().all(|file| !file.trim().is_empty())
+        // ADR-591: a declared file states the confined
+        // workspace-relative path its writer declared,
+        // never an escaped set (ADR-590 residual).
+        files
+            .iter()
+            .all(|file| crate::stated_write_path_binds(file))
             && files
                 .iter()
                 .enumerate()
@@ -4540,7 +4545,9 @@ fn event_step_coherent(event: &AgentEvent) -> bool {
         } => {
             if *restored {
                 (1..=16).contains(&files.len())
-                    && files.iter().all(|file| !file.trim().is_empty())
+                    && files
+                        .iter()
+                        .all(|file| crate::stated_write_path_binds(file))
                     && files
                         .iter()
                         .enumerate()
@@ -4568,7 +4575,9 @@ fn event_step_coherent(event: &AgentEvent) -> bool {
                 if let Some(path) = reason.strip_suffix(
                     " is secret-looking; its before-image is withheld (ADR-042 denylist)",
                 ) {
-                    return !path.trim().is_empty();
+                    // ADR-591: the detail names the confined
+                    // path capture refused, never an escape.
+                    return crate::stated_write_path_binds(path);
                 }
                 let Some(stated) =
                     reason.strip_suffix(" bytes, over the 262144-byte checkpoint file cap")
@@ -4576,7 +4585,7 @@ fn event_step_coherent(event: &AgentEvent) -> bool {
                     return false;
                 };
                 stated.rsplit_once(" is ").is_some_and(|(path, bytes)| {
-                    !path.trim().is_empty()
+                    crate::stated_write_path_binds(path)
                         && bytes
                             .parse::<u64>()
                             .is_ok_and(|count| count > 262_144 && count.to_string() == bytes)
@@ -13577,6 +13586,138 @@ mod tests {
         assert!(validate_record_shape(&record).is_err());
         record.files_touched = vec![".env".to_string(), "./src/lib.rs".to_string()];
         validate_record_shape(&record).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn declared_and_restored_write_paths_must_stay_inside_the_workspace() {
+        // ADR-591: the declared/restored twin of the
+        // stated write path ADR-590 judges, its named
+        // residual. The declared-structure judge
+        // (ADR-548) and the checkpoint-restore judge
+        // (ADR-549) read the file sets for blank and
+        // repeated entries, never the paths, so a
+        // crafted log stating an atomic step over
+        // ../outside.rs, a parallel group at
+        // /etc/passwd, and a checkpoint restored over
+        // an escaped file read clean, and the replay
+        // certified a declaration and a restore
+        // outside the boundary. The writers stamp
+        // only confined paths: the atomic declaration
+        // refuses an absolute, parent, colon, or
+        // secret file before it is declared, the
+        // parallel groups name the plan targets the
+        // write path confines, and the checkpoint
+        // captures and restores only files the write
+        // path confined, naming that same path in
+        // its incomplete detail. A stated
+        // workspace-relative set binds as before.
+        let root = temp_root("declared-write-path");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-declared-path", 1, 11, kind);
+        let atomic = |phase: &str, files: Vec<&str>| {
+            event(AgentEventKind::AtomicStep {
+                symbol: "format_price".to_string(),
+                phase: phase.to_string(),
+                files: files.iter().map(|file| file.to_string()).collect(),
+                detail: "caps raised for this step only".to_string(),
+            })
+        };
+        let parallel = |phase: &str, groups: Vec<Vec<&str>>| {
+            event(AgentEventKind::ParallelStep {
+                phase: phase.to_string(),
+                groups: groups
+                    .iter()
+                    .map(|group| group.iter().map(|file| file.to_string()).collect())
+                    .collect(),
+                detail: "graph verified disjoint target files".to_string(),
+            })
+        };
+        let restored = |files: Vec<&str>, restored: bool, detail: &str| {
+            event(AgentEventKind::SliceCheckpointRestored {
+                files: files.iter().map(|file| file.to_string()).collect(),
+                restored,
+                detail: detail.to_string(),
+            })
+        };
+        let restored_detail =
+            "files and transcript restored to slice-start for the escalated re-dispatch";
+        let impossible = [
+            atomic("declared", vec!["../outside.rs", "src/b.rs"]),
+            atomic("rolled_back", vec!["src/a.rs", "/etc/passwd"]),
+            atomic("declared", vec!["src/a.rs", "src/b.rs:stream"]),
+            parallel("declared", vec![vec!["../outside.rs"], vec!["src/b.rs"]]),
+            parallel("serial", vec![vec!["C:\\outside.rs"]]),
+            parallel("completed", vec![vec!["src/a.rs"], vec!["..\\outside.rs"]]),
+            restored(vec!["../outside.rs"], true, restored_detail),
+            restored(vec!["/etc/passwd"], true, restored_detail),
+            restored(
+                vec![],
+                false,
+                "checkpoint incomplete: ../outside.rs is secret-looking; \
+                 its before-image is withheld (ADR-042 denylist)",
+            ),
+            restored(
+                vec![],
+                false,
+                "checkpoint incomplete: /etc/passwd is 262145 bytes, \
+                 over the 262144-byte checkpoint file cap",
+            ),
+        ];
+        let stated = [
+            atomic("declared", vec!["src/a.rs", "src/b.rs"]),
+            parallel("declared", vec![vec!["src/a.rs"], vec!["src/b.rs"]]),
+            parallel("serial", vec![]),
+            restored(vec!["src/a.rs"], true, restored_detail),
+            restored(
+                vec![],
+                false,
+                "checkpoint incomplete: src/.env is secret-looking; \
+                 its before-image is withheld (ADR-042 denylist)",
+            ),
+            restored(
+                vec![],
+                false,
+                "checkpoint incomplete: src/a.rs is 262145 bytes, \
+                 over the 262144-byte checkpoint file cap",
+            ),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-declared-path"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-declared-path").unwrap();
+        assert_eq!(
+            events.len(),
+            stated.len(),
+            "only the stated declared/restored paths bind"
+        );
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the escaped declared/restored paths are skipped and counted"
+        );
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-declared-path",
+            &atomic("declared", vec!["../outside.rs", "src/b.rs"]),
+        );
+        append_event(
+            &root,
+            "run-declared-path",
+            &restored(vec!["../outside.rs"], true, restored_detail),
+        );
+        let (events, skipped) = read_events(&root, "run-declared-path").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
     }
 

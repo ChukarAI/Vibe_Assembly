@@ -547,8 +547,11 @@ impl Session {
                 {
                     return Err(invalid("a tool-call name is one token"));
                 }
-                NodeKind::Patch { path, .. } if path.trim().is_empty() => {
-                    return Err(invalid("a patch node states its path"));
+                // ADR-591: a patch node states the confined
+                // workspace-relative path its writer wrote
+                // (ADR-590 residual), never an escape.
+                NodeKind::Patch { path, .. } if !crate::stated_write_path_binds(path) => {
+                    return Err(invalid("a patch node states its workspace-relative path"));
                 }
                 NodeKind::Compacted {
                     start,
@@ -1104,9 +1107,10 @@ impl Session {
                         node.id
                     )));
                 }
-                NodeKind::Patch { path, .. } if path.trim().is_empty() => {
+                NodeKind::Patch { path, .. } if !crate::stated_write_path_binds(path) => {
                     return Err(shape_refuse(format!(
-                        "patch node {} states no path; refusing",
+                        "patch node {} states path `{path}`, not a \
+                         workspace-relative path; refusing",
                         node.id
                     )));
                 }
@@ -1948,6 +1952,61 @@ mod auto_context_tests {
             plain.contains("[thought]: abort: No TASK specification"),
             "plain/chat render keeps the recorded history: {plain}"
         );
+    }
+
+    #[test]
+    fn patch_node_must_state_a_path_inside_the_workspace() {
+        // ADR-591: the session twin of the stated
+        // write path ADR-590 judges, its named
+        // residual. Commit and the checkpoint loader
+        // judged a patch node for a blank path only,
+        // so a hand-edited checkpoint with coherent
+        // hashes stating a patch to ../outside.rs or
+        // /etc/passwd loaded clean and the working
+        // set and context surface certified a write
+        // outside the workspace. The writers stamp
+        // the confined display path they wrote, so
+        // an escaped patch path is a shape no writer
+        // leaves; a stated workspace-relative path
+        // binds at commit and on load.
+        for path in ["../outside.rs", "/etc/passwd", "C:\\outside.rs", "."] {
+            let mut session = Session::new();
+            session.push(NodeKind::Patch {
+                path: path.to_string(),
+                summary: "edited".to_string(),
+            });
+            assert!(
+                session.commit().is_err(),
+                "escaped patch path committed clean: {path}"
+            );
+            let mut node = Node {
+                id: 1,
+                parents: Vec::new(),
+                kind: NodeKind::Patch {
+                    path: path.to_string(),
+                    summary: "edited".to_string(),
+                },
+                content_hash: 0,
+                state_hash: 0,
+                cost_micros: None,
+                latency_ms: None,
+                judge_verified_hash: None,
+            };
+            node.content_hash = Session::compute_content_hash(&node);
+            node.state_hash = node.content_hash;
+            let line = serde_json::to_string(&node).unwrap();
+            assert!(
+                Session::from_jsonl(&(line + "\n")).is_err(),
+                "escaped patch path loaded clean: {path}"
+            );
+        }
+        let mut session = Session::new();
+        session.push(NodeKind::Patch {
+            path: "src/model.rs".to_string(),
+            summary: "edited".to_string(),
+        });
+        session.commit().unwrap();
+        Session::from_jsonl(&session.to_jsonl()).unwrap();
     }
 
     #[test]

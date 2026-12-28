@@ -1395,7 +1395,10 @@ impl WorkbenchState {
         let patched = apply_patch(&source, &op).map_err(|e| e.to_string())?;
         AtomicStateSync::write_atomic(&target, patched.as_bytes()).map_err(|e| e.to_string())?;
         self.push_session(NodeKind::Patch {
-            path: self.rel_path(&path),
+            // ADR-591: state the confined relative path
+            // the write landed at, never the stated
+            // spelling a root alias could leave absolute.
+            path: relative.to_string_lossy().replace('\\', "/"),
             summary: format!("accepted block {}", hash8(op.target_hash())),
         });
         let _ = self.session.commit();
@@ -2898,6 +2901,15 @@ fn desktop_workspace_relative(root: &Path, path: &Path) -> Result<PathBuf, Strin
 /// a staged desktop patch/rollback (ADR-214).
 fn desktop_confined_target(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), String> {
     let relative = desktop_workspace_relative(root, path)?;
+    // ADR-591: the engine write path refuses a colon
+    // stream before any write; the desktop staged
+    // write states the same boundary.
+    if relative.to_string_lossy().contains(':') {
+        return Err(format!(
+            "{} is outside the workspace; refusing",
+            path.display()
+        ));
+    }
     let target = va_core::router::workspace_write_target(root, &relative)?;
     Ok((relative, target))
 }
