@@ -3676,6 +3676,7 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
             stop_reason,
             budget_kind,
             failure_category,
+            next_action,
             next_action_detail,
             ..
         } => {
@@ -3763,8 +3764,52 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                     status_binds && stop_binds
                 }
             };
+            // ADR-579: the terminal event states a next
+            // action its ending derived, the vocabulary
+            // ADR-546 and ADR-574 named beside the kind.
+            // The boundary judged the ending and its
+            // kind, never the structured next action a
+            // cold agent switches on: a crafted log
+            // stating a completed run told to resume, a
+            // cost-cap error told to resume without
+            // raising the cap, a stagnation told to fix
+            // the task and resume a run that cannot
+            // resume, and a resume action under no
+            // detail read clean, and the replay
+            // certified a next move the harness would
+            // refuse. The writer derives the action
+            // from the typed stop state and honest
+            // resumability (ADR-072, finalize through
+            // derive_run_next_action): complete is
+            // none_complete, only an error ending is a
+            // resumable status and then only in the
+            // flavour its stop proves (inspect when no
+            // usable checkpoint backs it), and every
+            // other ending reads inspect, always beside
+            // a stated detail; an absent detail beside
+            // inspect is the pre-ADR-072 shape whose
+            // action the log never stated, so only a
+            // stated detail beside the action is
+            // judged. The detail text states wording
+            // that evolved across releases and is not
+            // re-derived here.
+            let action_binds = if next_action_detail.is_empty() {
+                matches!(next_action, NextAction::Inspect)
+            } else {
+                match status.as_str() {
+                    "ok" => matches!(next_action, NextAction::NoneComplete),
+                    "error" => {
+                        matches!(next_action, NextAction::Inspect)
+                            || (*next_action
+                                == NextAction::derive(*stop_reason, *budget_kind, true, true)
+                                && !matches!(next_action, NextAction::NoneComplete))
+                    }
+                    _ => matches!(next_action, NextAction::Inspect),
+                }
+            };
             ending
                 && kind_binds
+                && action_binds
                 && budget_kind.is_some() == matches!(stop_reason, StopReason::BudgetExhausted)
                 && files_touched.iter().all(|file| !file.trim().is_empty())
                 && files_touched
@@ -4632,8 +4677,9 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     if !event_run_opening_coherent(event) {
         return;
     }
-    // ADR-546: never persist a run-terminal event
-    // stating an ending no writer made.
+    // ADR-546/574/579: never persist a run-terminal
+    // event stating an ending, kind, or next action
+    // no writer made.
     if !event_run_terminal_coherent(event) {
         return;
     }
@@ -4856,6 +4902,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // its writer never stamped is corrupt
             // the same way, never certified as the
             // step story it states.
+            // ADR-579: a terminal event stating a
+            // next action its ending never derived
+            // is corrupt the same way, never
+            // certified as the next move to take.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -12879,6 +12929,221 @@ mod tests {
     }
 
     #[test]
+    fn run_terminal_event_must_state_a_next_action_its_ending_derived() {
+        // ADR-579: the terminal event states a next
+        // action its ending derived, the vocabulary
+        // ADR-546 and ADR-574 named beside the kind.
+        // The boundary judged the ending's status,
+        // error, kind, budget pairing, and files, but
+        // never the structured next action a cold
+        // agent switches on, so a crafted log stating
+        // a completed run told to resume, a cost-cap
+        // error told to resume without raising the
+        // cap, a stagnation told to fix the task and
+        // resume a run that cannot resume, and a
+        // resume action under no detail read clean,
+        // and the replay certified a next move the
+        // harness would refuse. The writer derives
+        // the action from the typed stop state and
+        // honest resumability (ADR-072): complete is
+        // none_complete, only an error ending can be
+        // resumable and then only in the flavour its
+        // stop proves, every other ending reads
+        // inspect, and the detail is always stated
+        // beside it; an absent detail beside inspect
+        // is the pre-ADR-072 shape and binds as
+        // before. The detail text itself states
+        // wording that evolved across releases and
+        // is not re-derived here.
+        let root = temp_root("event-terminal-next-action");
+        let finished = |status: &str,
+                        stop_reason: StopReason,
+                        budget_kind: Option<BudgetKind>,
+                        next_action: NextAction,
+                        detail: &str| {
+            AgentEvent::new(
+                "run-end-next",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: status.to_string(),
+                    steps: 1,
+                    patches: 0,
+                    verifications: 0,
+                    cost_micros: 0,
+                    duration_ms: 10,
+                    files_touched: Vec::new(),
+                    error: (status != "ok").then(|| "ended".to_string()),
+                    error_kind: None,
+                    stop_reason,
+                    budget_kind,
+                    failure_category: None,
+                    next_action,
+                    next_action_detail: detail.to_string(),
+                    summary: None,
+                },
+            )
+        };
+        use NextAction::{
+            FixTaskThenResume, Inspect, NoneComplete, RaiseBudgetThenResume, Resume,
+            ResumeWithDifferentModel,
+        };
+        let impossible = [
+            finished("ok", StopReason::Complete, None, Resume, "resume it"),
+            finished("ok", StopReason::Complete, None, Inspect, "look first"),
+            finished("ok", StopReason::Complete, None, NoneComplete, ""),
+            finished(
+                "error",
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                Resume,
+                "resume it",
+            ),
+            finished(
+                "error",
+                StopReason::UpstreamUnavailable,
+                None,
+                RaiseBudgetThenResume,
+                "raise it",
+            ),
+            finished(
+                "error",
+                StopReason::ReviewRejected,
+                None,
+                Resume,
+                "resume it",
+            ),
+            finished("error", StopReason::Complete, None, NoneComplete, "done"),
+            finished(
+                "stagnation",
+                StopReason::VerificationFailed,
+                None,
+                FixTaskThenResume,
+                "fix then resume",
+            ),
+            finished(
+                "router_unreachable",
+                StopReason::UpstreamUnavailable,
+                None,
+                Resume,
+                "resume it",
+            ),
+            finished(
+                "refused",
+                StopReason::Other,
+                None,
+                ResumeWithDifferentModel,
+                "change model",
+            ),
+            finished("error", StopReason::Other, None, Resume, ""),
+            finished("error", StopReason::ScopeDenied, None, Resume, "resume it"),
+        ];
+        let stated = [
+            finished(
+                "ok",
+                StopReason::Complete,
+                None,
+                NoneComplete,
+                "run complete",
+            ),
+            finished("ok", StopReason::Other, None, Inspect, ""),
+            finished("error", StopReason::Other, None, Inspect, ""),
+            finished(
+                "error",
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                RaiseBudgetThenResume,
+                "raise the cost cap",
+            ),
+            finished(
+                "error",
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                Inspect,
+                "cannot be resumed",
+            ),
+            finished(
+                "error",
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Deadline),
+                Resume,
+                "fresh window",
+            ),
+            finished(
+                "error",
+                StopReason::UpstreamUnavailable,
+                None,
+                Resume,
+                "preflight then resume",
+            ),
+            finished(
+                "error",
+                StopReason::ReviewRejected,
+                None,
+                FixTaskThenResume,
+                "address the missing items",
+            ),
+            finished(
+                "error",
+                StopReason::UnparseableOutput,
+                None,
+                ResumeWithDifferentModel,
+                "change the model",
+            ),
+            finished(
+                "stagnation",
+                StopReason::VerificationFailed,
+                None,
+                Inspect,
+                "inspect the stop",
+            ),
+            finished(
+                "router_unreachable",
+                StopReason::UpstreamUnavailable,
+                None,
+                Inspect,
+                "preflight, cannot be resumed",
+            ),
+            finished("refused", StopReason::Other, None, Inspect, "inspect"),
+            finished(
+                "error",
+                StopReason::ScopeDenied,
+                None,
+                Inspect,
+                "fix the role scope",
+            ),
+            finished("error", StopReason::Cancelled, None, Inspect, "cancelled"),
+            finished(
+                "error",
+                StopReason::Other,
+                None,
+                Inspect,
+                "inspect the stop",
+            ),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(events_path(&root, "run-end-next"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-end-next").unwrap();
+        assert_eq!(events.len(), stated.len(), "only the derived actions bind");
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the underived actions skip and count"
+        );
+        append_event(&root, "run-end-next", &impossible[0]);
+        append_event(&root, "run-end-next", &impossible[3]);
+        let (events, skipped) = read_events(&root, "run-end-next").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn gate_baseline_event_must_state_a_baseline_its_writer_captured() {
         // ADR-576: the event twin of the recorded
         // baseline shape (ADR-540 judged the source,
@@ -13519,7 +13784,13 @@ mod tests {
                 stop_reason,
                 budget_kind,
                 failure_category,
-                next_action: NextAction::Inspect,
+                // ADR-579: the fixture states the next
+                // action its ending derives.
+                next_action: if status == "ok" && !detail.is_empty() {
+                    NextAction::NoneComplete
+                } else {
+                    NextAction::Inspect
+                },
                 next_action_detail: detail.to_string(),
                 summary: None,
             })
