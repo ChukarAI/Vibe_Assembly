@@ -3837,6 +3837,9 @@ pub fn run_agent(
                     }
                 }
                 doc["cost_by_role"] = serde_json::json!(honesty.cost_by_role);
+                // ADR-587: status states the floored
+                // models the digest states.
+                doc["models_used"] = serde_json::json!(honesty.models_used);
                 match &honesty.usage_by_role {
                     Some(usage) => doc["usage_by_role"] = serde_json::json!(usage),
                     None => {
@@ -3887,8 +3890,8 @@ pub fn run_agent(
                 if let Some(action) = &record.current_action {
                     println!("   current: {action}");
                 }
-                if !record.models_used.is_empty() {
-                    let models: Vec<String> = record
+                if !honesty.models_used.is_empty() {
+                    let models: Vec<String> = honesty
                         .models_used
                         .iter()
                         .map(|(role, model)| format!("{role}={model}"))

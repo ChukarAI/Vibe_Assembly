@@ -6496,6 +6496,12 @@ pub struct FlooredRunHonesty {
     pub meter_completion_bytes: u64,
     pub usage_by_role: Option<BTreeMap<String, RolePromptUsage>>,
     pub cost_by_role: BTreeMap<String, u64>,
+    /// The resolved models floored at every stated
+    /// source (ADR-587): a role missing from the
+    /// record map states the last model its opening,
+    /// call, switch, or sticky-fallback statement
+    /// names.
+    pub models_used: BTreeMap<String, String>,
     pub unreceipted_calls: u64,
     pub quota_signals: Vec<QuotaSignal>,
     pub slice_receipts: Vec<SliceReceipt>,
@@ -6518,9 +6524,33 @@ fn honesty_floors(
     let mut meter_calls: u64 = 0;
     let mut meter_prompt_bytes: u64 = 0;
     let mut meter_completion_bytes: u64 = 0;
+    // ADR-587: the last model each role's events
+    // state, in log order, for the models floor
+    // below.
+    let mut event_models: BTreeMap<String, String> = BTreeMap::new();
     let mut log_accumulator = SliceAccumulator::new();
     for event in events {
         log_accumulator.observe(&event.kind);
+        match &event.kind {
+            AgentEventKind::RunStarted { models, .. } => {
+                for (role, model) in models {
+                    event_models.insert(role.clone(), model.clone());
+                }
+            }
+            AgentEventKind::ModelCall { role, model, .. }
+            | AgentEventKind::Completion { role, model, .. } => {
+                event_models.insert(role.clone(), model.clone());
+            }
+            AgentEventKind::FallbackUsed {
+                role, next_model, ..
+            } => {
+                event_models.insert(role.clone(), next_model.clone());
+            }
+            AgentEventKind::BudgetDowngrade { role, to_model, .. } => {
+                event_models.insert(role.clone(), to_model.clone());
+            }
+            _ => {}
+        }
         match &event.kind {
             AgentEventKind::SliceReceipt { receipt } => {
                 slice_receipts.push(receipt.clone());
@@ -6564,6 +6594,30 @@ fn honesty_floors(
         *stated = (*stated).max(*floor);
     }
     cost_by_role.retain(|role, spent| *spent > 0 || record.cost_by_role.contains_key(role));
+    // ADR-587: the resolved models floor at every
+    // stated source, as the counters and cost
+    // honesty already do. The record map lands only
+    // at the terminal write, so a segment that died
+    // mid-run states no model for a role its opening,
+    // calls, or switches already named, and the
+    // digest certified "models: none resolved"
+    // beside its own counted calls. A missing role
+    // floors at the last model its events state,
+    // else the sticky fallback the sink persisted
+    // when the switch landed; a role the record
+    // states keeps its stated model, since a stale
+    // seeded fallback or a parallel child's switch
+    // can legitimately leave the terminal map
+    // stating another.
+    let mut models_used = record.models_used.clone();
+    for (role, model) in event_models {
+        models_used.entry(role).or_insert(model);
+    }
+    for (role, model) in &record.fallback_models {
+        models_used
+            .entry(role.clone())
+            .or_insert_with(|| model.clone());
+    }
     let receipt_agg = ReceiptAggregate::from_receipts(&slice_receipts);
     let model_calls = log_calls
         .max(usage_calls)
@@ -6677,6 +6731,7 @@ fn honesty_floors(
         meter_completion_bytes,
         usage_by_role,
         cost_by_role,
+        models_used,
         unreceipted_calls,
         quota_signals,
         slice_receipts,
@@ -6747,6 +6802,9 @@ pub fn floor_record_at_stated_sources(root: &Path, record: &mut RunRecord) {
     record.unknown_cost_calls = honesty.unknown_cost_calls;
     record.cost_by_role = honesty.cost_by_role;
     record.usage_by_role = honesty.usage_by_role;
+    // ADR-587: the seed states the models its log
+    // already named, beside the counters and spend.
+    record.models_used = honesty.models_used;
 }
 
 /// Build the digest for a finished (or in-flight) run. The record is
@@ -6932,7 +6990,11 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             coder.completion_bytes,
         )
     });
-    let same_model_roles: Vec<String> = same_model_as_boss(&record.models_used)
+    // ADR-587: the digest states the floored models,
+    // not the record map verbatim beside a log
+    // stating a seat it never reached.
+    let models_used = honesty.models_used.clone();
+    let same_model_roles: Vec<String> = same_model_as_boss(&models_used)
         .into_iter()
         .map(str::to_string)
         .collect();
@@ -7091,7 +7153,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         lines.push(format!(
             "savings warning: {} seat(s) run the Boss model ({}) — subscription saving is minimal for those seats; point them at cheap/free Router coders",
             same_model_roles.join(", "),
-            record.models_used.get("boss").map(String::as_str).unwrap_or("?")
+            models_used.get("boss").map(String::as_str).unwrap_or("?")
         ));
     }
     // ADR-143: the receipts aggregate — one line, outcomes and
@@ -7131,11 +7193,10 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
             .collect();
         lines.push(format!("quota signals: {}", parts.join("; ")));
     }
-    if record.models_used.is_empty() {
+    if models_used.is_empty() {
         lines.push("models: none resolved".to_string());
     } else {
-        let parts: Vec<String> = record
-            .models_used
+        let parts: Vec<String> = models_used
             .iter()
             .map(|(role, model)| format!("{role}={model}"))
             .collect();
@@ -7302,7 +7363,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         judge_rejections,
         cost_micros,
         cost_by_role,
-        models_used: record.models_used.clone(),
+        models_used,
         files_touched,
         fallbacks_used,
         fallback_detail,
@@ -11715,6 +11776,246 @@ mod tests {
         assert!(
             lagging.is_empty(),
             "summary cost and calls lagging control and meter events: {lagging:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_models_must_not_lag_event_or_fallback_statements() {
+        // ADR-587: the models twin of the counter and
+        // honesty floors (ADR-555/558). The digest,
+        // status, and resume seed state the record's
+        // models_used verbatim, but that map lands on
+        // the record only at the terminal write (the
+        // sink checkpoints counters and cost at a
+        // finished step, never the resolved models), so
+        // a segment that died mid-run states no model
+        // for a role its log already called, switched,
+        // or downgraded, and the digest certified
+        // "models: none resolved" beside its own
+        // counted calls and fallbacks. The opening
+        // event states the role map it started from, a
+        // ModelCall or Completion states the model an
+        // attempt used, a FallbackUsed or
+        // BudgetDowngrade states the model the role
+        // switched to, and the record's sticky
+        // fallback map states the model a switch
+        // persisted before the segment died, so a role
+        // missing from the record map floors at the
+        // last model its sources state. The floor
+        // raises, never lowers: a role the record
+        // states keeps its stated model (a stale
+        // seeded fallback and a parallel child's
+        // switch can legitimately leave the terminal
+        // map stating another), and an honest terminal
+        // map reads exactly as before.
+        let root = temp_root("summary-models-floor");
+        let call = |run_id: &str, role: &str, model: &str| {
+            AgentEvent::new(
+                run_id,
+                1,
+                11,
+                AgentEventKind::ModelCall {
+                    role: role.to_string(),
+                    model: model.to_string(),
+                    system_bytes: 100,
+                    user_bytes: 900,
+                    completion_bytes: 50,
+                    latency_ms: 300,
+                    succeeded: true,
+                },
+            )
+        };
+        let seed = |run_id: &str,
+                    models_used: &[(&str, &str)],
+                    fallback_models: &[(&str, &str)],
+                    events: Vec<AgentEvent>| {
+            let mut record = RunRecord::new(run_id, "task", "code");
+            record.models_used = models_used
+                .iter()
+                .map(|(role, model)| (role.to_string(), model.to_string()))
+                .collect();
+            record.fallback_models = fallback_models
+                .iter()
+                .map(|(role, model)| (role.to_string(), model.to_string()))
+                .collect();
+            save_record(&root, &record).unwrap();
+            std::fs::create_dir_all(runs_dir(&root)).unwrap();
+            let lines: Vec<String> = events.iter().map(|event| event.to_json_line()).collect();
+            std::fs::write(
+                events_path(&root, run_id),
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    lines.join("\n") + "\n"
+                },
+            )
+            .unwrap();
+            let summary = summarize_run(&root, run_id).unwrap();
+            let (_, honesty) = floored_run_state(&root, &record);
+            let mut floored = record.clone();
+            floor_record_at_stated_sources(&root, &mut floored);
+            (summary, honesty, floored)
+        };
+        let map = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(role, model)| (role.to_string(), model.to_string()))
+                .collect::<BTreeMap<String, String>>()
+        };
+        type ModelShape = (
+            BTreeMap<String, String>,
+            BTreeMap<String, String>,
+            BTreeMap<String, String>,
+            Vec<String>,
+        );
+        let stated = |summary: &RunSummary,
+                      honesty: &FlooredRunHonesty,
+                      floored: &RunRecord|
+         -> ModelShape {
+            (
+                summary.models_used.clone(),
+                honesty.models_used.clone(),
+                floored.models_used.clone(),
+                summary.same_model_roles.clone(),
+            )
+        };
+        let mut shapes: Vec<(ModelShape, ModelShape)> = Vec::new();
+        // Died mid-run: no terminal map, calls and a
+        // switch state both seats; the last stated
+        // model per role is the floor, and the coder
+        // seat on the Boss model is named.
+        let (summary, honesty, floored) = seed(
+            "run-models-died",
+            &[],
+            &[],
+            vec![
+                call("run-models-died", "boss", "boss-model"),
+                call("run-models-died", "code", "coder:paid"),
+                AgentEvent::new(
+                    "run-models-died",
+                    1,
+                    12,
+                    AgentEventKind::FallbackUsed {
+                        role: "code".to_string(),
+                        failed_model: "coder:paid".to_string(),
+                        reason: "http 429 rate limit".to_string(),
+                        next_model: "boss-model".to_string(),
+                    },
+                ),
+            ],
+        );
+        let wanted = map(&[("boss", "boss-model"), ("code", "boss-model")]);
+        shapes.push((
+            stated(&summary, &honesty, &floored),
+            (
+                wanted.clone(),
+                wanted.clone(),
+                wanted,
+                vec!["code".to_string()],
+            ),
+        ));
+        // The opening map and a downgrade state roles
+        // no call reached yet.
+        let (summary, honesty, floored) = seed(
+            "run-models-opening",
+            &[("boss", "boss-model")],
+            &[],
+            vec![
+                AgentEvent::new(
+                    "run-models-opening",
+                    0,
+                    1,
+                    AgentEventKind::RunStarted {
+                        task: "task".to_string(),
+                        mode: "code".to_string(),
+                        models: map(&[("boss", "boss-model"), ("judge", "judge-model")]),
+                        max_steps: 20,
+                        max_cost_micros: 0,
+                        run_timeout_ms: 600_000,
+                    },
+                ),
+                AgentEvent::new(
+                    "run-models-opening",
+                    1,
+                    12,
+                    AgentEventKind::BudgetDowngrade {
+                        role: "debug".to_string(),
+                        from_model: "coder:paid".to_string(),
+                        to_model: "coder:free".to_string(),
+                        spent_micros: 800,
+                        cap_micros: 1_000,
+                        basis: "pricing".to_string(),
+                    },
+                ),
+            ],
+        );
+        let wanted = map(&[
+            ("boss", "boss-model"),
+            ("debug", "coder:free"),
+            ("judge", "judge-model"),
+        ]);
+        shapes.push((
+            stated(&summary, &honesty, &floored),
+            (wanted.clone(), wanted.clone(), wanted, Vec::new()),
+        ));
+        // A persisted sticky fallback states a role
+        // the lagging map never reached, beside a
+        // Completion stating another missing role.
+        let (summary, honesty, floored) = seed(
+            "run-models-fallback",
+            &[],
+            &[("code", "coder:free")],
+            vec![AgentEvent::new(
+                "run-models-fallback",
+                1,
+                11,
+                AgentEventKind::Completion {
+                    role: "finder".to_string(),
+                    model: "finder-model".to_string(),
+                    cost_micros: 10,
+                    total_cost_micros: 10,
+                    role_total_cost_micros: 10,
+                },
+            )],
+        );
+        let wanted = map(&[("code", "coder:free"), ("finder", "finder-model")]);
+        shapes.push((
+            stated(&summary, &honesty, &floored),
+            (wanted.clone(), wanted.clone(), wanted, Vec::new()),
+        ));
+        // Survivors bind as before: an honest terminal
+        // map, and a record-stated role beside an
+        // event stating another model for it.
+        let (summary, honesty, floored) = seed(
+            "run-models-honest",
+            &[("boss", "boss-model"), ("code", "coder:free")],
+            &[("code", "coder:free")],
+            vec![call("run-models-honest", "code", "coder:free")],
+        );
+        let wanted = map(&[("boss", "boss-model"), ("code", "coder:free")]);
+        shapes.push((
+            stated(&summary, &honesty, &floored),
+            (wanted.clone(), wanted.clone(), wanted, Vec::new()),
+        ));
+        let (summary, honesty, floored) = seed(
+            "run-models-stated",
+            &[("code", "coder:paid")],
+            &[("code", "coder:free")],
+            vec![call("run-models-stated", "code", "coder:free")],
+        );
+        let wanted = map(&[("code", "coder:paid")]);
+        shapes.push((
+            stated(&summary, &honesty, &floored),
+            (wanted.clone(), wanted.clone(), wanted, Vec::new()),
+        ));
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted)| actual != wanted)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "summary models lagging event or fallback statements: {lagging:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -3893,6 +3893,9 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         }
                     }
                     doc["cost_by_role"] = json!(honesty.cost_by_role);
+                    // ADR-587: status states the floored
+                    // models the digest states.
+                    doc["models_used"] = json!(honesty.models_used);
                     match &honesty.usage_by_role {
                         Some(usage) => doc["usage_by_role"] = json!(usage),
                         None => {
