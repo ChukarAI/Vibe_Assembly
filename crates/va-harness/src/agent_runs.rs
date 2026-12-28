@@ -4123,7 +4123,56 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                             && summary.unknown_cost_calls.is_none_or(|n| n > 0)
                     }
                 };
+                // ADR-599: the digest states counts
+                // its own detail bounds, beside the
+                // ending and trio above. The builder
+                // caps each detail list at the first
+                // three stated entries, counts a
+                // nonstandard retry only inside a
+                // declared spec, verifies at most
+                // the eight claimed locations a
+                // Finder dispatch allows, truncates
+                // its lines at twenty under its
+                // headline, states one open item
+                // beside a non-ok ending and none
+                // beside ok, and embeds only
+                // receipts the log validated
+                // (ADR-305). A shorter detail list
+                // beside its count (the pre-detail
+                // shape) binds as before; the
+                // headline, line, and open-item
+                // wording stays stated.
+                let counts_bind = summary.fallback_detail.len() <= 3
+                    && summary.fallback_detail.len() as u64 <= u64::from(summary.fallbacks_used)
+                    && summary
+                        .fallback_detail
+                        .iter()
+                        .all(|entry| !entry.trim().is_empty())
+                    && summary.budget_downgrade_detail.len() <= 3
+                    && summary.budget_downgrade_detail.len() as u64
+                        <= u64::from(summary.budget_downgrades)
+                    && summary
+                        .budget_downgrade_detail
+                        .iter()
+                        .all(|entry| !entry.trim().is_empty())
+                    && summary.slice_specs_nonstandard_retry <= summary.slice_specs_declared
+                    && u64::from(summary.finder_verified) + u64::from(summary.finder_dropped)
+                        <= 8 * u64::from(summary.finder_dispatches)
+                    && !summary.headline.trim().is_empty()
+                    && (1..=20).contains(&summary.lines.len())
+                    && summary.lines.first() == Some(&summary.headline)
+                    && summary.lines.iter().all(|line| !line.trim().is_empty())
+                    && if summary.status == "ok" {
+                        summary.open_items.is_empty()
+                    } else {
+                        summary.open_items.len() == 1 && !summary.open_items[0].trim().is_empty()
+                    }
+                    && summary
+                        .slice_receipts
+                        .iter()
+                        .all(|receipt| crate::receipt::validate_receipt_shape(receipt).is_ok());
                 trio_binds
+                    && counts_bind
                     && summary.status == *status
                     && summary.error == *error
                     && summary.error_kind == *error_kind
@@ -15908,6 +15957,8 @@ mod tests {
         ok_summary.failure_category = None;
         ok_summary.next_action = NextAction::NoneComplete;
         ok_summary.next_action_detail = "run complete".to_string();
+        // ADR-599: an ok digest states no open item.
+        ok_summary.open_items.clear();
         let stated = [
             error_event(Some(base.clone())),
             error_event(Some(floored)),
@@ -21203,6 +21254,236 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-plan-files").unwrap();
         assert_eq!(events.len(), 5);
         assert_eq!(skipped, 8);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_summary_must_state_counts_its_detail_bounds() {
+        // ADR-599: the embedded digest states counts
+        // its own detail bounds, beside the ending
+        // ADR-581 judges and the trio ADR-596 judges.
+        // The boundary judged the digest beside the
+        // ending, never the digest beside itself, so
+        // a crafted log stating fallback detail
+        // beside no fallback, a nonstandard retry
+        // beside no declared spec, nine verified
+        // finder locations beside one dispatch, an
+        // ok digest beside an open item, and a
+        // receipt no slice minted read clean, and
+        // the replay certified a digest no writer
+        // built. The one builder caps each detail
+        // list at the first three stated entries,
+        // counts a nonstandard retry only inside a
+        // declared spec, verifies at most the eight
+        // claimed locations a dispatch allows,
+        // truncates its lines at twenty under its
+        // headline, states one open item beside a
+        // non-ok ending and none beside ok, and
+        // embeds only receipts the log validated.
+        // Boundary counts, a stated detail list
+        // shorter than its count (the pre-detail
+        // shape), and a valid embedded receipt bind
+        // as before; the headline, line, and
+        // open-item wording stays stated.
+        let root = temp_root("event-terminal-summary-counts");
+        let mut record = RunRecord::new("run-summary-counts", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.steps = 1;
+        record.patches = 1;
+        record.verifications = 1;
+        record.cost_micros = 100;
+        record.duration_ms = 50;
+        record.files_touched = vec!["src/lib.rs".to_string()];
+        record.error = Some("ended".to_string());
+        record.error_kind = Some("error".to_string());
+        record.stop_reason = Some(StopReason::Other);
+        record.failure_category = Some(FailureCategory::Unclassified);
+        record.finished_at_ms = Some(record.started_at_ms);
+        save_record(&root, &record).unwrap();
+        let base = summarize_run(&root, "run-summary-counts").unwrap();
+        let detail = base.next_action_detail.clone();
+        let finished = |ok: bool, summary: RunSummary| {
+            AgentEvent::new(
+                "run-summary-counts",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: if ok { "ok" } else { "error" }.to_string(),
+                    steps: 1,
+                    patches: 1,
+                    verifications: 1,
+                    cost_micros: 100,
+                    duration_ms: 50,
+                    files_touched: vec!["src/lib.rs".to_string()],
+                    error: (!ok).then(|| "ended".to_string()),
+                    error_kind: (!ok).then(|| "error".to_string()),
+                    stop_reason: if ok {
+                        StopReason::Complete
+                    } else {
+                        StopReason::Other
+                    },
+                    budget_kind: None,
+                    failure_category: (!ok).then_some(FailureCategory::Unclassified),
+                    next_action: if ok {
+                        NextAction::NoneComplete
+                    } else {
+                        NextAction::Inspect
+                    },
+                    next_action_detail: if ok {
+                        "run complete".to_string()
+                    } else {
+                        detail.clone()
+                    },
+                    summary: Some(Box::new(summary)),
+                },
+            )
+        };
+        let receipt = |patches: u32| SliceReceipt {
+            step: 1,
+            action: "patch src/lib.rs".to_string(),
+            outcome: "applied".to_string(),
+            models: vec!["coder:free".to_string()],
+            calls: 1,
+            failed_calls: 0,
+            prompt_bytes: 1_000,
+            completion_bytes: 50,
+            boss_calls: 0,
+            boss_prompt_bytes: 0,
+            boss_completion_bytes: 0,
+            coder_calls: 1,
+            coder_prompt_bytes: 1_000,
+            coder_completion_bytes: 50,
+            latency_ms_total: 900,
+            latency_ms_max: 900,
+            patches,
+            gate_command: None,
+            gate_passed: None,
+            gate_tree: None,
+            cost_state: CostState::Measured,
+            measured_cost_micros: Some(100),
+            priced_calls: 1,
+            unknown_cost_calls: 0,
+            quota_signals: Vec::new(),
+            detail: String::new(),
+        };
+        let mut boundary = base.clone();
+        boundary.fallbacks_used = 5;
+        boundary.fallback_detail = vec![
+            "code: a -> b (x)".to_string(),
+            "code: b -> c (x)".to_string(),
+            "code: c -> d (x)".to_string(),
+        ];
+        boundary.budget_downgrades = 2;
+        boundary.budget_downgrade_detail =
+            vec!["code: a -> b".to_string(), "debug: a -> b".to_string()];
+        boundary.slice_specs_declared = 3;
+        boundary.slice_specs_nonstandard_retry = 3;
+        boundary.finder_dispatches = 2;
+        boundary.finder_verified = 9;
+        boundary.finder_dropped = 7;
+        while boundary.lines.len() < 20 {
+            boundary.lines.push("stated line".to_string());
+        }
+        boundary.slice_receipts = vec![receipt(1)];
+        let mut ok_summary = base.clone();
+        ok_summary.status = "ok".to_string();
+        ok_summary.error = None;
+        ok_summary.error_kind = None;
+        ok_summary.stop_reason = StopReason::Complete;
+        ok_summary.failure_category = None;
+        ok_summary.next_action = NextAction::NoneComplete;
+        ok_summary.next_action_detail = "run complete".to_string();
+        ok_summary.open_items.clear();
+        let mut short_detail = base.clone();
+        short_detail.fallbacks_used = 2;
+        short_detail.budget_downgrades = 2;
+        let stated = [
+            finished(false, base.clone()),
+            finished(false, boundary),
+            finished(true, ok_summary.clone()),
+            finished(false, short_detail),
+        ];
+        let mutated = |change: &dyn Fn(&mut RunSummary)| {
+            let mut summary = base.clone();
+            change(&mut summary);
+            finished(false, summary)
+        };
+        let mut ok_open = ok_summary;
+        ok_open.open_items = vec!["resume it".to_string()];
+        let impossible = [
+            mutated(&|s| s.fallback_detail = vec!["code: a -> b (x)".to_string()]),
+            mutated(&|s| {
+                s.fallbacks_used = 9;
+                s.fallback_detail = vec!["x".to_string(); 4];
+            }),
+            mutated(&|s| {
+                s.fallbacks_used = 1;
+                s.fallback_detail = vec![" ".to_string()];
+            }),
+            mutated(&|s| s.budget_downgrade_detail = vec!["code: a -> b".to_string()]),
+            mutated(&|s| {
+                s.budget_downgrades = 9;
+                s.budget_downgrade_detail = vec!["x".to_string(); 4];
+            }),
+            mutated(&|s| {
+                s.budget_downgrades = 1;
+                s.budget_downgrade_detail = vec![" ".to_string()];
+            }),
+            mutated(&|s| {
+                s.slice_specs_declared = 1;
+                s.slice_specs_nonstandard_retry = 2;
+            }),
+            mutated(&|s| {
+                s.finder_dispatches = 1;
+                s.finder_verified = 9;
+            }),
+            mutated(&|s| {
+                s.finder_dispatches = 1;
+                s.finder_verified = 5;
+                s.finder_dropped = 4;
+            }),
+            mutated(&|s| {
+                while s.lines.len() < 21 {
+                    s.lines.push("stated line".to_string());
+                }
+            }),
+            mutated(&|s| s.lines.clear()),
+            mutated(&|s| s.headline = " ".to_string()),
+            mutated(&|s| s.lines[0] = "another headline".to_string()),
+            mutated(&|s| s.open_items.clear()),
+            mutated(&|s| s.open_items.push("another item".to_string())),
+            mutated(&|s| s.open_items = vec![" ".to_string()]),
+            finished(true, ok_open),
+            mutated(&|s| s.slice_receipts = vec![receipt(2)]),
+            mutated(&|s| {
+                let mut bad = receipt(1);
+                bad.outcome = "banana".to_string();
+                s.slice_receipts = vec![bad];
+            }),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-summary-counts"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-summary-counts").unwrap();
+        assert_eq!(events.len(), stated.len(), "only the bounded digests bind");
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the unbounded digests skip and count"
+        );
+        append_event(&root, "run-summary-counts", &impossible[0]);
+        append_event(&root, "run-summary-counts", &impossible[16]);
+        let (events, skipped) = read_events(&root, "run-summary-counts").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
