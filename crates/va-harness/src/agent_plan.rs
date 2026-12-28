@@ -376,7 +376,15 @@ fn validate_plan_shape(plan: &PlanRecord) -> Result<(), String> {
         }
     }
     for step in &plan.steps {
-        for file in &step.files_touched {
+        for (index, file) in step.files_touched.iter().enumerate() {
+            // ADR-568: a step states each touched file
+            // once, as the plan list already must above.
+            if step.files_touched[..index].contains(file) {
+                return Err(format!(
+                    "step `{}` files_touched lists `{file}` twice; the touched files are stated once each",
+                    step.id
+                ));
+            }
             if file.trim().is_empty() {
                 return Err(format!(
                     "step `{}` files_touched carries a blank entry; a blank entry names no file",
@@ -493,6 +501,78 @@ fn validate_plan_shape(plan: &PlanRecord) -> Result<(), String> {
                 "pending step `{}` carries a run_id, cost, or touched files; a pending step has not run",
                 step.id
             ));
+        }
+    }
+    // ADR-568: the plan states an ending its writer
+    // stamped, as a run record states a stop its ending
+    // stamped (ADR-565). Both failure writers stamp the
+    // same error and error_kind on the failed step and
+    // the plan (the model result verbatim, or the caller
+    // summary beside caller_step_failed, absent beside
+    // an omitted summary), the outcome boundary refuses
+    // a blank summary (ADR-350), and a stated kind names
+    // its kind; a crafted failed plan stating another
+    // ending than its failed step, or a blank error,
+    // kind, or summary, validated clean and plan status
+    // and result certified two endings at once. The
+    // error kind's vocabulary is not judged beyond its
+    // stated shape, and caller-attested file paths state
+    // facts no boundary here re-derives.
+    if plan.error.as_deref().is_some_and(|e| e.trim().is_empty()) {
+        return Err("plan error is blank; a stated error names the failure".to_string());
+    }
+    if plan
+        .error_kind
+        .as_deref()
+        .is_some_and(|k| k.trim().is_empty() || k.trim() != k)
+    {
+        return Err(format!(
+            "plan error_kind states `{}`; a stated error kind names its kind",
+            plan.error_kind.as_deref().unwrap_or("")
+        ));
+    }
+    for step in &plan.steps {
+        if step.error.as_deref().is_some_and(|e| e.trim().is_empty()) {
+            return Err(format!(
+                "step `{}` error is blank; a stated error names the failure",
+                step.id
+            ));
+        }
+        if step
+            .error_kind
+            .as_deref()
+            .is_some_and(|k| k.trim().is_empty() || k.trim() != k)
+        {
+            return Err(format!(
+                "step `{}` error_kind states `{}`; a stated error kind names its kind",
+                step.id,
+                step.error_kind.as_deref().unwrap_or("")
+            ));
+        }
+        if step
+            .outcome_summary
+            .as_deref()
+            .is_some_and(|summary| summary.trim().is_empty())
+        {
+            return Err(format!(
+                "step `{}` outcome_summary is blank; a stated summary names what the caller did",
+                step.id
+            ));
+        }
+    }
+    if plan.status == PlanStatus::Failed {
+        let failed: Vec<&PlanStepRecord> = plan
+            .steps
+            .iter()
+            .filter(|step| step.status == PlanStepStatus::Failed)
+            .collect();
+        if let [step] = failed.as_slice() {
+            if plan.error != step.error || plan.error_kind != step.error_kind {
+                return Err(format!(
+                    "plan error states {:?} beside error_kind {:?} but failed step `{}` states {:?} beside {:?}; a failed plan states its failed step's ending",
+                    plan.error, plan.error_kind, step.id, step.error, step.error_kind
+                ));
+            }
         }
     }
     let count = |wanted: PlanStepStatus| {
@@ -1522,6 +1602,21 @@ pub fn submit_plan_step_outcome(
             "submit a non-empty summary, or omit it",
         ));
     }
+    // ADR-568: a repeated stated file would record the
+    // step touching it twice; refuse it at the boundary
+    // the blank entry already refuses at.
+    if outcome
+        .files_touched
+        .iter()
+        .enumerate()
+        .any(|(index, f)| outcome.files_touched[..index].contains(f))
+    {
+        return Err(AgentError::new(
+            "invalid_outcome",
+            "outcome files_touched lists a file twice; name each file touched once",
+            "submit each touched file once in files_touched",
+        ));
+    }
     if outcome.files_touched.iter().any(|f| f.trim().is_empty()) {
         return Err(AgentError::new(
             "invalid_outcome",
@@ -2401,6 +2496,10 @@ mod tests {
             v["error_kind"] = "caller_step_failed".into();
             v["steps"][0]["status"] = "failed".into();
             v["steps"][0]["error"] = "boom".into();
+            // ADR-568: the failed step states the same
+            // ending the plan states.
+            v["steps"][0]["error_kind"] = "caller_step_failed".into();
+            v["steps"][0]["outcome_summary"] = "boom".into();
         });
         survivor(&|v| {
             v["status"] = "done".into();
@@ -2498,6 +2597,11 @@ mod tests {
             &|v| v["files_touched"] = serde_json::json!(["src/a.rs", "  "]),
             "blank",
         );
+        // ADR-568: a step states each touched file once.
+        case(
+            &|v| v["steps"][0]["files_touched"] = serde_json::json!(["src/a.rs", "src/a.rs"]),
+            "twice",
+        );
         for (value, needle) in &cases {
             write(value);
             let err = load_plan(&root, "plan-files").unwrap_err();
@@ -2508,8 +2612,7 @@ mod tests {
             );
         }
         // Survivors: the exact union, the append-only
-        // superset a retry leaves, a caller outcome's
-        // duplicate step entry, and a needs-caller retry
+        // superset a retry leaves, and a needs-caller retry
         // still stating its failed attempt's files.
         let mut survivors: Vec<serde_json::Value> = vec![base.clone()];
         let mut survivor = |mutate: &dyn Fn(&mut serde_json::Value)| {
@@ -2518,9 +2621,6 @@ mod tests {
             survivors.push(value);
         };
         survivor(&|v| v["files_touched"] = serde_json::json!(["src/old.rs", "src/a.rs"]));
-        survivor(&|v| {
-            v["steps"][0]["files_touched"] = serde_json::json!(["src/a.rs", "src/a.rs"]);
-        });
         survivor(&|v| {
             v["status"] = "awaiting_caller".into();
             v["steps"][0]["status"] = "needs_caller".into();
@@ -3057,5 +3157,126 @@ mod tests {
                 .unwrap_or_else(|e| panic!("survivor {value}: {}", e.message));
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_must_state_an_ending_its_writer_stamped() {
+        // ADR-568: the plan and step error fields state
+        // the one ending the writer stamped on both.
+        fn failed_plan() -> PlanRecord {
+            PlanRecord {
+                plan_id: "plan-ending".to_string(),
+                status: PlanStatus::Failed,
+                steps: vec![PlanStepRecord {
+                    id: "step-1".to_string(),
+                    role: "code".to_string(),
+                    task: "do it".to_string(),
+                    mode: None,
+                    status: PlanStepStatus::Failed,
+                    run_id: None,
+                    cost_micros: 0,
+                    files_touched: vec!["a.rs".to_string()],
+                    error: Some("boom".to_string()),
+                    error_kind: Some("gate_failed".to_string()),
+                    outcome_summary: None,
+                }],
+                created_at_ms: 1_000,
+                finished_at_ms: Some(2_000),
+                total_cost_micros: 0,
+                files_touched: vec!["a.rs".to_string()],
+                error: Some("boom".to_string()),
+                error_kind: Some("gate_failed".to_string()),
+            }
+        }
+        let mut refused: Vec<PlanRecord> = Vec::new();
+        // The plan states another ending than its failed step.
+        let mut plan = failed_plan();
+        plan.error = Some("another boom".to_string());
+        refused.push(plan);
+        let mut plan = failed_plan();
+        plan.error_kind = Some("scope_denied".to_string());
+        refused.push(plan);
+        let mut plan = failed_plan();
+        plan.error = None;
+        refused.push(plan);
+        // A blank error, kind, or outcome summary names nothing.
+        let mut plan = failed_plan();
+        plan.error = Some("  ".to_string());
+        plan.steps[0].error = Some("  ".to_string());
+        refused.push(plan);
+        let mut plan = failed_plan();
+        plan.error_kind = Some(" gate_failed".to_string());
+        plan.steps[0].error_kind = Some(" gate_failed".to_string());
+        refused.push(plan);
+        let mut plan = failed_plan();
+        plan.steps[0].outcome_summary = Some(" ".to_string());
+        refused.push(plan);
+        // A step states a touched file twice.
+        let mut plan = failed_plan();
+        plan.steps[0].files_touched = vec!["a.rs".to_string(), "a.rs".to_string()];
+        refused.push(plan);
+        for (index, plan) in refused.iter().enumerate() {
+            assert!(
+                validate_plan_shape(plan).is_err(),
+                "seeded plan {index} validated clean: {plan:?}"
+            );
+        }
+        // Stated histories bind: model failure, caller
+        // failure with and without its summary, caller done.
+        let mut bound: Vec<PlanRecord> = Vec::new();
+        bound.push(failed_plan());
+        let mut plan = failed_plan();
+        plan.error = Some("caller could not".to_string());
+        plan.error_kind = Some("caller_step_failed".to_string());
+        plan.steps[0].error = Some("caller could not".to_string());
+        plan.steps[0].error_kind = Some("caller_step_failed".to_string());
+        plan.steps[0].outcome_summary = Some("caller could not".to_string());
+        bound.push(plan);
+        let mut plan = failed_plan();
+        plan.error = None;
+        plan.error_kind = Some("caller_step_failed".to_string());
+        plan.steps[0].error = None;
+        plan.steps[0].error_kind = Some("caller_step_failed".to_string());
+        bound.push(plan);
+        let mut plan = failed_plan();
+        plan.status = PlanStatus::Pending;
+        plan.finished_at_ms = None;
+        plan.error = None;
+        plan.error_kind = None;
+        plan.steps[0].status = PlanStepStatus::Done;
+        plan.steps[0].error = None;
+        plan.steps[0].error_kind = None;
+        plan.steps[0].outcome_summary = Some("did it".to_string());
+        bound.push(plan);
+        for (index, plan) in bound.iter().enumerate() {
+            assert!(
+                validate_plan_shape(plan).is_ok(),
+                "stated plan {index} refused: {:?}",
+                validate_plan_shape(plan)
+            );
+        }
+        // The caller outcome boundary refuses a repeated
+        // file instead of recording it twice.
+        let root = temp_root();
+        let mut plan = failed_plan();
+        plan.status = PlanStatus::AwaitingCaller;
+        plan.finished_at_ms = None;
+        plan.error = None;
+        plan.error_kind = None;
+        plan.steps[0].status = PlanStepStatus::NeedsCaller;
+        plan.steps[0].error = None;
+        plan.steps[0].error_kind = None;
+        plan.steps[0].files_touched = Vec::new();
+        plan.files_touched = Vec::new();
+        save_plan(&root, &plan).unwrap();
+        let outcome = PlanStepOutcome {
+            status: Some("ok".to_string()),
+            summary: Some("did it".to_string()),
+            files_touched: vec!["a.rs".to_string(), "a.rs".to_string()],
+            cost_micros: Some(0),
+        };
+        let err = submit_plan_step_outcome(&root, &plan.plan_id, outcome).unwrap_err();
+        assert_eq!(err.code, "invalid_outcome");
+        std::fs::remove_dir_all(&root).ok();
     }
 }
