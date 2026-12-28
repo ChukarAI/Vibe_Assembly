@@ -3577,6 +3577,65 @@ fn event_plan_step_coherent(event: &AgentEvent) -> bool {
 /// re-derived from the advertised models, and
 /// cross-record agreement between a plan step and
 /// its run record stays unjudged.
+/// ADR-580: the stale-recovery evidence vocabulary
+/// both writers stamp (ADR-103, unchanged since):
+/// the dead owner process with its recorded start,
+/// or the dead workspace lock holder of this run,
+/// under the cancel prefix when cancel finalized
+/// the run instead of resume recovering it. A
+/// stated pid must be the process the evidence
+/// names.
+fn stale_detail_coherent(detail: &str, run_id: &str, pid: Option<u32>) -> bool {
+    fn named_pid(text: &str, pid: Option<u32>) -> bool {
+        text.parse::<u32>()
+            .is_ok_and(|named| named != 0 && named.to_string() == text)
+            && pid.is_none_or(|pid| text == pid.to_string())
+    }
+    let detail = detail
+        .strip_prefix("cancel finalized a stale run: ")
+        .unwrap_or(detail);
+    let Some(evidence) =
+        detail.strip_suffix("; the run was killed or crashed without a terminal state")
+    else {
+        return false;
+    };
+    if let Some(rest) = evidence.strip_prefix("owner process ") {
+        let Some((named, rest)) = rest.split_once(" is dead") else {
+            return false;
+        };
+        let rest = rest.strip_prefix(" or its pid was reused").unwrap_or(rest);
+        let Some(start) = rest
+            .strip_prefix(" (recorded start ")
+            .and_then(|start| start.strip_suffix(')'))
+        else {
+            return false;
+        };
+        let start_stated = start == "None"
+            || start
+                .strip_prefix("Some(")
+                .and_then(|digits| digits.strip_suffix(')'))
+                .is_some_and(|digits| {
+                    digits
+                        .parse::<u64>()
+                        .is_ok_and(|value| value.to_string() == digits)
+                });
+        return named_pid(named, pid) && start_stated;
+    }
+    if let Some(rest) = evidence.strip_prefix("workspace lock holder process ") {
+        let Some((named, rest)) = rest.split_once(" for run `") else {
+            return false;
+        };
+        let Some(rest) = rest
+            .strip_prefix(run_id)
+            .and_then(|rest| rest.strip_prefix("` is dead"))
+        else {
+            return false;
+        };
+        return named_pid(named, pid) && (rest.is_empty() || rest == " or its pid was reused");
+    }
+    false
+}
+
 fn event_run_opening_coherent(event: &AgentEvent) -> bool {
     match &event.kind {
         AgentEventKind::RunStarted {
@@ -3599,13 +3658,30 @@ fn event_run_opening_coherent(event: &AgentEvent) -> bool {
                 && (1..=1000).contains(max_steps)
                 && (1000..=3_600_000).contains(run_timeout_ms)
         }
-        AgentEventKind::RunResumed { reason, .. } => !reason.trim().is_empty(),
+        AgentEventKind::RunResumed { from_step, reason } => {
+            // ADR-580: the reason names the checkpoint
+            // step it resumes from, with the stale
+            // evidence appended when recovery preceded
+            // it; ADR-542 judged a reason stated, never
+            // the step beside it.
+            let plain = format!("resuming from checkpoint at step {from_step}");
+            reason.as_str() == plain
+                || reason
+                    .strip_prefix(&format!("{plain} after stale-run recovery: "))
+                    .is_some_and(|detail| stale_detail_coherent(detail, &event.run_id, None))
+        }
         AgentEventKind::StaleRunRecovered {
             previous_owner_pid,
             detail,
         } => {
-            !detail.trim().is_empty()
-                && previous_owner_pid.is_none_or(|pid| pid != 0)
+            // ADR-580: the evidence names the dead
+            // owner process or lock holder of this
+            // run, under the cancel prefix when cancel
+            // finalized it; both writers stamp the
+            // pid they proved dead, so an unstated pid
+            // is a shape no writer leaves.
+            previous_owner_pid.is_some_and(|pid| pid != 0)
+                && stale_detail_coherent(detail, &event.run_id, *previous_owner_pid)
         }
         AgentEventKind::CostEstimate {
             estimated_cost_micros,
@@ -4504,7 +4580,7 @@ fn event_connection_refused_wait_coherent(event: &AgentEvent) -> bool {
 /// clean, and the replay certified two step stories
 /// at once. The writers stamp exactly one envelope
 /// shape per family: the run layer's opening emit
-/// (started, resumed, stale recovery, estimate, and
+/// (started, resumed, estimate, and
 /// the gate baseline both emitters state before the
 /// first step) at step zero, a plan start at zero
 /// and each plan step, outcome, finish, and
@@ -4518,9 +4594,14 @@ fn event_connection_refused_wait_coherent(event: &AgentEvent) -> bool {
 /// re-derives, and bind as before.
 fn event_envelope_step_coherent(event: &AgentEvent) -> bool {
     match &event.kind {
+        // ADR-580: a stale recovery binds no envelope
+        // step here; the resume writer stamps the
+        // opening step zero and the cancel writer the
+        // step the run had reached, so binding it to
+        // zero refused the cancel writer's own event
+        // at append and skipped it in older logs.
         AgentEventKind::RunStarted { .. }
         | AgentEventKind::RunResumed { .. }
-        | AgentEventKind::StaleRunRecovered { .. }
         | AgentEventKind::CostEstimate { .. }
         | AgentEventKind::GateBaseline { .. }
         | AgentEventKind::PlanStarted { .. } => event.step == 0,
@@ -4672,8 +4753,9 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     if !event_plan_step_coherent(event) {
         return;
     }
-    // ADR-542: never persist a run-opening event
-    // stating an opening no writer made.
+    // ADR-542/580: never persist a run-opening
+    // event stating an opening or resume no writer
+    // made.
     if !event_run_opening_coherent(event) {
         return;
     }
@@ -4906,6 +4988,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // next action its ending never derived
             // is corrupt the same way, never
             // certified as the next move to take.
+            // ADR-580: a resume or stale recovery
+            // stating evidence no dead owner proved
+            // is corrupt the same way, never counted
+            // as a recovery taken.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -8109,7 +8195,7 @@ mod tests {
                 now_ms(),
                 AgentEventKind::RunResumed {
                     from_step: 0,
-                    reason: "test".to_string(),
+                    reason: "resuming from checkpoint at step 0".to_string(),
                 },
             ),
         );
@@ -8151,7 +8237,7 @@ mod tests {
                 now_ms(),
                 AgentEventKind::RunResumed {
                     from_step: 0,
-                    reason: "test".to_string(),
+                    reason: "resuming from checkpoint at step 0".to_string(),
                 },
             ),
         );
@@ -13144,6 +13230,146 @@ mod tests {
     }
 
     #[test]
+    fn run_opening_event_must_state_a_resume_its_writer_made() {
+        // ADR-580: the resume twin of the run opening
+        // (ADR-542 judged a resumed reason stated and
+        // a stale detail stated, never the shapes
+        // beside them), so a crafted log stating a
+        // resume from step three under a reason
+        // naming step seven, a stale recovery for no
+        // owner under invented evidence, and a
+        // recovery naming another process or another
+        // run read clean, and the digest counted a
+        // stale recovery no dead owner proved. The
+        // writers stamp exactly the recovery they
+        // made: the reason names the checkpoint step
+        // it resumes from, with the stale evidence
+        // appended when recovery preceded it, and
+        // the evidence names the dead owner process
+        // or lock holder of this run, under the
+        // cancel prefix when cancel finalized it.
+        // The cancel writer envelopes that recovery
+        // at the step the run had reached, not the
+        // opening step ADR-575 bound it to, so its
+        // append was silently refused and pre-575
+        // logs stating it skipped; the envelope now
+        // binds the writer shape.
+        let root = temp_root("event-resume-shape");
+        let owner = "owner process 42 is dead (recorded start Some(123456)); \
+                     the run was killed or crashed without a terminal state";
+        let resumed = |from_step: u32, reason: String| {
+            AgentEvent::new(
+                "run-resume-shape",
+                0,
+                11,
+                AgentEventKind::RunResumed { from_step, reason },
+            )
+        };
+        let stale = |step: u32, pid: Option<u32>, detail: String| {
+            AgentEvent::new(
+                "run-resume-shape",
+                step,
+                11,
+                AgentEventKind::StaleRunRecovered {
+                    previous_owner_pid: pid,
+                    detail,
+                },
+            )
+        };
+        let impossible = [
+            resumed(3, "resuming from checkpoint at step 7".to_string()),
+            resumed(3, "resuming".to_string()),
+            resumed(
+                3,
+                "resuming from checkpoint at step 3 after stale-run recovery: owner dead"
+                    .to_string(),
+            ),
+            stale(0, Some(42), "owner pid 42 is gone".to_string()),
+            stale(0, None, "recorded owner is gone".to_string()),
+            stale(
+                0,
+                Some(42),
+                "owner process 43 is dead (recorded start None); \
+                 the run was killed or crashed without a terminal state"
+                    .to_string(),
+            ),
+            stale(
+                0,
+                Some(42),
+                "workspace lock holder process 42 for run `other-run` is dead; \
+                 the run was killed or crashed without a terminal state"
+                    .to_string(),
+            ),
+            stale(
+                5,
+                Some(42),
+                "cancel finalized a stale run: owner dead".to_string(),
+            ),
+        ];
+        let stated = [
+            resumed(3, "resuming from checkpoint at step 3".to_string()),
+            resumed(0, "resuming from checkpoint at step 0".to_string()),
+            resumed(
+                3,
+                format!("resuming from checkpoint at step 3 after stale-run recovery: {owner}"),
+            ),
+            stale(0, Some(42), owner.to_string()),
+            stale(
+                0,
+                Some(42),
+                "owner process 42 is dead or its pid was reused (recorded start None); \
+                 the run was killed or crashed without a terminal state"
+                    .to_string(),
+            ),
+            stale(
+                0,
+                Some(42),
+                "workspace lock holder process 42 for run `run-resume-shape` is dead; \
+                 the run was killed or crashed without a terminal state"
+                    .to_string(),
+            ),
+            stale(
+                5,
+                Some(42),
+                format!("cancel finalized a stale run: {owner}"),
+            ),
+            resumed(
+                3,
+                "resuming from checkpoint at step 3 after stale-run recovery: \
+                 workspace lock holder process 42 for run `run-resume-shape` is dead \
+                 or its pid was reused; the run was killed or crashed without a \
+                 terminal state"
+                    .to_string(),
+            ),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-resume-shape"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-resume-shape").unwrap();
+        assert_eq!(events.len(), stated.len(), "only the stated resumes bind");
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the invented resumes skip and count"
+        );
+        append_event(&root, "run-resume-shape", &impossible[0]);
+        append_event(&root, "run-resume-shape", &impossible[3]);
+        append_event(&root, "run-resume-shape", &stated[6]);
+        let (events, skipped) = read_events(&root, "run-resume-shape").unwrap();
+        assert_eq!(events.len(), stated.len() + 1);
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn gate_baseline_event_must_state_a_baseline_its_writer_captured() {
         // ADR-576: the event twin of the recorded
         // baseline shape (ADR-540 judged the source,
@@ -13682,11 +13908,16 @@ mod tests {
             }),
             event(AgentEventKind::StaleRunRecovered {
                 previous_owner_pid: Some(4242),
-                detail: "owner pid 4242 is gone".to_string(),
+                detail: "owner process 4242 is dead (recorded start None); \
+                         the run was killed or crashed without a terminal state"
+                    .to_string(),
             }),
             event(AgentEventKind::StaleRunRecovered {
-                previous_owner_pid: None,
-                detail: "recorded owner is gone".to_string(),
+                previous_owner_pid: Some(4242),
+                detail: "workspace lock holder process 4242 for run `run-open` \
+                         is dead; the run was killed or crashed without a \
+                         terminal state"
+                    .to_string(),
             }),
             estimate(Some(0), "offline mock makes no Router calls"),
             estimate(
@@ -14381,23 +14612,17 @@ mod tests {
             )
         };
         // A crafted log, seeded line by line the way a
-        // stranger checkout seeds it: eighteen envelope
-        // shapes no writer could leave beside fourteen
-        // stated ones.
+        // stranger checkout seeds it: seventeen envelope
+        // shapes no writer could leave beside fifteen
+        // stated ones (ADR-580: the stale recovery at
+        // the cancel writer's step is a stated one).
         let impossible = [
             started(7),
             event(
                 1,
                 AgentEventKind::RunResumed {
                     from_step: 3,
-                    reason: "resuming".to_string(),
-                },
-            ),
-            event(
-                2,
-                AgentEventKind::StaleRunRecovered {
-                    previous_owner_pid: Some(42),
-                    detail: "owner dead".to_string(),
+                    reason: "resuming from checkpoint at step 3".to_string(),
                 },
             ),
             event(
@@ -14456,7 +14681,17 @@ mod tests {
                 0,
                 AgentEventKind::RunResumed {
                     from_step: 3,
-                    reason: "resuming".to_string(),
+                    reason: "resuming from checkpoint at step 3".to_string(),
+                },
+            ),
+            event(
+                2,
+                AgentEventKind::StaleRunRecovered {
+                    previous_owner_pid: Some(42),
+                    detail: "cancel finalized a stale run: owner process 42 \
+                             is dead (recorded start None); the run was \
+                             killed or crashed without a terminal state"
+                        .to_string(),
                 },
             ),
             baseline(0),
@@ -14485,9 +14720,9 @@ mod tests {
             .collect();
         std::fs::write(events_path(&root, "run-envelope"), lines.join("\n") + "\n").unwrap();
         let (events, skipped) = read_events(&root, "run-envelope").unwrap();
-        assert_eq!(events.len(), 14, "only the stated envelopes bind");
+        assert_eq!(events.len(), 15, "only the stated envelopes bind");
         assert_eq!(
-            skipped, 18,
+            skipped, 17,
             "the impossible envelopes are skipped and counted"
         );
         // The writer side refuses the same shapes: an
@@ -14495,8 +14730,8 @@ mod tests {
         append_event(&root, "run-envelope", &started(7));
         append_event(&root, "run-envelope", &receipt(9, 1));
         let (events, skipped) = read_events(&root, "run-envelope").unwrap();
-        assert_eq!(events.len(), 14);
-        assert_eq!(skipped, 18);
+        assert_eq!(events.len(), 15);
+        assert_eq!(skipped, 17);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -17839,7 +18074,7 @@ mod tests {
             1,
             AgentEventKind::RunResumed {
                 from_step: 0,
-                reason: "again".to_string(),
+                reason: "resuming from checkpoint at step 0".to_string(),
             },
         )
         .to_json_line();
