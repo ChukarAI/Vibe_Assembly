@@ -6209,6 +6209,7 @@ mod tests {
         let root = temp_root("show-receipts");
         let mut record = RunRecord::new("run-show-receipts", "do a thing", "code");
         record.status = RunStatus::Error;
+        record.error = Some("boom".to_string());
         record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         append_event(

@@ -889,6 +889,97 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
                 .to_string(),
         );
     }
+    // ADR-564: the record states progress and an
+    // ending its writer made, as a step or terminal
+    // event already must (ADR-549, ADR-546). The sink
+    // stamps steps, current step, and current action
+    // together at a finished step and appends that
+    // step's checkpoint (an early checkpoint states
+    // the completed count so far), the terminal write
+    // stamps the cumulative step count at or past
+    // every checkpoint and the deduplicated touched
+    // files, and every non-ok terminal write,
+    // cancel-finalize included, stamps its stated
+    // error beside a stated kind or, for stagnation
+    // and the plain refusal, no kind; a crafted record
+    // stating checkpoints past its steps, blank and
+    // repeated files, and a failed ending naming no
+    // error validated clean and status certified
+    // progress no writer made. A chat record's one
+    // step beside no current step, repeated checkpoint
+    // steps across segments, and separator-variant
+    // file spellings bind as before; checkpoint at_ms
+    // states segment elapsed and can fall across a
+    // resume, the session head and the current
+    // action's label vocabulary are not re-derived,
+    // and the error kind's vocabulary is not judged
+    // beyond its stated shape.
+    for (index, checkpoint) in record.checkpoints.iter().enumerate() {
+        if checkpoint.step > record.steps {
+            return Err(format!(
+                "run record checkpoints states step {} past steps {}; \
+                 a checkpoint states a step the run reached; refusing",
+                checkpoint.step, record.steps
+            ));
+        }
+        if index > 0 && checkpoint.step < record.checkpoints[index - 1].step {
+            return Err(format!(
+                "run record checkpoints states step {} after step {}; \
+                 checkpoints state the steps in order; refusing",
+                checkpoint.step,
+                record.checkpoints[index - 1].step
+            ));
+        }
+    }
+    if record.current_step > record.steps {
+        return Err(format!(
+            "run record current_step is {} past steps {}; \
+             the current step is a step the run reached; refusing",
+            record.current_step, record.steps
+        ));
+    }
+    if let Some(action) = &record.current_action {
+        if action.trim().is_empty() {
+            return Err(
+                "run record current_action is blank; a stated current action names the step's action; refusing"
+                    .to_string(),
+            );
+        }
+    }
+    for (index, file) in record.files_touched.iter().enumerate() {
+        if file.trim().is_empty() {
+            return Err(
+                "run record files_touched carries a blank entry; a blank entry names no file; refusing"
+                    .to_string(),
+            );
+        }
+        if record.files_touched[..index].contains(file) {
+            return Err(format!(
+                "run record files_touched lists `{file}` twice; \
+                 the touched files are stated once each; refusing"
+            ));
+        }
+    }
+    if record.status.is_terminal() && record.status != RunStatus::Ok {
+        match &record.error {
+            Some(error) if !error.trim().is_empty() => {}
+            _ => {
+                return Err(format!(
+                    "run record is `{}` but states no error; \
+                     every non-ok terminal write stamps its error; refusing",
+                    record.status.as_str()
+                ));
+            }
+        }
+    }
+    if let Some(kind) = &record.error_kind {
+        if kind.trim().is_empty() || kind.trim() != kind.as_str() {
+            return Err(format!(
+                "run record error_kind states `{kind}`; \
+                 a stated error kind names its kind; refusing"
+            ));
+        }
+    }
     // ADR-513: the cost trio must agree the way the
     // writer's combined-cost rule leaves it (ADR-143),
     // as slice receipts already must (ADR-305): measured
@@ -7285,6 +7376,7 @@ mod tests {
         assert!(validate_record_shape(&base()).is_ok());
         for mode in ["code", "web", "debug"] {
             let mut r = RunRecord::new("run-chat-checkpoints", "task", mode);
+            r.steps = 40;
             r.checkpoints.push(RunCheckpoint {
                 step: 40,
                 session_head: Some(7),
@@ -7670,6 +7762,156 @@ mod tests {
     }
 
     #[test]
+    fn run_record_must_state_progress_and_an_ending_its_writer_made() {
+        // ADR-564: the record twin of the step and
+        // terminal event shapes ADR-549 and ADR-546
+        // judge. A StepFinished or RunFinished event
+        // stating an impossible ending is skipped and
+        // counted, but the record stating the same
+        // progress was judged nowhere: a crafted record
+        // stating checkpoints past its step count in
+        // decreasing order, a current step past its
+        // steps beside a blank current action, blank
+        // and repeated touched files, and a failed
+        // ending naming no error validated clean, and
+        // status, list, and result certified progress
+        // and an ending no writer made. The writer
+        // stamps steps, current step, and current
+        // action together at a finished step and
+        // appends that step's checkpoint (an early
+        // checkpoint states the completed count so
+        // far), the terminal write stamps the
+        // cumulative step count at or past every
+        // checkpoint and the deduplicated touched
+        // files, and every non-ok terminal write,
+        // cancel-finalize included, stamps its stated
+        // error beside a stated kind or, for
+        // stagnation and the plain refusal, no kind.
+        // A chat record's one step beside no current
+        // step, repeated checkpoint steps across
+        // segments, separator-variant file spellings,
+        // and a kindless stagnation or refusal bind as
+        // before; checkpoint at_ms states segment
+        // elapsed and can fall across a resume, so it
+        // is not judged.
+        let base = || RunRecord::new("run-progress-shape", "task", "code");
+        let checkpoint = |step: u32| RunCheckpoint {
+            step,
+            session_head: None,
+            at_ms: 0,
+        };
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        let mut r = base();
+        r.steps = 2;
+        r.checkpoints = vec![checkpoint(5)];
+        cases.push((r, "checkpoints"));
+        let mut r = base();
+        r.steps = 3;
+        r.checkpoints = vec![checkpoint(3), checkpoint(2)];
+        cases.push((r, "checkpoints"));
+        let mut r = base();
+        r.steps = 2;
+        r.current_step = 5;
+        cases.push((r, "current_step"));
+        let mut r = base();
+        r.steps = 1;
+        r.current_step = 1;
+        r.current_action = Some("   ".to_string());
+        cases.push((r, "current_action"));
+        for files in [
+            vec!["".to_string()],
+            vec!["src/a.rs".to_string(), "src/a.rs".to_string()],
+            vec!["src/a.rs".to_string(), "  ".to_string()],
+        ] {
+            let mut r = base();
+            r.files_touched = files;
+            cases.push((r, "files_touched"));
+        }
+        for status in [
+            RunStatus::Error,
+            RunStatus::Stagnation,
+            RunStatus::Cancelled,
+            RunStatus::Refused,
+            RunStatus::RouterUnreachable,
+        ] {
+            let mut r = base();
+            r.status = status;
+            r.finished_at_ms = Some(r.created_at_ms);
+            cases.push((r, "error"));
+        }
+        let mut r = base();
+        r.status = RunStatus::Error;
+        r.finished_at_ms = Some(r.created_at_ms);
+        r.error = Some("   ".to_string());
+        cases.push((r, "error"));
+        for kind in ["", " cost_cap_exceeded", "cost_cap_exceeded "] {
+            let mut r = base();
+            r.status = RunStatus::Error;
+            r.finished_at_ms = Some(r.created_at_ms);
+            r.error = Some("boom".to_string());
+            r.error_kind = Some(kind.to_string());
+            cases.push((r, "error_kind"));
+        }
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-progress-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: the progress and ending shapes the
+        // writer stamps.
+        assert!(validate_record_shape(&base()).is_ok());
+        let mut r = base();
+        r.steps = 3;
+        r.current_step = 3;
+        r.current_action = Some("patch src/a.rs".to_string());
+        r.checkpoints = vec![checkpoint(0), checkpoint(1), checkpoint(3)];
+        r.files_touched = vec!["src/a.rs".to_string()];
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.steps = 2;
+        r.current_step = 2;
+        r.checkpoints = vec![checkpoint(2), checkpoint(2)];
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.steps = 1;
+        r.files_touched = vec!["src/a.rs".to_string(), "src\\a.rs".to_string()];
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = RunRecord::new("run-progress-shape", "task", "chat");
+        r.steps = 1;
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.status = RunStatus::Error;
+        r.finished_at_ms = Some(r.created_at_ms);
+        r.error = Some("cost cap".to_string());
+        r.error_kind = Some("cost_cap_exceeded".to_string());
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.status = RunStatus::Stagnation;
+        r.finished_at_ms = Some(r.created_at_ms);
+        r.error = Some("stagnation detected".to_string());
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.status = RunStatus::Refused;
+        r.finished_at_ms = Some(r.created_at_ms);
+        r.error = Some("refused".to_string());
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.status = RunStatus::Cancelled;
+        r.finished_at_ms = Some(r.created_at_ms);
+        r.error = Some("cancelled by operator".to_string());
+        r.error_kind = Some("cancelled".to_string());
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.status = RunStatus::Ok;
+        r.finished_at_ms = Some(r.created_at_ms);
+        r.steps = 1;
+        r.files_touched = vec!["src/a.rs".to_string()];
+        assert!(validate_record_shape(&r).is_ok());
+    }
+
+    #[test]
     fn record_round_trips() {
         let root = temp_root("roundtrip");
         let mut record = RunRecord::new("run-abc", "do a thing", "code");
@@ -8025,6 +8267,7 @@ mod tests {
         // Mid-run death, checkpoint loads: preflight, then resume.
         let mut record = RunRecord::new("run-upstream", "do a thing", "code");
         record.status = RunStatus::Error;
+        record.error = Some("router unreachable".to_string());
         record.stop_reason = Some(StopReason::UpstreamUnavailable);
         record.patches = 2;
         record.finished_at_ms = Some(record.started_at_ms);
@@ -8051,6 +8294,7 @@ mod tests {
         // the patched work before any fresh run.
         let mut record = RunRecord::new("run-upstream-lost", "do a thing", "code");
         record.status = RunStatus::Error;
+        record.error = Some("router unreachable".to_string());
         record.finished_at_ms = Some(record.started_at_ms);
         record.stop_reason = Some(StopReason::UpstreamUnavailable);
         record.patches = 1;
@@ -8075,6 +8319,7 @@ mod tests {
         // after the preflight passes.
         let mut record = RunRecord::new("run-upstream-pre", "do a thing", "code");
         record.status = RunStatus::RouterUnreachable;
+        record.error = Some("router unreachable".to_string());
         record.finished_at_ms = Some(record.started_at_ms);
         save_record(&root, &record).unwrap();
         let (reason, _, resumable, action, detail) = derive_run_next_action(&root, &record, now);
@@ -14054,6 +14299,7 @@ mod tests {
         let mut record = RunRecord::new("run-fail", "do a thing", "code");
         record.status = RunStatus::Error;
         record.error = Some("boom".to_string());
+        record.steps = 1;
         record.checkpoints.push(RunCheckpoint {
             step: 1,
             session_head: Some(1),

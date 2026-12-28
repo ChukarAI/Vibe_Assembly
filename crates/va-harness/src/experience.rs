@@ -2609,6 +2609,9 @@ mod tests {
         record.last_heartbeat_ms = finished_at_ms;
         record.finished_at_ms = Some(finished_at_ms);
         record.stop_reason = Some(stop_reason);
+        if record.status != RunStatus::Ok {
+            record.error = Some("finished with an error".to_string());
+        }
         record
     }
 
