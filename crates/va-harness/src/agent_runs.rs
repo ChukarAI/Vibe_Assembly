@@ -4328,6 +4328,57 @@ fn event_connection_refused_wait_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-575: an event envelope states the step its
+/// writer stamped, as its payload states a shape its
+/// writer left. Every kind judge read the payload,
+/// never the envelope step beside it, so a crafted
+/// log stating a run opening at step seven, a plan
+/// step at step zero or fifty-one, a terminal event
+/// whose envelope disagrees with its own step count,
+/// and a receipt enveloped at another slice read
+/// clean, and the replay certified two step stories
+/// at once. The writers stamp exactly one envelope
+/// shape per family: the run layer's opening emit
+/// (started, resumed, stale recovery, estimate, and
+/// the gate baseline both emitters state before the
+/// first step) at step zero, a plan start at zero
+/// and each plan step, outcome, finish, and
+/// cancellation at its 1-based index inside the
+/// fifty-step cap (a done finish at its done count,
+/// a failed finish one past it, at the step that
+/// failed), a terminal event at the step count it
+/// states, and a slice receipt at the step it
+/// receipts. Planner and engine events state
+/// segment-local counters no single-event boundary
+/// re-derives, and bind as before.
+fn event_envelope_step_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::RunStarted { .. }
+        | AgentEventKind::RunResumed { .. }
+        | AgentEventKind::StaleRunRecovered { .. }
+        | AgentEventKind::CostEstimate { .. }
+        | AgentEventKind::GateBaseline { .. }
+        | AgentEventKind::PlanStarted { .. } => event.step == 0,
+        AgentEventKind::PlanStepStarted { .. }
+        | AgentEventKind::PlanStepNeedsCaller { .. }
+        | AgentEventKind::PlanStepFinished { .. }
+        | AgentEventKind::PlanStepOutcome { .. }
+        | AgentEventKind::PlanCancelled { .. } => (1..=50).contains(&event.step),
+        AgentEventKind::PlanFinished {
+            status, steps_done, ..
+        } => match status.as_str() {
+            "done" => event.step == *steps_done,
+            "failed" => event.step == steps_done.saturating_add(1),
+            _ => true,
+        },
+        AgentEventKind::RunFinished { steps, .. } | AgentEventKind::RunCancelled { steps, .. } => {
+            event.step == *steps
+        }
+        AgentEventKind::SliceReceipt { receipt } => event.step == receipt.step,
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -4459,6 +4510,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-551: never persist a refused-wait event
     // stating a wait no writer took.
     if !event_connection_refused_wait_coherent(event) {
+        return;
+    }
+    // ADR-575: never persist an event enveloped at a
+    // step its writer never stamped.
+    if !event_envelope_step_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -4636,6 +4692,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // a wait no writer took is corrupt the
             // same way, never certified as a
             // gateway-restart wait taken.
+            // ADR-575: an event enveloped at a step
+            // its writer never stamped is corrupt
+            // the same way, never certified as the
+            // step story it states.
             Ok(event)
                 if !has_duplicate_keys(line)
                     && event_attribution_coherent(&event, run_id)
@@ -4663,6 +4723,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_step_coherent(&event)
                     && event_judgment_coherent(&event)
                     && event_connection_refused_wait_coherent(&event)
+                    && event_envelope_step_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -12302,7 +12363,16 @@ mod tests {
         // signatures, and fingerprint state measured
         // facts no boundary here re-derives.
         let root = temp_root("event-gate-decision");
-        let event = |kind: AgentEventKind| AgentEvent::new("run-gate", 1, 11, kind);
+        // ADR-575: a gate baseline states before the
+        // first step, enveloped at zero; the other
+        // gate decisions ride their step.
+        let event = |kind: AgentEventKind| {
+            let step = match &kind {
+                AgentEventKind::GateBaseline { .. } => 0,
+                _ => 1,
+            };
+            AgentEvent::new("run-gate", step, 11, kind)
+        };
         let baseline = |source: &str,
                         failing: Vec<&str>,
                         fingerprints: bool,
@@ -12448,7 +12518,22 @@ mod tests {
         // re-derives, and cross-record agreement between
         // a plan step and its run record stays unjudged.
         let root = temp_root("event-plan");
-        let event = |kind: AgentEventKind| AgentEvent::new("run-plan", 1, 11, kind);
+        // ADR-575: the fixture stamps the envelope
+        // step its writer stamps (plan start at zero,
+        // a done finish at its done count, a failed
+        // finish one past it), so only the payload
+        // shapes below are impossible.
+        let event = |kind: AgentEventKind| {
+            let step = match &kind {
+                AgentEventKind::PlanStarted { .. } => 0,
+                AgentEventKind::PlanFinished {
+                    status, steps_done, ..
+                } if status == "done" => *steps_done,
+                AgentEventKind::PlanFinished { steps_done, .. } => steps_done.saturating_add(1),
+                _ => 1,
+            };
+            AgentEvent::new("run-plan", step, 11, kind)
+        };
         let started = |step_id: &str, role: &str| {
             event(AgentEventKind::PlanStepStarted {
                 step_id: step_id.to_string(),
@@ -13206,6 +13291,284 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-end-kind").unwrap();
         assert_eq!(events.len(), bound);
         assert_eq!(skipped, refused);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn event_envelope_must_state_the_step_its_writer_stamped() {
+        // ADR-575: the envelope step no boundary judged.
+        // Every kind judge read the payload, never the
+        // envelope step beside it, so a crafted log
+        // stating a run opening at step seven, a plan
+        // step at step zero or fifty-one, a terminal
+        // event whose envelope disagrees with its own
+        // step count, and a receipt enveloped at
+        // another slice read clean, and the replay
+        // certified two step stories at once. The
+        // writers stamp exactly one envelope shape per
+        // family: the run layer's opening emit (started,
+        // resumed, stale recovery, estimate, and the
+        // gate baseline both emitters state before the
+        // first step) at step zero, a plan start at
+        // zero and each plan step, outcome, finish, and
+        // cancellation at its 1-based index inside the
+        // fifty-step cap (a done finish at its done
+        // count, a failed finish one past it, at the
+        // step that failed), a terminal event at the
+        // step count it states, and a slice receipt at
+        // the step it receipts. Planner and engine
+        // events state segment-local counters no
+        // single-event boundary re-derives, and bind
+        // as before.
+        let root = temp_root("event-envelope-step");
+        let event =
+            |step: u32, kind: AgentEventKind| AgentEvent::new("run-envelope", step, 11, kind);
+        let started = |step: u32| {
+            event(
+                step,
+                AgentEventKind::RunStarted {
+                    task: "do it".to_string(),
+                    mode: "code".to_string(),
+                    models: Default::default(),
+                    max_steps: 10,
+                    max_cost_micros: 0,
+                    run_timeout_ms: 60_000,
+                },
+            )
+        };
+        let baseline = |step: u32| {
+            event(
+                step,
+                AgentEventKind::GateBaseline {
+                    source: "skipped".to_string(),
+                    commands: Vec::new(),
+                    failing_tests: Vec::new(),
+                    failing_test_fingerprints: Default::default(),
+                    check_signature: None,
+                    test_signature: None,
+                    duration_ms: 0,
+                    fingerprint: String::new(),
+                    detail: "baseline skipped: chat mode".to_string(),
+                },
+            )
+        };
+        let plan_started = |step: u32| {
+            event(
+                step,
+                AgentEventKind::PlanStarted {
+                    plan_id: "run-envelope".to_string(),
+                    steps: 3,
+                },
+            )
+        };
+        let plan_step = |step: u32| {
+            event(
+                step,
+                AgentEventKind::PlanStepStarted {
+                    step_id: "s1".to_string(),
+                    role: "code".to_string(),
+                },
+            )
+        };
+        let plan_finished = |step: u32, status: &str, steps_done: u32| {
+            event(
+                step,
+                AgentEventKind::PlanFinished {
+                    status: status.to_string(),
+                    steps_done,
+                    cost_micros: 0,
+                    files_touched: Vec::new(),
+                },
+            )
+        };
+        let finished = |step: u32, steps: u32| {
+            event(
+                step,
+                AgentEventKind::RunFinished {
+                    status: "ok".to_string(),
+                    steps,
+                    patches: 0,
+                    verifications: 0,
+                    cost_micros: 0,
+                    duration_ms: 10,
+                    files_touched: Vec::new(),
+                    error: None,
+                    error_kind: None,
+                    stop_reason: StopReason::Complete,
+                    budget_kind: None,
+                    failure_category: None,
+                    next_action: NextAction::NoneComplete,
+                    next_action_detail: "run finished".to_string(),
+                    summary: None,
+                },
+            )
+        };
+        let cancelled = |step: u32, steps: u32| {
+            event(
+                step,
+                AgentEventKind::RunCancelled {
+                    steps,
+                    cost_micros: 0,
+                    duration_ms: 10,
+                    stop_reason: StopReason::Cancelled,
+                    failure_category: Some(FailureCategory::Cancelled),
+                    next_action: NextAction::Inspect,
+                    next_action_detail: "inspect".to_string(),
+                },
+            )
+        };
+        let receipt = |step: u32, receipt_step: u32| {
+            event(
+                step,
+                AgentEventKind::SliceReceipt {
+                    receipt: SliceReceipt {
+                        step: receipt_step,
+                        action: "done".to_string(),
+                        outcome: "done_verified".to_string(),
+                        models: vec!["coder".to_string()],
+                        calls: 1,
+                        failed_calls: 0,
+                        prompt_bytes: 1_000,
+                        completion_bytes: 50,
+                        boss_calls: 0,
+                        boss_prompt_bytes: 0,
+                        boss_completion_bytes: 0,
+                        coder_calls: 1,
+                        coder_prompt_bytes: 1_000,
+                        coder_completion_bytes: 50,
+                        latency_ms_total: 10,
+                        latency_ms_max: 10,
+                        patches: 0,
+                        gate_command: None,
+                        gate_passed: None,
+                        gate_tree: None,
+                        cost_state: CostState::Unknown,
+                        measured_cost_micros: None,
+                        priced_calls: 0,
+                        unknown_cost_calls: 1,
+                        quota_signals: Vec::new(),
+                        detail: String::new(),
+                    },
+                },
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: eighteen envelope
+        // shapes no writer could leave beside fourteen
+        // stated ones.
+        let impossible = [
+            started(7),
+            event(
+                1,
+                AgentEventKind::RunResumed {
+                    from_step: 3,
+                    reason: "resuming".to_string(),
+                },
+            ),
+            event(
+                2,
+                AgentEventKind::StaleRunRecovered {
+                    previous_owner_pid: Some(42),
+                    detail: "owner dead".to_string(),
+                },
+            ),
+            event(
+                1,
+                AgentEventKind::CostEstimate {
+                    estimated_cost_micros: Some(0),
+                    basis: "offline mock makes no Router calls".to_string(),
+                },
+            ),
+            baseline(1),
+            plan_started(1),
+            plan_step(0),
+            plan_step(51),
+            event(
+                0,
+                AgentEventKind::PlanStepNeedsCaller {
+                    step_id: "s1".to_string(),
+                    role: "code".to_string(),
+                    task: "do it".to_string(),
+                },
+            ),
+            event(
+                51,
+                AgentEventKind::PlanStepFinished {
+                    step_id: "s1".to_string(),
+                    role: "code".to_string(),
+                    status: "done".to_string(),
+                    run_id: None,
+                    cost_micros: 0,
+                },
+            ),
+            event(
+                0,
+                AgentEventKind::PlanStepOutcome {
+                    step_id: "s1".to_string(),
+                    status: "ok".to_string(),
+                    summary: None,
+                },
+            ),
+            plan_finished(2, "done", 3),
+            plan_finished(3, "failed", 3),
+            plan_finished(0, "failed", 0),
+            event(
+                0,
+                AgentEventKind::PlanCancelled {
+                    reason: "operator stopped".to_string(),
+                },
+            ),
+            finished(7, 3),
+            cancelled(0, 2),
+            receipt(9, 1),
+        ];
+        let stated = [
+            started(0),
+            event(
+                0,
+                AgentEventKind::RunResumed {
+                    from_step: 3,
+                    reason: "resuming".to_string(),
+                },
+            ),
+            baseline(0),
+            plan_started(0),
+            plan_step(1),
+            plan_step(50),
+            plan_finished(3, "done", 3),
+            plan_finished(1, "failed", 0),
+            plan_finished(50, "failed", 49),
+            event(
+                3,
+                AgentEventKind::PlanCancelled {
+                    reason: "operator stopped".to_string(),
+                },
+            ),
+            finished(0, 0),
+            finished(3, 3),
+            cancelled(2, 2),
+            receipt(1, 1),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(events_path(&root, "run-envelope"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-envelope").unwrap();
+        assert_eq!(events.len(), 14, "only the stated envelopes bind");
+        assert_eq!(
+            skipped, 18,
+            "the impossible envelopes are skipped and counted"
+        );
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-envelope", &started(7));
+        append_event(&root, "run-envelope", &receipt(9, 1));
+        let (events, skipped) = read_events(&root, "run-envelope").unwrap();
+        assert_eq!(events.len(), 14);
+        assert_eq!(skipped, 18);
         let _ = std::fs::remove_dir_all(&root);
     }
 
