@@ -1339,6 +1339,19 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
                      a stated role states the attempts behind its bytes; refusing"
                 ));
             }
+            // ADR-577: the stated role states the
+            // system bytes its attempts sent, as a
+            // ModelCall event now must; the writer
+            // counts an attempt only as it sends the
+            // system prompt it always renders.
+            if usage.system_bytes == 0 {
+                return Err(format!(
+                    "run record usage_by_role role `{role}` states {} calls beside \
+                     0 system bytes; a stated role states the system prompt its \
+                     attempts sent; refusing",
+                    usage.calls
+                ));
+            }
             if usage.latency_ms_max > usage.latency_ms_total {
                 return Err(format!(
                     "run record usage_by_role role `{role}` latency_ms_max {} \
@@ -4442,6 +4455,36 @@ fn event_envelope_step_coherent(event: &AgentEvent) -> bool {
     }
 }
 
+/// ADR-577: a ModelCall event states a wire attempt
+/// its writer sent, as a chat call record states the
+/// call behind a reply (ADR-299) and the event's role
+/// and model naming already binds (ADR-520). The wire
+/// shape beside the naming was judged nowhere, so a
+/// crafted log stating a failed attempt that delivered
+/// completion bytes, or an attempt sent under no
+/// system prompt, read clean and the digest certified
+/// usage no wire attempt made. The one writer stamps
+/// the measured attempt: the system prompt it always
+/// renders (every role's prompt opens with the harness
+/// header), and completion bytes only on a success,
+/// a failure recording zero having no completion to
+/// measure. A success stating no completion bytes (an
+/// empty reply), a stated zero user prompt beside the
+/// system prompt, and any measured latency bind as
+/// before; the byte and latency values state measured
+/// facts no boundary here re-derives.
+fn event_model_call_wire_coherent(event: &AgentEvent) -> bool {
+    match &event.kind {
+        AgentEventKind::ModelCall {
+            system_bytes,
+            completion_bytes,
+            succeeded,
+            ..
+        } => *system_bytes > 0 && (*succeeded || *completion_bytes == 0),
+        _ => true,
+    }
+}
+
 /// Append one event to the run's event log (best-effort: a failed append
 /// must not fail the run).
 pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
@@ -4578,6 +4621,11 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     // ADR-575: never persist an event enveloped at a
     // step its writer never stamped.
     if !event_envelope_step_coherent(event) {
+        return;
+    }
+    // ADR-577: never persist a ModelCall event
+    // stating a wire attempt no writer sent.
+    if !event_model_call_wire_coherent(event) {
         return;
     }
     // ADR-305: never persist a receipt the loader would skip
@@ -4755,6 +4803,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // a wait no writer took is corrupt the
             // same way, never certified as a
             // gateway-restart wait taken.
+            // ADR-577: a ModelCall event stating a
+            // wire attempt no writer sent is corrupt
+            // the same way, never certified as usage
+            // measured.
             // ADR-575: an event enveloped at a step
             // its writer never stamped is corrupt
             // the same way, never certified as the
@@ -4787,6 +4839,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
                     && event_judgment_coherent(&event)
                     && event_connection_refused_wait_coherent(&event)
                     && event_envelope_step_coherent(&event)
+                    && event_model_call_wire_coherent(&event)
                     && !matches!(
                         &event.kind,
                         AgentEventKind::SliceReceipt { receipt }
@@ -10531,6 +10584,7 @@ mod tests {
                         "code".to_string(),
                         RolePromptUsage {
                             calls,
+                            system_bytes: calls * 100,
                             ..Default::default()
                         },
                     )])
@@ -10762,6 +10816,7 @@ mod tests {
                             role.to_string(),
                             RolePromptUsage {
                                 calls: 1,
+                                system_bytes: 100,
                                 ..Default::default()
                             },
                         )
@@ -12585,6 +12640,110 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-gate").unwrap();
         assert_eq!(events.len(), 13);
         assert_eq!(skipped, 16);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_call_event_must_state_a_wire_attempt_its_writer_sent() {
+        // ADR-577: the event twin of the chat call
+        // shape (ADR-299 judged a failed chat call
+        // claiming completion bytes, and ADR-520 the
+        // ModelCall role and model naming), but the
+        // wire shape beside the naming was judged
+        // nowhere, so a crafted log stating a failed
+        // attempt that delivered completion bytes, or
+        // an attempt sent under no system prompt, read
+        // clean and the digest certified usage no wire
+        // attempt made. The one writer stamps the
+        // measured attempt: the system prompt it
+        // always renders, and completion bytes only
+        // on a success (a failure records zero, having
+        // no completion to measure). The same shape
+        // binds the chat call record and the run
+        // record's per-role usage, whose stated role
+        // states the system bytes its attempts sent.
+        let root = temp_root("event-model-call-wire");
+        let call = |system: u64, user: u64, completion: u64, succeeded: bool| {
+            AgentEvent::new(
+                "run-model-call-wire",
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: "code".to_string(),
+                    model: "m1".to_string(),
+                    system_bytes: system,
+                    user_bytes: user,
+                    completion_bytes: completion,
+                    latency_ms: 5,
+                    succeeded,
+                },
+            )
+        };
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            // Impossible shapes first.
+            call(100, 500, 10, false),
+            call(0, 500, 10, true),
+            call(0, 500, 0, false),
+            call(0, 0, 0, true),
+            // Stated shapes: a success with and
+            // without completion bytes, a failure
+            // recording none, a user prompt stated
+            // as zero beside the system prompt.
+            call(100, 500, 10, true),
+            call(100, 500, 0, true),
+            call(100, 500, 0, false),
+            call(100, 0, 10, true),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-model-call-wire"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-model-call-wire").unwrap();
+        assert_eq!(events.len(), 4, "only the stated wire attempts bind");
+        assert_eq!(skipped, 4, "the impossible attempts skip and count");
+        append_event(&root, "run-model-call-wire", &call(100, 500, 10, false));
+        append_event(&root, "run-model-call-wire", &call(0, 500, 10, true));
+        let (events, skipped) = read_events(&root, "run-model-call-wire").unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(skipped, 4);
+        // The record usage twin: a stated role whose
+        // attempts sent no system prompt refuses.
+        let mut record = RunRecord::new("run-model-call-wire", "task", "code");
+        let mut usage = BTreeMap::new();
+        usage.insert(
+            "code".to_string(),
+            RolePromptUsage {
+                calls: 1,
+                system_bytes: 0,
+                user_bytes: 500,
+                completion_bytes: 10,
+                latency_ms_total: 5,
+                latency_ms_max: 5,
+            },
+        );
+        record.usage_by_role = Some(usage);
+        let error = validate_record_shape(&record).unwrap_err();
+        assert!(error.contains("system"), "error `{error}` must name it");
+        assert!(save_record(&root, &record).is_err());
+        // The chat call twin: the same record under
+        // no system prompt refuses on the message.
+        let message =
+            crate::chat_store::ChatMessage::new(crate::chat_store::ChatRole::Assistant, "hi")
+                .with_call(Some(crate::chat_store::ChatCall {
+                    role: "chat".to_string(),
+                    model: "m1".to_string(),
+                    system_bytes: 0,
+                    user_bytes: 500,
+                    completion_bytes: 10,
+                    latency_ms: 5,
+                    succeeded: true,
+                }));
+        assert!(crate::chat_store::validate_message_shape(&message).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

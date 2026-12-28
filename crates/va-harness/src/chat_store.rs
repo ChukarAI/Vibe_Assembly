@@ -538,6 +538,16 @@ pub fn validate_message_shape(message: &ChatMessage) -> Result<(), String> {
         // (the writer has no completion to measure); a
         // failed call claiming completion bytes states a
         // reply the wire never delivered.
+        // ADR-577: the call states the system
+        // prompt its writer always renders, as a
+        // ModelCall event now must; an attempt sent
+        // under no system prompt is a call no writer
+        // placed.
+        if call.system_bytes == 0 {
+            return Err("chat call states 0 system bytes; a stated call states the \
+                 system prompt its attempt sent; refusing"
+                .to_string());
+        }
         if !call.succeeded && call.completion_bytes > 0 {
             return Err(format!(
                 "failed chat call claims {} completion bytes; refusing",

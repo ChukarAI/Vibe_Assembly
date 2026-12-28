@@ -4639,6 +4639,7 @@ mod tests {
         };
         let usage = |calls: u64| RolePromptUsage {
             calls,
+            system_bytes: calls * 100,
             ..Default::default()
         };
         type SeedShape = (String, bool, bool, bool);

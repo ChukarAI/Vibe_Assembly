@@ -7914,6 +7914,7 @@ mod tests {
                         "code".to_string(),
                         RolePromptUsage {
                             calls,
+                            system_bytes: calls * 100,
                             ..Default::default()
                         },
                     )])
