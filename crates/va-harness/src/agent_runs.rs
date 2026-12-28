@@ -715,6 +715,39 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
             ));
         }
     }
+    // ADR-566: the record states an offline flag
+    // its estimate priced, the coherence the
+    // opening left as its residual (ADR-563). The
+    // flag stamps from the request and every
+    // resume segment inherits it, and
+    // estimate_cost stamps the offline basis
+    // exactly when the flag is set, beside the
+    // fresh record's absent pair before the
+    // estimate lands; a crafted online record
+    // stating the offline basis validated clean
+    // and certified a free opening its segment
+    // never priced, while an offline record
+    // stating a free-via-Router or unknown basis
+    // certified an estimate no offline segment
+    // stamps. The estimate is still not
+    // re-derived from the advertised models, and
+    // an offline record's spend, usage, fallback,
+    // and baseline stay unjudged: the
+    // resume-seeding fixtures seed online segment
+    // shapes into offline records to exercise
+    // seeding without a Router, and judging those
+    // fields needs the fixtures rebuilt on a mock
+    // Router first.
+    let offline_basis =
+        record.cost_estimate_basis.as_deref() == Some("offline mock makes no Router calls");
+    if record.cost_estimate_basis.is_some() && offline_basis != record.offline_mock {
+        return Err(format!(
+            "run record cost_estimate_basis states `{}` beside offline_mock {}; \
+             the offline basis is stamped exactly for an offline segment; refusing",
+            record.cost_estimate_basis.as_deref().unwrap_or(""),
+            record.offline_mock
+        ));
+    }
     // ADR-525: a chat record states no write counters
     // or touched files, as its mode must already be
     // canonical (ADR-521). Chat is one read-only ask
@@ -7882,6 +7915,9 @@ mod tests {
             "every model this run will use is free via the Router",
         ] {
             let mut r = base();
+            // The honest writer shape (ADR-566): the
+            // offline basis rides an offline segment.
+            r.offline_mock = basis == "offline mock makes no Router calls";
             r.estimated_cost_micros = Some(0);
             r.cost_estimate_basis = Some(basis.to_string());
             assert!(validate_record_shape(&r).is_ok(), "{basis}");
@@ -8241,6 +8277,100 @@ mod tests {
                 record.failure_category
             );
         }
+    }
+
+    #[test]
+    fn run_record_must_state_an_offline_flag_its_estimate_priced() {
+        // ADR-566: the offline flag coherence the
+        // record opening left as its residual
+        // (ADR-563). The estimate was judged as a
+        // pair, but never against the flag: a crafted
+        // online record stating the offline basis
+        // validated clean and certified a free
+        // opening its segment never priced, while an
+        // offline record stating a free-via-Router
+        // or unknown basis certified an estimate no
+        // offline segment stamps. The writer shape:
+        // the flag stamps from the request and every
+        // resume segment inherits it, and
+        // estimate_cost stamps the offline basis
+        // exactly when the flag is set, beside the
+        // fresh record's absent pair before the
+        // estimate lands. The estimate is still not
+        // re-derived from the advertised models, and
+        // an offline record's spend, usage, fallback,
+        // and baseline stay unjudged: the
+        // resume-seeding fixtures seed online segment
+        // shapes into offline records to exercise
+        // seeding without a Router, and judging those
+        // fields needs the fixtures rebuilt on a mock
+        // Router first.
+        let offline = || {
+            let mut r = RunRecord::new("run-offline-shape", "task", "code");
+            r.offline_mock = true;
+            r
+        };
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        let mut r = offline();
+        r.estimated_cost_micros = Some(0);
+        r.cost_estimate_basis =
+            Some("every model this run will use is free via the Router".to_string());
+        cases.push((r, "cost_estimate_basis"));
+        let mut r = offline();
+        r.cost_estimate_basis = Some(
+            "the Router publishes no per-model pricing, so the cost of paid models cannot be estimated"
+                .to_string(),
+        );
+        cases.push((r, "cost_estimate_basis"));
+        let mut r = offline();
+        r.cost_estimate_basis =
+            Some("role `code` has no mapped model; its cost is unknown".to_string());
+        cases.push((r, "cost_estimate_basis"));
+        let mut r = RunRecord::new("run-offline-shape", "task", "code");
+        r.estimated_cost_micros = Some(0);
+        r.cost_estimate_basis = Some("offline mock makes no Router calls".to_string());
+        cases.push((r, "cost_estimate_basis"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-offline-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: the fresh absent estimate pair
+        // under either flag, the offline segment's
+        // stated basis, every online basis beside an
+        // online flag, and the offline spend and
+        // fallback shapes the residual leaves
+        // unjudged.
+        assert!(validate_record_shape(&offline()).is_ok());
+        assert!(
+            validate_record_shape(&RunRecord::new("run-offline-shape", "task", "code")).is_ok()
+        );
+        let mut r = offline();
+        r.estimated_cost_micros = Some(0);
+        r.cost_estimate_basis = Some("offline mock makes no Router calls".to_string());
+        r.usage_by_role = Some(BTreeMap::new());
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = RunRecord::new("run-offline-shape", "task", "code");
+        r.estimated_cost_micros = Some(0);
+        r.cost_estimate_basis =
+            Some("every model this run will use is free via the Router".to_string());
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = RunRecord::new("run-offline-shape", "task", "code");
+        r.cost_estimate_basis = Some(
+            "the Router publishes no per-model pricing, so the cost of paid models cannot be estimated"
+                .to_string(),
+        );
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = offline();
+        r.estimated_cost_micros = Some(0);
+        r.cost_estimate_basis = Some("offline mock makes no Router calls".to_string());
+        r.cost_micros = 1;
+        r.measured_cost_micros = Some(1);
+        r.fallback_models
+            .insert("code".to_string(), "fallback-model".to_string());
+        assert!(validate_record_shape(&r).is_ok());
     }
 
     #[test]
