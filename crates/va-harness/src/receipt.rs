@@ -251,10 +251,13 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
         return Err(refuse("states step 0; slices count from the first step"));
     }
     let action = receipt.action.as_str();
+    // ADR-590: the label states the
+    // workspace-relative path check_write
+    // confined, never an escaped write.
     let write_action = ["patch ", "rewrite "].iter().any(|prefix| {
         action
             .strip_prefix(prefix)
-            .is_some_and(|p| !p.trim().is_empty())
+            .is_some_and(crate::stated_write_path_binds)
     });
     // ADR-569: the receipt states gate evidence its
     // step ran, the residual ADR-567 named. `describe`
@@ -284,7 +287,7 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
     };
     let hashline_action = action.strip_prefix("hashline ").is_some_and(|rest| {
         rest.rsplit_once(' ').is_some_and(|(path, range)| {
-            !path.trim().is_empty()
+            crate::stated_write_path_binds(path)
                 && range
                     .split_once('-')
                     .is_some_and(|(start, end)| anchor(start) && anchor(end))

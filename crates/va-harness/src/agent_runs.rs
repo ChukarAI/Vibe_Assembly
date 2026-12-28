@@ -1139,6 +1139,16 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
         }
     }
     for (index, file) in record.files_touched.iter().enumerate() {
+        // ADR-590: a touched file is the
+        // workspace-relative path its writer wrote,
+        // never an escaped path beside the boundary
+        // check_write refuses.
+        if !crate::stated_write_path_binds(file) {
+            return Err(format!(
+                "run record files_touched states `{file}`; \
+                 a touched file is a workspace-relative path inside the workspace; refusing"
+            ));
+        }
         if file.trim().is_empty() {
             return Err(
                 "run record files_touched carries a blank entry; a blank entry names no file; refusing"
@@ -3249,7 +3259,10 @@ fn event_patch_applied_coherent(event: &AgentEvent) -> bool {
         AgentEventKind::PatchApplied {
             path, edit_tier, ..
         } => {
-            !path.trim().is_empty()
+            // ADR-590: the path is the
+            // workspace-relative file finish_file_write
+            // wrote, never an escaped write.
+            crate::stated_write_path_binds(path)
                 && matches!(
                     edit_tier.as_str(),
                     "exact_hash"
@@ -4123,7 +4136,19 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                 && summary_binds
                 && category_binds
                 && budget_kind.is_some() == matches!(stop_reason, StopReason::BudgetExhausted)
-                && files_touched.iter().all(|file| !file.trim().is_empty())
+                // ADR-590: every touched file is the
+                // workspace-relative path its writer
+                // wrote, in the terminal statement and
+                // the summary it embeds alike.
+                && files_touched
+                    .iter()
+                    .all(|file| crate::stated_write_path_binds(file))
+                && summary.as_ref().is_none_or(|summary| {
+                    summary
+                        .files_touched
+                        .iter()
+                        .all(|file| crate::stated_write_path_binds(file))
+                })
                 && files_touched
                     .iter()
                     .enumerate()
@@ -4408,7 +4433,10 @@ fn step_action_class(action: &str) -> Option<&'static str> {
     }
     for (prefix, class) in [("patch ", "write"), ("rewrite ", "write")] {
         if let Some(path) = action.strip_prefix(prefix) {
-            return (!path.trim().is_empty()).then_some(class);
+            // ADR-590: the label states the
+            // workspace-relative path check_write
+            // confined, never an escaped write.
+            return crate::stated_write_path_binds(path).then_some(class);
         }
     }
     if let Some(rest) = action.strip_prefix("hashline ") {
@@ -4424,7 +4452,7 @@ fn step_action_class(action: &str) -> Option<&'static str> {
                     .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c))
         };
         let shaped = rest.rsplit_once(' ').is_some_and(|(path, range)| {
-            !path.trim().is_empty()
+            crate::stated_write_path_binds(path)
                 && range
                     .split_once('-')
                     .is_some_and(|(start, end)| anchor(start) && anchor(end))
@@ -12231,123 +12259,124 @@ mod tests {
                 )
             };
         type CurrentShape = (u32, u32, Option<String>);
-        let mut shapes: Vec<(CurrentShape, CurrentShape)> = Vec::new();
-        // Lagging record: three finished steps, the
-        // record still stating the first.
-        shapes.push((
-            seed(
-                "run-current-lagging",
-                1,
-                (1, Some("patch src/a.rs")),
-                vec![
-                    finished("run-current-lagging", 1, "patch src/a.rs"),
-                    finished("run-current-lagging", 2, "verify `cargo test`"),
-                    finished("run-current-lagging", 3, "done"),
-                ],
+        let shapes: Vec<(CurrentShape, CurrentShape)> = vec![
+            // Lagging record: three finished steps, the
+            // record still stating the first.
+            (
+                seed(
+                    "run-current-lagging",
+                    1,
+                    (1, Some("patch src/a.rs")),
+                    vec![
+                        finished("run-current-lagging", 1, "patch src/a.rs"),
+                        finished("run-current-lagging", 2, "verify `cargo test`"),
+                        finished("run-current-lagging", 3, "done"),
+                    ],
+                ),
+                (3, 3, Some("done".to_string())),
             ),
-            (3, 3, Some("done".to_string())),
-        ));
-        // No action stated beside finished steps.
-        shapes.push((
-            seed(
-                "run-current-absent",
-                0,
-                (0, None),
-                vec![
-                    finished("run-current-absent", 1, "patch src/a.rs"),
-                    finished("run-current-absent", 2, "verify `cargo test`"),
-                ],
+            // No action stated beside finished steps.
+            (
+                seed(
+                    "run-current-absent",
+                    0,
+                    (0, None),
+                    vec![
+                        finished("run-current-absent", 1, "patch src/a.rs"),
+                        finished("run-current-absent", 2, "verify `cargo test`"),
+                    ],
+                ),
+                (2, 2, Some("verify `cargo test`".to_string())),
             ),
-            (2, 2, Some("verify `cargo test`".to_string())),
-        ));
-        // Terminal attempted count past the finished
-        // steps: the step raises to the terminal
-        // statement, the action to the last finished.
-        shapes.push((
-            seed(
-                "run-current-terminal",
-                1,
-                (1, Some("patch src/a.rs")),
-                vec![
-                    finished("run-current-terminal", 1, "patch src/a.rs"),
-                    finished("run-current-terminal", 2, "patch src/b.rs"),
-                    AgentEvent::new(
-                        "run-current-terminal",
-                        7,
-                        11,
-                        AgentEventKind::RunFinished {
-                            status: "ok".to_string(),
-                            steps: 7,
-                            patches: 2,
-                            verifications: 0,
-                            cost_micros: 0,
-                            duration_ms: 5,
-                            files_touched: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
-                            error: None,
-                            error_kind: None,
-                            stop_reason: crate::engine::StopReason::Complete,
-                            budget_kind: None,
-                            failure_category: None,
-                            next_action: crate::engine::NextAction::NoneComplete,
-                            next_action_detail: "run finished".to_string(),
-                            summary: None,
-                        },
-                    ),
-                ],
+            // Terminal attempted count past the finished
+            // steps: the step raises to the terminal
+            // statement, the action to the last finished.
+            (
+                seed(
+                    "run-current-terminal",
+                    1,
+                    (1, Some("patch src/a.rs")),
+                    vec![
+                        finished("run-current-terminal", 1, "patch src/a.rs"),
+                        finished("run-current-terminal", 2, "patch src/b.rs"),
+                        AgentEvent::new(
+                            "run-current-terminal",
+                            7,
+                            11,
+                            AgentEventKind::RunFinished {
+                                status: "ok".to_string(),
+                                steps: 7,
+                                patches: 2,
+                                verifications: 0,
+                                cost_micros: 0,
+                                duration_ms: 5,
+                                files_touched: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+                                error: None,
+                                error_kind: None,
+                                stop_reason: crate::engine::StopReason::Complete,
+                                budget_kind: None,
+                                failure_category: None,
+                                next_action: crate::engine::NextAction::NoneComplete,
+                                next_action_detail: "run finished".to_string(),
+                                summary: None,
+                            },
+                        ),
+                    ],
+                ),
+                (7, 7, Some("patch src/b.rs".to_string())),
             ),
-            (7, 7, Some("patch src/b.rs".to_string())),
-        ));
-        // Survivors bind as before: a record ahead of
-        // its log (the sink saves before appending),
-        // a record level with its finished count
-        // stating another action, no log at all, and
-        // an incoherent finished step the loader
-        // skips beside a stated one.
-        shapes.push((
-            seed(
-                "run-current-ahead",
-                5,
-                (5, Some("patch src/x.rs")),
-                vec![
-                    finished("run-current-ahead", 1, "patch src/a.rs"),
-                    finished("run-current-ahead", 2, "done"),
-                ],
+            // Survivors bind as before: a record ahead of
+            // its log (the sink saves before appending),
+            // a record level with its finished count
+            // stating another action, no log at all, and
+            // an incoherent finished step the loader
+            // skips beside a stated one.
+            (
+                seed(
+                    "run-current-ahead",
+                    5,
+                    (5, Some("patch src/x.rs")),
+                    vec![
+                        finished("run-current-ahead", 1, "patch src/a.rs"),
+                        finished("run-current-ahead", 2, "done"),
+                    ],
+                ),
+                (5, 5, Some("patch src/x.rs".to_string())),
             ),
-            (5, 5, Some("patch src/x.rs".to_string())),
-        ));
-        shapes.push((
-            seed(
-                "run-current-level",
-                2,
-                (2, Some("patch src/x.rs")),
-                vec![
-                    finished("run-current-level", 1, "patch src/a.rs"),
-                    finished("run-current-level", 2, "done"),
-                ],
+            (
+                seed(
+                    "run-current-level",
+                    2,
+                    (2, Some("patch src/x.rs")),
+                    vec![
+                        finished("run-current-level", 1, "patch src/a.rs"),
+                        finished("run-current-level", 2, "done"),
+                    ],
+                ),
+                (2, 2, Some("patch src/x.rs".to_string())),
             ),
-            (2, 2, Some("patch src/x.rs".to_string())),
-        ));
-        shapes.push((
-            seed(
-                "run-current-nolog",
-                2,
-                (2, Some("patch src/a.rs")),
-                Vec::new(),
+            (
+                seed(
+                    "run-current-nolog",
+                    2,
+                    (2, Some("patch src/a.rs")),
+                    Vec::new(),
+                ),
+                (2, 2, Some("patch src/a.rs".to_string())),
             ),
-            (2, 2, Some("patch src/a.rs".to_string())),
-        ));
-        shapes.push((
-            seed(
-                "run-current-skipped",
-                0,
-                (0, None),
-                vec![
-                    finished("run-current-skipped", 1, "patch src/a.rs"),
-                    finished("run-current-skipped", 2, "banana"),
-                ],
+            (
+                seed(
+                    "run-current-skipped",
+                    0,
+                    (0, None),
+                    vec![
+                        finished("run-current-skipped", 1, "patch src/a.rs"),
+                        finished("run-current-skipped", 2, "banana"),
+                    ],
+                ),
+                (1, 1, Some("patch src/a.rs".to_string())),
             ),
-            (1, 1, Some("patch src/a.rs".to_string())),
-        ));
+        ];
         let lagging: Vec<_> = shapes
             .iter()
             .filter(|(actual, wanted)| actual != wanted)
@@ -13377,6 +13406,177 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-patch-applied").unwrap();
         assert_eq!(events.len(), 8);
         assert_eq!(skipped, 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stated_write_path_must_stay_inside_the_workspace() {
+        // ADR-590: the boundary twin of the
+        // patch-applied tier ADR-538 judges and the
+        // step label ADR-549 judges. Every judge read
+        // the tier, the label vocabulary, and the
+        // touched-file list shape, never the path
+        // itself, so a crafted log stating a patch
+        // applied to ../outside.rs or /etc/passwd, a
+        // step finishing a rewrite of an absolute
+        // path, a receipt landing a patch outside the
+        // workspace, and a record touching an escaped
+        // file read clean, and the digest floored the
+        // escaped path into files_touched and
+        // certified a write outside the boundary the
+        // writer refuses. check_write refuses a
+        // traversal, an absolute path, a drive
+        // prefix, and a colon stream before any write,
+        // and finish_file_write stamps the
+        // workspace-relative display path it wrote, so
+        // a stated write path with a parent component
+        // under either separator, a leading
+        // separator, a colon, or no file component is
+        // a shape no writer leaves. A ./-prefixed,
+        // separator-variant, spaced, or secret-named
+        // path binds as before: the secret denylist
+        // withholds the snapshot and the inline read,
+        // never the write the task stated, and a
+        // caller-attested plan file states a fact no
+        // boundary here re-derives.
+        let root = temp_root("stated-write-path");
+        let event = |kind: AgentEventKind| AgentEvent::new("run-write-path", 1, 11, kind);
+        let patch_event = |path: &str| {
+            event(AgentEventKind::PatchApplied {
+                path: path.to_string(),
+                bytes_before: 10,
+                bytes_after: 12,
+                edit_tier: "exact_hash".to_string(),
+            })
+        };
+        let finished = |action: &str| {
+            event(AgentEventKind::StepFinished {
+                action: action.to_string(),
+                verified: true,
+                judge: None,
+                gate_command: None,
+                gate_tree: None,
+            })
+        };
+        let terminal = |files: Vec<&str>| {
+            event(AgentEventKind::RunFinished {
+                status: "ok".to_string(),
+                steps: 1,
+                patches: 1,
+                verifications: 0,
+                cost_micros: 0,
+                duration_ms: 10,
+                files_touched: files.iter().map(|file| file.to_string()).collect(),
+                error: None,
+                error_kind: None,
+                stop_reason: StopReason::Complete,
+                budget_kind: None,
+                failure_category: None,
+                next_action: NextAction::NoneComplete,
+                next_action_detail: "run finished".to_string(),
+                summary: None,
+            })
+        };
+        let receipt = event(AgentEventKind::SliceReceipt {
+            receipt: SliceReceipt {
+                step: 1,
+                action: "patch ../outside.rs".to_string(),
+                outcome: "applied".to_string(),
+                models: vec!["coder".to_string()],
+                calls: 1,
+                failed_calls: 0,
+                prompt_bytes: 1_000,
+                completion_bytes: 50,
+                boss_calls: 0,
+                boss_prompt_bytes: 0,
+                boss_completion_bytes: 0,
+                coder_calls: 1,
+                coder_prompt_bytes: 1_000,
+                coder_completion_bytes: 50,
+                latency_ms_total: 10,
+                latency_ms_max: 10,
+                patches: 1,
+                gate_command: None,
+                gate_passed: None,
+                gate_tree: None,
+                cost_state: CostState::Unknown,
+                measured_cost_micros: None,
+                priced_calls: 0,
+                unknown_cost_calls: 1,
+                quota_signals: Vec::new(),
+                detail: String::new(),
+            },
+        });
+        let impossible = [
+            patch_event("../outside.rs"),
+            patch_event("/etc/passwd"),
+            patch_event("src/../../outside.rs"),
+            patch_event("C:\\outside.rs"),
+            patch_event("..\\outside.rs"),
+            patch_event("src/file.rs:stream"),
+            patch_event("."),
+            finished("patch ../outside.rs"),
+            finished("rewrite /etc/passwd"),
+            finished("hashline ../outside.rs 1#AAAA-2#BBBB"),
+            event(AgentEventKind::StepStarted {
+                action: "patch ../outside.rs".to_string(),
+                role: Some("code".to_string()),
+            }),
+            terminal(vec!["../outside.rs"]),
+            receipt,
+        ];
+        let stated = [
+            patch_event("src/lib.rs"),
+            patch_event("./src/lib.rs"),
+            patch_event(".env"),
+            patch_event("src/my file.rs"),
+            patch_event("src\\lib.rs"),
+            finished("patch src/lib.rs"),
+            finished("verify `cargo test`"),
+            terminal(vec!["src/lib.rs"]),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-write-path"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-write-path").unwrap();
+        assert_eq!(
+            events.len(),
+            stated.len(),
+            "only the stated write paths bind"
+        );
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the escaped write paths are skipped and counted"
+        );
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-write-path", &patch_event("../outside.rs"));
+        append_event(&root, "run-write-path", &finished("patch /etc/passwd"));
+        let (events, skipped) = read_events(&root, "run-write-path").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        // The record states the same boundary: an
+        // escaped touched file or current action
+        // refuses, the stated shapes bind.
+        let mut record = RunRecord::new("run-write-path", "task", "code");
+        record.steps = 1;
+        record.current_step = 1;
+        record.current_action = Some("patch ../outside.rs".to_string());
+        assert!(validate_record_shape(&record).is_err());
+        record.current_action = Some("patch .env".to_string());
+        record.files_touched = vec!["../outside.rs".to_string()];
+        assert!(validate_record_shape(&record).is_err());
+        record.files_touched = vec![".env".to_string(), "./src/lib.rs".to_string()];
+        validate_record_shape(&record).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -84,6 +84,31 @@ pub(crate) fn display_rel_path(path: &Path) -> String {
     normalize_path_separators(&path.to_string_lossy())
 }
 
+/// Whether a stated write path is the
+/// workspace-relative path its writer stamped
+/// (ADR-590): `check_write` refuses a traversal, an
+/// absolute path, a drive prefix, and a colon stream
+/// before any write, and `finish_file_write` stamps
+/// the display path it wrote, so a recorded patch,
+/// step label, receipt, or touched file stating a
+/// parent component under either separator, a
+/// leading separator, a colon, or no file component
+/// is a write outside the boundary no writer made.
+/// A ./-prefixed, separator-variant, spaced, padded,
+/// or secret-named path binds: the secret denylist
+/// withholds the snapshot and the inline read, never
+/// the write the task stated.
+pub(crate) fn stated_write_path_binds(path: &str) -> bool {
+    let stated = path.trim();
+    !stated.is_empty()
+        && !stated.starts_with(['/', '\\'])
+        && !stated.contains(':')
+        && stated.split(['/', '\\']).all(|component| component != "..")
+        && stated
+            .split(['/', '\\'])
+            .any(|component| !component.is_empty() && component != ".")
+}
+
 /// Whether one folded component name carries a secret segment
 /// (ADR-331): segments are split on `-`, `_`, and `.`, so
 /// `credentials`, `secrets`, and `secret` bind anywhere in the
