@@ -215,6 +215,82 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
     if receipt.action.trim().is_empty() {
         return Err(refuse("states no action"));
     }
+    // ADR-567: the receipt states a step its writer took,
+    // as a step event states a step its writer took
+    // (ADR-549). The sink mints a step receipt from the
+    // StepFinished label `describe` stamps (done, abort,
+    // patch, rewrite, hashline, or verify) through
+    // `outcome_for_step`, and a terminal flush from the
+    // started label or the chat/unfinished label its
+    // outcome proves, at a step from the first; the
+    // accumulator lists each called model once per wire
+    // attempt at most and notes a quota signal only for
+    // a model the slice called (or `unknown` when the
+    // terminal detail names none). A crafted receipt
+    // stating a done-verified write, a gate failure with
+    // no gate verdict, more models than calls, or a
+    // quota signal for a model never called validated
+    // clean, and the digest certified its outcome,
+    // gate story, and quota signal verbatim. The gate
+    // command's equality with the verify label and the
+    // hashline anchor shape state facts no boundary
+    // here re-derives.
+    if receipt.step == 0 {
+        return Err(refuse("states step 0; slices count from the first step"));
+    }
+    let action = receipt.action.as_str();
+    let write_action = ["patch ", "rewrite "].iter().any(|prefix| {
+        action
+            .strip_prefix(prefix)
+            .is_some_and(|p| !p.trim().is_empty())
+    });
+    let hashline_action = action
+        .strip_prefix("hashline ")
+        .is_some_and(|p| !p.trim().is_empty());
+    let verify_action = action
+        .strip_prefix("verify `")
+        .and_then(|rest| rest.strip_suffix('`'))
+        .is_some_and(|command| !command.trim().is_empty());
+    let label_action = action == "done"
+        || action.starts_with("abort: ")
+        || write_action
+        || hashline_action
+        || verify_action;
+    let outcome_binds = match receipt.outcome.as_str() {
+        "done_verified" => action == "done" && receipt.gate_passed != Some(false),
+        "applied" => write_action,
+        "verified" => {
+            label_action
+                && action != "done"
+                && !action.starts_with("abort: ")
+                && !(write_action && receipt.patches > 0)
+                && receipt.gate_passed != Some(false)
+                && (!verify_action || receipt.gate_passed == Some(true))
+        }
+        "unverified" => action == "done" || hashline_action,
+        "judge_rejected" => {
+            action == "done" || hashline_action || (write_action && receipt.patches == 0)
+        }
+        "gate_failed" => verify_action && receipt.gate_passed == Some(false),
+        "write_failed" => write_action,
+        "aborted" => action.starts_with("abort: "),
+        "completed" => label_action || action == "chat",
+        "failed" | "cancelled" => label_action || action == "unfinished",
+        _ => true,
+    };
+    if !outcome_binds {
+        return Err(refuse(&format!(
+            "states outcome `{}` beside action `{action}`, {} patch(es), and gate_passed {:?};              a stated outcome is the one its step minted",
+            receipt.outcome, receipt.patches, receipt.gate_passed
+        )));
+    }
+    if receipt.models.len() as u64 > receipt.calls {
+        return Err(refuse(&format!(
+            "lists {} models beside {} wire call(s); each stated model was called",
+            receipt.models.len(),
+            receipt.calls
+        )));
+    }
     const OUTCOMES: &[&str] = &[
         "done_verified",
         "verified",
@@ -375,6 +451,12 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
             return Err(refuse(
                 "states a quota signal outside the rate_limited/quota_exhausted                  vocabulary, blank, overlong, or duplicated per model and kind",
             ));
+        }
+        if signal.model != "unknown" && !receipt.models.contains(&signal.model) {
+            return Err(refuse(&format!(
+                "states a quota signal for model `{}`, which the slice never called",
+                signal.model
+            )));
         }
     }
     Ok(())
@@ -1162,5 +1244,186 @@ mod tests {
         assert_eq!(same_model_as_boss(&models), vec!["code"]);
         models.remove("boss");
         assert!(same_model_as_boss(&models).is_empty());
+    }
+
+    #[test]
+    fn receipt_must_state_a_step_its_writer_took() {
+        // ADR-567: the outcome, action, gate verdict, and
+        // model list state one slice the sink minted.
+        fn honest() -> SliceReceipt {
+            SliceReceipt {
+                step: 1,
+                action: "patch a.rs".to_string(),
+                outcome: "applied".to_string(),
+                models: vec!["coder".to_string()],
+                calls: 1,
+                failed_calls: 0,
+                prompt_bytes: 1_000,
+                completion_bytes: 50,
+                boss_calls: 0,
+                boss_prompt_bytes: 0,
+                boss_completion_bytes: 0,
+                coder_calls: 0,
+                coder_prompt_bytes: 0,
+                coder_completion_bytes: 0,
+                latency_ms_total: 900,
+                latency_ms_max: 900,
+                patches: 1,
+                gate_command: None,
+                gate_passed: None,
+                gate_tree: None,
+                cost_state: CostState::Unknown,
+                measured_cost_micros: None,
+                priced_calls: 0,
+                unknown_cost_calls: 1,
+                quota_signals: Vec::new(),
+                detail: String::new(),
+            }
+        }
+        let mut refused: Vec<SliceReceipt> = Vec::new();
+        let mut r = honest();
+        r.step = 0;
+        refused.push(r);
+        // A done-verified slice is the Done step, never a write.
+        let mut r = honest();
+        r.outcome = "done_verified".to_string();
+        refused.push(r);
+        // An applied slice is a patch/rewrite that landed.
+        let mut r = honest();
+        r.action = "hashline a.rs 1#AAAA-2#BBBB".to_string();
+        refused.push(r);
+        // A verified write that landed receipts as applied.
+        let mut r = honest();
+        r.outcome = "verified".to_string();
+        refused.push(r);
+        // A verified abort never happens: abort ends unverified.
+        let mut r = honest();
+        r.action = "abort: no".to_string();
+        r.outcome = "verified".to_string();
+        r.patches = 0;
+        refused.push(r);
+        // A gate failure is the verify step, beside its verdict.
+        let mut r = honest();
+        r.outcome = "gate_failed".to_string();
+        r.patches = 0;
+        refused.push(r);
+        let mut r = honest();
+        r.action = "verify `cargo test`".to_string();
+        r.outcome = "gate_failed".to_string();
+        r.patches = 0;
+        refused.push(r);
+        let mut r = honest();
+        r.action = "verify `cargo test`".to_string();
+        r.outcome = "verified".to_string();
+        r.patches = 0;
+        r.gate_command = Some("cargo test".to_string());
+        r.gate_passed = Some(false);
+        refused.push(r);
+        // A judge rejection of a landed patch receipts applied.
+        let mut r = honest();
+        r.outcome = "judge_rejected".to_string();
+        refused.push(r);
+        // An unverified patch slice is applied or write_failed.
+        let mut r = honest();
+        r.outcome = "unverified".to_string();
+        r.patches = 0;
+        refused.push(r);
+        // Flush labels bind to their terminal outcome.
+        let mut r = honest();
+        r.action = "unfinished".to_string();
+        r.outcome = "completed".to_string();
+        r.patches = 0;
+        refused.push(r);
+        let mut r = honest();
+        r.action = "chat".to_string();
+        r.outcome = "failed".to_string();
+        r.patches = 0;
+        r.detail = "boom".to_string();
+        refused.push(r);
+        // More distinct models than wire attempts.
+        let mut r = honest();
+        r.models = vec!["a".to_string(), "b".to_string()];
+        refused.push(r);
+        // A quota signal for a model the slice never called.
+        let mut r = honest();
+        r.quota_signals = vec![QuotaSignal {
+            model: "other".to_string(),
+            kind: "rate_limited".to_string(),
+            detail: "HTTP 429".to_string(),
+        }];
+        refused.push(r);
+        for (index, receipt) in refused.iter().enumerate() {
+            assert!(
+                validate_receipt_shape(receipt).is_err(),
+                "seeded receipt {index} validated clean: {receipt:?}"
+            );
+        }
+        // Stated histories bind: every outcome its writer mints.
+        let mut bound: Vec<SliceReceipt> = Vec::new();
+        bound.push(honest());
+        let mut r = honest();
+        r.action = "done".to_string();
+        r.outcome = "done_verified".to_string();
+        r.patches = 0;
+        bound.push(r);
+        let mut r = honest();
+        r.action = "verify `cargo test`".to_string();
+        r.outcome = "verified".to_string();
+        r.patches = 0;
+        r.gate_command = Some("cargo test".to_string());
+        r.gate_passed = Some(true);
+        bound.push(r);
+        let mut r = honest();
+        r.action = "verify `cargo test`".to_string();
+        r.outcome = "gate_failed".to_string();
+        r.patches = 0;
+        r.gate_command = Some("cargo test".to_string());
+        r.gate_passed = Some(false);
+        bound.push(r);
+        let mut r = honest();
+        r.action = "hashline a.rs 1#AAAA-2#BBBB".to_string();
+        r.outcome = "verified".to_string();
+        bound.push(r);
+        let mut r = honest();
+        r.action = "done".to_string();
+        r.outcome = "judge_rejected".to_string();
+        r.patches = 0;
+        bound.push(r);
+        let mut r = honest();
+        r.outcome = "write_failed".to_string();
+        r.patches = 0;
+        bound.push(r);
+        let mut r = honest();
+        r.action = "abort: no".to_string();
+        r.outcome = "aborted".to_string();
+        r.patches = 0;
+        bound.push(r);
+        let mut r = honest();
+        r.action = "hashline a.rs 1#AAAA-2#BBBB".to_string();
+        r.outcome = "unverified".to_string();
+        bound.push(r);
+        let mut r = honest();
+        r.action = "chat".to_string();
+        r.outcome = "completed".to_string();
+        r.patches = 0;
+        bound.push(r);
+        let mut r = honest();
+        r.action = "unfinished".to_string();
+        r.outcome = "failed".to_string();
+        r.patches = 0;
+        r.detail = "boom".to_string();
+        r.quota_signals = vec![QuotaSignal {
+            model: "unknown".to_string(),
+            kind: "rate_limited".to_string(),
+            detail: "HTTP 429".to_string(),
+        }];
+        bound.push(r);
+        for (index, receipt) in bound.iter().enumerate() {
+            assert!(
+                validate_receipt_shape(receipt).is_ok(),
+                "stated receipt {index} refused: {:?}",
+                validate_receipt_shape(receipt)
+            );
+        }
     }
 }

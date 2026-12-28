@@ -7858,7 +7858,7 @@ mod tests {
                     receipt: SliceReceipt {
                         step: 1,
                         action: "patch src/a.rs".to_string(),
-                        outcome: "unverified".to_string(),
+                        outcome: "write_failed".to_string(),
                         models: vec!["coder:free".to_string()],
                         calls,
                         failed_calls: 0,

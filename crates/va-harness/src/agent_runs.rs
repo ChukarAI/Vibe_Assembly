@@ -9969,7 +9969,7 @@ mod tests {
                     receipt: SliceReceipt {
                         step: 1,
                         action: "patch src/a.rs".to_string(),
-                        outcome: "unverified".to_string(),
+                        outcome: "write_failed".to_string(),
                         models: vec!["coder:free".to_string()],
                         calls,
                         failed_calls: 0,
@@ -10444,7 +10444,7 @@ mod tests {
                     receipt: SliceReceipt {
                         step: 1,
                         action: "patch src/a.rs".to_string(),
-                        outcome: "unverified".to_string(),
+                        outcome: "write_failed".to_string(),
                         models: vec!["coder:free".to_string()],
                         calls,
                         failed_calls: 0,
@@ -14195,7 +14195,13 @@ mod tests {
                 AgentEventKind::SliceReceipt {
                     receipt: SliceReceipt {
                         step,
-                        action: "patch a.rs".to_string(),
+                        // ADR-567: the stated action is the
+                        // one its outcome minted from.
+                        action: if outcome == "done_verified" {
+                            "done".to_string()
+                        } else {
+                            "patch a.rs".to_string()
+                        },
                         outcome: outcome.to_string(),
                         models: vec!["coder:free".to_string()],
                         calls: priced + unknown,
@@ -14210,7 +14216,7 @@ mod tests {
                         coder_completion_bytes: 50,
                         latency_ms_total: 900,
                         latency_ms_max: 900,
-                        patches: 1,
+                        patches: u32::from(outcome != "done_verified"),
                         gate_command: None,
                         gate_passed: None,
                         gate_tree: (step == 2).then(|| "treeabc123".to_string()),
@@ -14271,7 +14277,7 @@ mod tests {
                 "run-receipts",
                 1,
                 12,
-                receipt(1, "unverified", 1, 0, Some(420)),
+                receipt(1, "applied", 1, 0, Some(420)),
             ),
         );
         append_event(
