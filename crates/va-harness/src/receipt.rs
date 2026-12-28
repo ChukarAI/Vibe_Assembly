@@ -583,6 +583,51 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
                 signal.model
             )));
         }
+        // ADR-584: the signal states the note its
+        // writer took, beside the wire attempts
+        // ADR-583 judges. The accumulator notes a
+        // signal only when classify_quota_signal
+        // reads the upstream text as that kind
+        // (quota phrases first, since ADR-143), and
+        // stamps the text truncated to 200 chars;
+        // the terminal flush names the last called
+        // model, or `unknown` only beside no called
+        // model. A crafted receipt stating quota
+        // exhausted beside a detail classifying as
+        // nothing or as a rate limit, a rate limit
+        // beside a quota detail, or an unknown model
+        // beside models the slice called validated
+        // clean, and the digest certified a quota
+        // signal no upstream stated. A detail at the
+        // truncation bound binds beside either kind
+        // when its classifying phrase may lie past
+        // the bound, except a quota phrase inside
+        // the bound, which classifies first over
+        // the whole text; a model literally named
+        // `unknown` binds as the called model it is.
+        let detail_chars = signal.detail.chars().count();
+        let classified = classify_quota_signal(&signal.detail);
+        let detail_binds = if detail_chars < 200 {
+            classified == Some(signal.kind.as_str())
+        } else {
+            !(classified == Some("quota_exhausted") && signal.kind != "quota_exhausted")
+        };
+        if !detail_binds {
+            return Err(refuse(&format!(
+                "states a quota signal kind `{}` beside detail `{}`; \
+                 a stated signal is the note its writer classified",
+                signal.kind, signal.detail
+            )));
+        }
+        if signal.model == "unknown"
+            && !receipt.models.is_empty()
+            && !receipt.models.iter().any(|model| model == "unknown")
+        {
+            return Err(refuse(
+                "states a quota signal for model `unknown` beside called \
+                 models; unknown names no model only beside no call",
+            ));
+        }
     }
     Ok(())
 }
@@ -1543,8 +1588,11 @@ mod tests {
         r.outcome = "failed".to_string();
         r.patches = 0;
         r.detail = "boom".to_string();
+        // ADR-584: the flush names the last called
+        // model; `unknown` beside the called coder
+        // was restated to the honest shape.
         r.quota_signals = vec![QuotaSignal {
-            model: "unknown".to_string(),
+            model: "coder".to_string(),
             kind: "rate_limited".to_string(),
             detail: "HTTP 429".to_string(),
         }];
@@ -1876,6 +1924,154 @@ mod tests {
         bound.push(r);
         let mut r = honest();
         r.completion_bytes = 0;
+        bound.push(r);
+        for (index, receipt) in bound.iter().enumerate() {
+            assert!(
+                validate_receipt_shape(receipt).is_ok(),
+                "stated receipt {index} refused: {:?}",
+                validate_receipt_shape(receipt)
+            );
+        }
+    }
+    #[test]
+    fn receipt_must_state_a_quota_signal_its_writer_noted() {
+        // ADR-584: the receipt states a quota signal
+        // its writer noted, beside the wire attempts
+        // ADR-583 judges. The validator judged a
+        // signal's kind vocabulary, detail bound,
+        // duplication, and called model, but never
+        // the detail against the kind, so a crafted
+        // receipt stating quota exhausted beside a
+        // detail classifying as nothing, a rate limit
+        // beside a quota detail, and an unknown model
+        // beside models the slice called validated
+        // clean, and the digest certified a quota
+        // signal no upstream stated.
+        fn honest() -> SliceReceipt {
+            SliceReceipt {
+                step: 1,
+                action: "patch a.rs".to_string(),
+                outcome: "applied".to_string(),
+                models: vec!["coder".to_string()],
+                calls: 1,
+                failed_calls: 1,
+                prompt_bytes: 1_000,
+                completion_bytes: 0,
+                boss_calls: 0,
+                boss_prompt_bytes: 0,
+                boss_completion_bytes: 0,
+                coder_calls: 0,
+                coder_prompt_bytes: 0,
+                coder_completion_bytes: 0,
+                latency_ms_total: 900,
+                latency_ms_max: 900,
+                patches: 1,
+                gate_command: None,
+                gate_passed: None,
+                gate_tree: None,
+                cost_state: CostState::Unknown,
+                measured_cost_micros: None,
+                priced_calls: 0,
+                unknown_cost_calls: 1,
+                quota_signals: Vec::new(),
+                detail: String::new(),
+            }
+        }
+        fn signal(model: &str, kind: &str, detail: String) -> QuotaSignal {
+            QuotaSignal {
+                model: model.to_string(),
+                kind: kind.to_string(),
+                detail,
+            }
+        }
+        let mut refused: Vec<SliceReceipt> = Vec::new();
+        // An untruncated detail classifies as the
+        // kind it states: nothing, the other kind,
+        // and the other kind again.
+        for (kind, detail) in [
+            ("quota_exhausted", "all good"),
+            ("rate_limited", "insufficient_quota: exceeded"),
+            ("quota_exhausted", "HTTP 429: rate limited"),
+        ] {
+            let mut r = honest();
+            r.quota_signals = vec![signal("coder", kind, detail.to_string())];
+            refused.push(r);
+        }
+        // A truncated detail stating a quota phrase
+        // inside the bound cannot read rate-limited:
+        // the quota phrase classifies first over the
+        // whole text the writer noted.
+        let mut r = honest();
+        let mut detail = "insufficient_quota ".to_string();
+        detail.push_str(&"x".repeat(200 - detail.chars().count()));
+        r.quota_signals = vec![signal("coder", "rate_limited", detail)];
+        refused.push(r);
+        // Unknown names no model only beside no
+        // called model; beside a called coder it
+        // states a signal for a model never called.
+        let mut r = honest();
+        r.quota_signals = vec![signal("unknown", "rate_limited", "HTTP 429".to_string())];
+        refused.push(r);
+        for (index, receipt) in refused.iter().enumerate() {
+            assert!(
+                validate_receipt_shape(receipt).is_err(),
+                "seeded receipt {index} validated clean: {receipt:?}"
+            );
+        }
+        // Stated histories bind: no signal, each kind
+        // beside its classifying detail, an unknown
+        // model beside no call, a model literally
+        // named unknown, and truncated details whose
+        // classifying phrase may lie past the bound.
+        let mut bound: Vec<SliceReceipt> = Vec::new();
+        bound.push(honest());
+        let mut r = honest();
+        r.quota_signals = vec![signal(
+            "coder",
+            "rate_limited",
+            "HTTP 429: rate limited".to_string(),
+        )];
+        bound.push(r);
+        let mut r = honest();
+        r.quota_signals = vec![signal(
+            "coder",
+            "quota_exhausted",
+            "insufficient_quota: exceeded".to_string(),
+        )];
+        bound.push(r);
+        let mut r = honest();
+        r.action = "unfinished".to_string();
+        r.outcome = "failed".to_string();
+        r.models = Vec::new();
+        r.calls = 0;
+        r.failed_calls = 0;
+        r.prompt_bytes = 0;
+        r.latency_ms_total = 0;
+        r.latency_ms_max = 0;
+        r.patches = 0;
+        r.priced_calls = 0;
+        r.unknown_cost_calls = 0;
+        r.cost_state = CostState::Measured;
+        r.measured_cost_micros = Some(0);
+        r.detail = "HTTP 429".to_string();
+        r.quota_signals = vec![signal("unknown", "rate_limited", "HTTP 429".to_string())];
+        bound.push(r);
+        let mut r = honest();
+        r.models = vec!["unknown".to_string()];
+        r.quota_signals = vec![signal("unknown", "rate_limited", "HTTP 429".to_string())];
+        bound.push(r);
+        // Truncated at the bound: a quota phrase past
+        // it classifies first over the whole text, so
+        // a rate detail can state quota exhausted,
+        // and a detail stating no phrase can state
+        // either kind.
+        let mut r = honest();
+        let mut detail = "HTTP 429 ".to_string();
+        detail.push_str(&"x".repeat(200 - detail.chars().count()));
+        r.quota_signals = vec![signal("coder", "quota_exhausted", detail)];
+        bound.push(r);
+        let mut r = honest();
+        r.quota_signals = vec![signal("coder", "rate_limited", "x".repeat(200))];
         bound.push(r);
         for (index, receipt) in bound.iter().enumerate() {
             assert!(
