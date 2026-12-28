@@ -1112,11 +1112,30 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
         ));
     }
     if let Some(action) = &record.current_action {
-        if action.trim().is_empty() {
-            return Err(
-                "run record current_action is blank; a stated current action names the step's action; refusing"
-                    .to_string(),
-            );
+        // ADR-588: the record states a current action
+        // its step finished, as a step event states a
+        // step its writer took (ADR-549), the label
+        // vocabulary ADR-564 named as not re-derived.
+        // The sink stamps current_step and
+        // current_action together from the
+        // StepFinished event, whose action is the
+        // engine's describe label at a step from the
+        // first, so an invented label or a stated
+        // action beside current step zero is a shape
+        // no writer leaves; a crafted record stating
+        // current action banana beside step zero
+        // validated clean and status certified a
+        // current step no writer finished. A stated
+        // step beside no action binds as before: the
+        // terminal write stamps the attempted count
+        // past the last finished step, and the resume
+        // floor raises current_step at the counters.
+        if step_action_class(action).is_none() || record.current_step == 0 {
+            return Err(format!(
+                "run record current_action states `{action}` beside current_step {}; \
+                 a stated current action is the describe label of the step it finished; refusing",
+                record.current_step
+            ));
         }
     }
     for (index, file) in record.files_touched.iter().enumerate() {
@@ -4374,51 +4393,56 @@ fn event_declared_structure_coherent(event: &AgentEvent) -> bool {
 /// envelope step and the gate tree's hash value
 /// state measured facts no boundary here
 /// re-derives.
-fn event_step_coherent(event: &AgentEvent) -> bool {
-    // The engine's `describe` label vocabulary: the
-    // class a stated action belongs to, or none.
-    fn action_class(action: &str) -> Option<&'static str> {
-        if action == "done" {
-            return Some("done");
-        }
-        if action.starts_with("abort: ") {
-            return Some("abort");
-        }
-        for (prefix, class) in [("patch ", "write"), ("rewrite ", "write")] {
-            if let Some(path) = action.strip_prefix(prefix) {
-                return (!path.trim().is_empty()).then_some(class);
-            }
-        }
-        if let Some(rest) = action.strip_prefix("hashline ") {
-            let anchor = |text: &str| {
-                let Some((line, hash)) = text.split_once('#') else {
-                    return false;
-                };
-                !line.is_empty()
-                    && line.chars().all(|c| c.is_ascii_digit())
-                    && hash.len() == 4
-                    && hash
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c))
-            };
-            let shaped = rest.rsplit_once(' ').is_some_and(|(path, range)| {
-                !path.trim().is_empty()
-                    && range
-                        .split_once('-')
-                        .is_some_and(|(start, end)| anchor(start) && anchor(end))
-            });
-            return shaped.then_some("write");
-        }
-        if let Some(command) = action
-            .strip_prefix("verify `")
-            .and_then(|rest| rest.strip_suffix('`'))
-        {
-            return (!command.trim().is_empty()).then_some("verify");
-        }
-        None
+///
+/// The engine's `describe` label vocabulary (ADR-549):
+/// the class a stated step action belongs to, or
+/// none. The step event and the run record's
+/// current_action judge the same label, so neither
+/// surface certifies a step no writer finished.
+fn step_action_class(action: &str) -> Option<&'static str> {
+    if action == "done" {
+        return Some("done");
     }
+    if action.starts_with("abort: ") {
+        return Some("abort");
+    }
+    for (prefix, class) in [("patch ", "write"), ("rewrite ", "write")] {
+        if let Some(path) = action.strip_prefix(prefix) {
+            return (!path.trim().is_empty()).then_some(class);
+        }
+    }
+    if let Some(rest) = action.strip_prefix("hashline ") {
+        let anchor = |text: &str| {
+            let Some((line, hash)) = text.split_once('#') else {
+                return false;
+            };
+            !line.is_empty()
+                && line.chars().all(|c| c.is_ascii_digit())
+                && hash.len() == 4
+                && hash
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c))
+        };
+        let shaped = rest.rsplit_once(' ').is_some_and(|(path, range)| {
+            !path.trim().is_empty()
+                && range
+                    .split_once('-')
+                    .is_some_and(|(start, end)| anchor(start) && anchor(end))
+        });
+        return shaped.then_some("write");
+    }
+    if let Some(command) = action
+        .strip_prefix("verify `")
+        .and_then(|rest| rest.strip_suffix('`'))
+    {
+        return (!command.trim().is_empty()).then_some("verify");
+    }
+    None
+}
+
+fn event_step_coherent(event: &AgentEvent) -> bool {
     match &event.kind {
-        AgentEventKind::StepStarted { action, .. } => action_class(action).is_some(),
+        AgentEventKind::StepStarted { action, .. } => step_action_class(action).is_some(),
         AgentEventKind::StepFinished {
             action,
             verified,
@@ -4426,7 +4450,7 @@ fn event_step_coherent(event: &AgentEvent) -> bool {
             gate_command,
             gate_tree,
         } => {
-            let Some(class) = action_class(action) else {
+            let Some(class) = step_action_class(action) else {
                 return false;
             };
             let judge_stated = judge
@@ -8406,7 +8430,9 @@ mod tests {
                 at_ms: 1,
             });
             r.current_step = 40;
-            r.current_action = Some("patching src/main.rs".to_string());
+            // ADR-588: the honest describe label the
+            // sink stamps, restated from patching.
+            r.current_action = Some("patch src/main.rs".to_string());
             assert!(validate_record_shape(&r).is_ok(), "{mode}");
         }
     }
@@ -8934,6 +8960,97 @@ mod tests {
         r.finished_at_ms = Some(r.created_at_ms);
         r.steps = 1;
         r.files_touched = vec!["src/a.rs".to_string()];
+        assert!(validate_record_shape(&r).is_ok());
+    }
+
+    #[test]
+    fn run_record_must_state_a_current_action_its_step_finished() {
+        // ADR-588: the record twin of the step-event
+        // label ADR-549 judges, the vocabulary ADR-564
+        // named as not re-derived. The sink stamps
+        // current_step and current_action together from
+        // the StepFinished event, whose action is the
+        // engine's own describe label (done, abort,
+        // patch/rewrite over a stated file, hashline
+        // over a stated file and anchored range, verify
+        // over a backticked command) at a step from the
+        // first; the validator judged only that a stated
+        // action is non-blank, so a crafted record
+        // stating current action banana, patching a
+        // file, an unanchored hashline, or a done beside
+        // current step zero validated clean, and status
+        // certified a current step no writer finished.
+        // A stated step beside no action binds as
+        // before: the terminal write stamps the
+        // attempted step count past the last finished
+        // step, and the resume floor raises current_step
+        // at the counters beside the action the record
+        // already states or none.
+        let base = || {
+            let mut record = RunRecord::new("run-current-action", "task", "code");
+            record.steps = 3;
+            record.current_step = 3;
+            record
+        };
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        for action in [
+            "banana",
+            "patching src/a.rs",
+            "patch",
+            "rewrite",
+            "hashline src/a.rs",
+            "hashline src/a.rs 1#abcd-2#efgh",
+            "verify cargo test",
+            "abort",
+            "done ",
+        ] {
+            let mut r = base();
+            r.current_action = Some(action.to_string());
+            cases.push((r, "current_action"));
+        }
+        for action in ["done", "patch src/a.rs"] {
+            let mut r = base();
+            r.current_step = 0;
+            r.current_action = Some(action.to_string());
+            cases.push((r, "current_action"));
+        }
+        let refused = cases
+            .iter()
+            .filter(|(record, needle)| {
+                validate_record_shape(record)
+                    .err()
+                    .is_some_and(|error| error.contains(needle))
+            })
+            .count();
+        assert_eq!(
+            refused,
+            cases.len(),
+            "every impossible current action refuses naming it: {refused} of {}",
+            cases.len()
+        );
+        for (record, _) in &cases {
+            let root = temp_root("record-current-action");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: every label the sink stamps, and
+        // the no-action shapes the terminal write and
+        // the resume floor leave.
+        for action in [
+            "done",
+            "abort: scope denied",
+            "patch src/a.rs",
+            "rewrite src/a.rs",
+            "hashline src/a.rs 1#ABCD-2#EF01",
+            "verify `cargo test`",
+        ] {
+            let mut r = base();
+            r.current_action = Some(action.to_string());
+            assert!(validate_record_shape(&r).is_ok(), "{action}");
+        }
+        assert!(validate_record_shape(&base()).is_ok());
+        let mut r = base();
+        r.current_step = 0;
         assert!(validate_record_shape(&r).is_ok());
     }
 
