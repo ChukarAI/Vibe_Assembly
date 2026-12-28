@@ -199,10 +199,15 @@ pub fn validate_gate_baseline_shape(baseline: &GateBaseline) -> Result<(), Strin
             return refuse(format!("failing test name `{name}` is blank or padded"));
         }
     }
+    // ADR-576: exact uniqueness, not adjacent: a
+    // config list states declared order, so a repeat
+    // need not sit beside itself, and the writer
+    // deduplicates exactly.
     let mut deduped = baseline.failing_tests.clone();
+    deduped.sort();
     deduped.dedup();
     if deduped.len() != baseline.failing_tests.len() {
-        return refuse("failing tests are not sorted and deduplicated".to_string());
+        return refuse("failing tests are not deduplicated".to_string());
     }
     match baseline.source {
         BaselineSource::Off | BaselineSource::Skipped => {
@@ -3241,7 +3246,7 @@ mod tests {
                 fingerprint: sha.clone(),
                 ..baseline_with(&["a::t", "a::t"])
             },
-            "sorted",
+            "deduplicated",
         );
         case(
             GateBaseline {

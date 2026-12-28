@@ -3281,6 +3281,7 @@ fn event_gate_decision_coherent(event: &AgentEvent) -> bool {
     match &event.kind {
         AgentEventKind::GateBaseline {
             source,
+            commands,
             failing_tests,
             failing_test_fingerprints,
             check_signature,
@@ -3288,46 +3289,108 @@ fn event_gate_decision_coherent(event: &AgentEvent) -> bool {
             duration_ms,
             fingerprint,
             detail,
-            ..
         } => {
-            if detail.trim().is_empty() {
-                return false;
+            // ADR-576: the event states the same baseline
+            // the cache file and the run record bind, so
+            // it binds the same writer shape
+            // (validate_gate_baseline_shape, ADR-303):
+            // canonical check[/test] commands, trimmed
+            // deduplicated failing names (sorted where
+            // capture sorted them, declared order for
+            // config), failure fingerprints only for
+            // listed tests in sha256 shape, signatures
+            // only where capture produces them, and the
+            // source agreeing with what it excludes and
+            // what it cost. The one event-only shape is
+            // chat mode's skipped baseline, which states
+            // no commands at all and excludes nothing.
+            let source = match source.as_str() {
+                "captured" => BaselineSource::Captured,
+                "cache" => BaselineSource::Cache,
+                "config" => BaselineSource::Config,
+                "off" => BaselineSource::Off,
+                "skipped" => BaselineSource::Skipped,
+                "resumed" => BaselineSource::Resumed,
+                _ => return false,
+            };
+            if source == BaselineSource::Skipped && commands.is_empty() {
+                return failing_tests.is_empty()
+                    && failing_test_fingerprints.is_empty()
+                    && check_signature.is_none()
+                    && test_signature.is_none()
+                    && *duration_ms == 0
+                    && fingerprint.is_empty()
+                    && !detail.trim().is_empty();
             }
-            let excludes =
-                !failing_tests.is_empty() || check_signature.is_some() || test_signature.is_some();
-            match source.as_str() {
-                "captured" => true,
-                "cache" | "resumed" => *duration_ms == 0,
-                "config" => {
-                    failing_test_fingerprints.is_empty()
-                        && check_signature.is_none()
-                        && test_signature.is_none()
-                        && fingerprint.is_empty()
-                        && *duration_ms == 0
-                }
-                "off" | "skipped" => {
-                    !excludes
-                        && failing_test_fingerprints.is_empty()
-                        && fingerprint.is_empty()
-                        && *duration_ms == 0
-                }
-                _ => false,
-            }
+            validate_gate_baseline_shape(&GateBaseline {
+                source,
+                commands: commands.clone(),
+                failing_tests: failing_tests.clone(),
+                failing_test_fingerprints: failing_test_fingerprints.clone(),
+                check_signature: check_signature.clone(),
+                test_signature: test_signature.clone(),
+                duration_ms: *duration_ms,
+                fingerprint: fingerprint.clone(),
+                detail: detail.clone(),
+            })
+            .is_ok()
         }
         AgentEventKind::GateBaselineUpdate {
             fixed_tests,
             detail,
-        } => !fixed_tests.is_empty() && !detail.trim().is_empty(),
+        } => {
+            // ADR-576: the writer stamps the exact detail
+            // beside names drawn from the baseline's own
+            // trimmed deduplicated failing list, so a
+            // padded or repeated name, or a detail
+            // counting or naming another set, is a story
+            // no writer told.
+            if fixed_tests.is_empty()
+                || fixed_tests
+                    .iter()
+                    .any(|name| name.trim().is_empty() || name.trim() != name)
+            {
+                return false;
+            }
+            let mut deduped = fixed_tests.clone();
+            deduped.sort();
+            deduped.dedup();
+            deduped.len() == fixed_tests.len()
+                && *detail
+                    == format!(
+                        "{} baseline failing test(s) no longer failing \
+                         (fixed, removed, or renamed): {}",
+                        fixed_tests.len(),
+                        fixed_tests.join(", ")
+                    )
+        }
         AgentEventKind::TestSelection {
             selected,
             total,
             reason,
         } => selected <= total && !reason.trim().is_empty(),
         AgentEventKind::Verification {
+            command,
             passed,
             excluded_baseline_failures,
-            ..
-        } => *passed || excluded_baseline_failures.is_empty(),
+        } => {
+            // ADR-576: excluded names come from
+            // judge_gate's sorted deduplicated failing
+            // list on a passing verdict only, under the
+            // stated command that ran.
+            if command.trim().is_empty()
+                || (!*passed && !excluded_baseline_failures.is_empty())
+                || excluded_baseline_failures
+                    .iter()
+                    .any(|name| name.trim().is_empty() || name.trim() != name)
+            {
+                return false;
+            }
+            let mut sorted = excluded_baseline_failures.clone();
+            sorted.sort();
+            sorted.dedup();
+            sorted == *excluded_baseline_failures
+        }
         _ => true,
     }
 }
@@ -12428,17 +12491,49 @@ mod tests {
             baseline("skipped", vec![], false, false, 0, "abc", "skipped print"),
             baseline("config", vec!["t"], false, true, 0, "", "config signature"),
             baseline("config", vec!["t"], false, false, 5, "", "config cost"),
-            baseline("cache", vec!["t"], false, false, 5, "abc", "cache cost"),
-            baseline("resumed", vec!["t"], false, false, 5, "abc", "resumed cost"),
-            baseline("captured", vec!["t"], false, false, 5, "abc", ""),
+            baseline(
+                "cache",
+                vec!["t"],
+                false,
+                false,
+                5,
+                &"a".repeat(64),
+                "cache cost",
+            ),
+            baseline(
+                "resumed",
+                vec!["t"],
+                false,
+                false,
+                5,
+                &"a".repeat(64),
+                "resumed cost",
+            ),
+            baseline("captured", vec!["t"], false, false, 5, &"a".repeat(64), ""),
             update(vec![], "nothing fixed"),
             update(vec!["t"], " "),
             selection(5, 3, "five of three"),
             selection(1, 0, "one of none"),
             selection(0, 0, ""),
             verification(false, vec!["t"]),
-            baseline("captured", vec!["t"], false, false, 120, "abc", "captured"),
-            baseline("cache", vec![], false, false, 0, "abc", "reused cache"),
+            baseline(
+                "captured",
+                vec!["t"],
+                false,
+                false,
+                120,
+                &"a".repeat(64),
+                "captured",
+            ),
+            baseline(
+                "cache",
+                vec![],
+                false,
+                false,
+                0,
+                &"a".repeat(64),
+                "reused cache",
+            ),
             baseline("config", vec!["declared"], false, false, 0, "", "declared"),
             baseline("off", vec![], false, false, 0, "", "baseline off"),
             event(AgentEventKind::GateBaseline {
@@ -12452,8 +12547,19 @@ mod tests {
                 fingerprint: String::new(),
                 detail: "baseline skipped: chat mode".to_string(),
             }),
-            baseline("resumed", vec!["t"], false, false, 0, "abc", "resumed"),
-            update(vec!["t"], "1 baseline failing test no longer failing: t"),
+            baseline(
+                "resumed",
+                vec!["t"],
+                false,
+                false,
+                0,
+                &"a".repeat(64),
+                "resumed",
+            ),
+            update(
+                vec!["t"],
+                "1 baseline failing test(s) no longer failing (fixed, removed, or renamed): t",
+            ),
             selection(0, 0, "always_full opt-out; full suite alone"),
             selection(3, 10, "graph-connected to 1 changed file(s)"),
             selection(10, 10, "selection is the whole suite; full run stands"),
@@ -12479,6 +12585,267 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-gate").unwrap();
         assert_eq!(events.len(), 13);
         assert_eq!(skipped, 16);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gate_baseline_event_must_state_a_baseline_its_writer_captured() {
+        // ADR-576: the event twin of the recorded
+        // baseline shape (ADR-540 judged the source,
+        // the exclusion beside off/skipped, and the
+        // reuse cost, never the baseline itself). The
+        // cache file and the run record bind the exact
+        // writer shape through
+        // validate_gate_baseline_shape, but the event
+        // beside them stated a captured baseline under
+        // fingerprint "abc", an empty or repeated
+        // command list, unsorted or repeated failing
+        // names, a fingerprint for a test it never
+        // listed, and a test signature beside named
+        // failures, and the replay certified a baseline
+        // no capture made; a baseline update fixing a
+        // padded or repeated name under a detail its
+        // writer never stamps, and a verification
+        // excluding unsorted or repeated names under a
+        // blank command, read clean beside it. The
+        // writer shapes bind as before: captured, cache,
+        // and resumed under a SHA-256 fingerprint with
+        // sorted names, config names in declared order,
+        // off and both skipped shapes, an update under
+        // its exact detail, and a verdict excluding
+        // sorted names. The fingerprint and signature
+        // values state measured facts no boundary here
+        // re-derives.
+        let root = temp_root("event-gate-baseline-shape");
+        let sha = "a".repeat(64);
+        let event = |kind: AgentEventKind| {
+            let step = match &kind {
+                AgentEventKind::GateBaseline { .. } => 0,
+                _ => 1,
+            };
+            AgentEvent::new("run-gate-shape", step, 11, kind)
+        };
+        #[allow(clippy::too_many_arguments)]
+        let baseline = |source: &str,
+                        commands: Vec<&str>,
+                        failing: Vec<&str>,
+                        fingerprints: Vec<(&str, &str)>,
+                        check_signature: Option<&str>,
+                        test_signature: Option<&str>,
+                        duration_ms: u64,
+                        fingerprint: &str| {
+            event(AgentEventKind::GateBaseline {
+                source: source.to_string(),
+                commands: commands.iter().map(|c| c.to_string()).collect(),
+                failing_tests: failing.iter().map(|name| name.to_string()).collect(),
+                failing_test_fingerprints: fingerprints
+                    .iter()
+                    .map(|(name, print)| (name.to_string(), print.to_string()))
+                    .collect(),
+                check_signature: check_signature.map(|s| s.to_string()),
+                test_signature: test_signature.map(|s| s.to_string()),
+                duration_ms,
+                fingerprint: fingerprint.to_string(),
+                detail: "stated".to_string(),
+            })
+        };
+        let captured = |commands: Vec<&str>,
+                        failing: Vec<&str>,
+                        fingerprints: Vec<(&str, &str)>,
+                        check_signature: Option<&str>,
+                        test_signature: Option<&str>,
+                        fingerprint: &str| {
+            baseline(
+                "captured",
+                commands,
+                failing,
+                fingerprints,
+                check_signature,
+                test_signature,
+                120,
+                fingerprint,
+            )
+        };
+        let update = |fixed: Vec<&str>, detail: &str| {
+            event(AgentEventKind::GateBaselineUpdate {
+                fixed_tests: fixed.iter().map(|name| name.to_string()).collect(),
+                detail: detail.to_string(),
+            })
+        };
+        let verification = |command: &str, passed: bool, excluded: Vec<&str>| {
+            event(AgentEventKind::Verification {
+                command: command.to_string(),
+                passed,
+                excluded_baseline_failures: excluded.iter().map(|name| name.to_string()).collect(),
+            })
+        };
+        let both = vec!["cargo check", "cargo test"];
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: twenty-two shapes
+        // no writer could leave beside ten stated ones.
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            captured(both.clone(), vec!["t"], vec![], None, None, "abc"),
+            captured(vec![], vec![], vec![], None, None, &sha),
+            captured(
+                vec!["cargo check", "cargo check"],
+                vec![],
+                vec![],
+                None,
+                None,
+                &sha,
+            ),
+            captured(
+                vec!["cargo check", "cargo test", "cargo clippy"],
+                vec![],
+                vec![],
+                None,
+                None,
+                &sha,
+            ),
+            captured(vec![" "], vec![], vec![], None, None, &sha),
+            captured(both.clone(), vec!["b", "a"], vec![], None, None, &sha),
+            captured(both.clone(), vec!["a", "a"], vec![], None, None, &sha),
+            captured(both.clone(), vec![" a"], vec![], None, None, &sha),
+            captured(
+                both.clone(),
+                vec!["a"],
+                vec![("b", sha.as_str())],
+                None,
+                None,
+                &sha,
+            ),
+            captured(
+                both.clone(),
+                vec!["a"],
+                vec![("a", "abc")],
+                None,
+                None,
+                &sha,
+            ),
+            captured(both.clone(), vec!["a"], vec![], None, Some("core"), &sha),
+            captured(vec!["cargo check"], vec!["a"], vec![], None, None, &sha),
+            captured(both.clone(), vec![], vec![], Some(" "), None, &sha),
+            captured(both.clone(), vec![], vec![], Some(" core"), None, &sha),
+            baseline(
+                "config",
+                both.clone(),
+                vec!["b", "a", "b"],
+                vec![],
+                None,
+                None,
+                0,
+                "",
+            ),
+            baseline(
+                "cache",
+                both.clone(),
+                vec!["b", "a"],
+                vec![],
+                None,
+                None,
+                0,
+                &sha,
+            ),
+            update(
+                vec![" a"],
+                "1 baseline failing test(s) no longer failing (fixed, removed, or renamed):  a",
+            ),
+            update(
+                vec!["a", "a"],
+                "2 baseline failing test(s) no longer failing (fixed, removed, or renamed): a, a",
+            ),
+            update(vec!["a"], "1 baseline failing test no longer failing: a"),
+            update(
+                vec!["a", "b"],
+                "1 baseline failing test(s) no longer failing (fixed, removed, or renamed): a, b",
+            ),
+            verification(" ", true, vec![]),
+            verification("cargo test", true, vec!["b", "a"]),
+            captured(
+                both.clone(),
+                vec!["a", "b"],
+                vec![("a", sha.as_str())],
+                Some("core"),
+                None,
+                &sha,
+            ),
+            baseline(
+                "cache",
+                both.clone(),
+                vec!["a"],
+                vec![],
+                None,
+                None,
+                0,
+                &sha,
+            ),
+            baseline(
+                "resumed",
+                both.clone(),
+                vec![],
+                vec![],
+                None,
+                Some("core"),
+                0,
+                &sha,
+            ),
+            baseline(
+                "config",
+                both.clone(),
+                vec!["b", "a"],
+                vec![],
+                None,
+                None,
+                0,
+                "",
+            ),
+            baseline("off", both.clone(), vec![], vec![], None, None, 0, ""),
+            baseline("skipped", both.clone(), vec![], vec![], None, None, 0, ""),
+            event(AgentEventKind::GateBaseline {
+                source: "skipped".to_string(),
+                commands: Vec::new(),
+                failing_tests: Vec::new(),
+                failing_test_fingerprints: Default::default(),
+                check_signature: None,
+                test_signature: None,
+                duration_ms: 0,
+                fingerprint: String::new(),
+                detail: "baseline skipped: chat mode".to_string(),
+            }),
+            update(
+                vec!["a", "b"],
+                "2 baseline failing test(s) no longer failing (fixed, removed, or renamed): a, b",
+            ),
+            verification("cargo test", true, vec!["a", "b"]),
+            verification("cargo test", false, vec![]),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-gate-shape"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-gate-shape").unwrap();
+        assert_eq!(events.len(), 10, "only the stated baselines bind");
+        assert_eq!(skipped, 22, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-gate-shape",
+            &captured(both.clone(), vec!["t"], vec![], None, None, "abc"),
+        );
+        append_event(
+            &root,
+            "run-gate-shape",
+            &update(vec!["a"], "1 baseline failing test no longer failing: a"),
+        );
+        let (events, skipped) = read_events(&root, "run-gate-shape").unwrap();
+        assert_eq!(events.len(), 10);
+        assert_eq!(skipped, 22);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -15103,13 +15470,16 @@ mod tests {
                 5,
                 AgentEventKind::GateBaseline {
                     source: "captured".to_string(),
-                    commands: vec!["cargo test".to_string()],
+                    commands: vec![
+                        "cargo check --all-targets".to_string(),
+                        "cargo test".to_string(),
+                    ],
                     failing_tests: vec!["tests::old".to_string()],
                     failing_test_fingerprints: Default::default(),
                     check_signature: None,
                     test_signature: None,
                     duration_ms: 1234,
-                    fingerprint: "fp".to_string(),
+                    fingerprint: "a".repeat(64),
                     detail: "ran `cargo test` before the first patch in 1234 ms; \
                              1 pre-existing failing test(s) excluded"
                         .to_string(),
@@ -15125,7 +15495,9 @@ mod tests {
                 50,
                 AgentEventKind::GateBaselineUpdate {
                     fixed_tests: vec!["tests::old".to_string()],
-                    detail: "fixed".to_string(),
+                    detail: "1 baseline failing test(s) no longer failing \
+                             (fixed, removed, or renamed): tests::old"
+                        .to_string(),
                 },
             ),
         );
