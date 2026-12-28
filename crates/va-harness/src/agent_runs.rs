@@ -2899,13 +2899,57 @@ fn event_repair_attempt_coherent(event: &AgentEvent) -> bool {
 /// before, whatever snapshot they carry; the
 /// snapshot figures state measured accounting no
 /// boundary here re-derives.
+///
+/// ADR-578: the snapshot beside the surface states
+/// the figures its writer rendered, as the surface
+/// states a surface its writer stamps. The figures
+/// were judged nowhere, so a crafted log stating a
+/// Boss replan meter before any wire call, a
+/// coder-permission line under no budget bound,
+/// prompt or completion bytes beside no calls (or
+/// calls beside no prompt bytes), and a deadline
+/// remaining past any run timeout read clean, and
+/// the digest floors certified calls, bytes, and
+/// spend no prompt was ever shown. The writers
+/// render exactly the measured snapshot: the Boss
+/// line only once a call has happened, the coder
+/// line only under a cost cap or a deadline (with
+/// neither bound there is nothing honest to state
+/// and no line renders), bytes only beside the
+/// calls that sent them (each attempt sends the
+/// system prompt, ADR-577), and a remaining time
+/// inside the 3600000 ms run-timeout bound, as a
+/// deadline warning already must (ADR-547). An
+/// escalation stating no calls and no bytes, spend
+/// seeded from a previous segment beside no calls
+/// this segment, and the elapsed and spend figures
+/// themselves bind as before; they state measured
+/// accounting no boundary here re-derives, and a
+/// cost cap states any figure its config stated.
 fn event_meter_surface_coherent(event: &AgentEvent) -> bool {
     match &event.kind {
-        AgentEventKind::MeterShown { surface, .. } => {
-            matches!(
-                surface.as_str(),
-                "boss_replan" | "escalation" | "coder_permission"
-            )
+        AgentEventKind::MeterShown {
+            surface,
+            calls,
+            prompt_bytes,
+            completion_bytes,
+            cost_cap_micros,
+            deadline_remaining_ms,
+            ..
+        } => {
+            let bytes_beside_calls = if *calls == 0 {
+                *prompt_bytes == 0 && *completion_bytes == 0
+            } else {
+                *prompt_bytes > 0
+            };
+            bytes_beside_calls
+                && deadline_remaining_ms.is_none_or(|remaining| remaining <= 3_600_000)
+                && match surface.as_str() {
+                    "boss_replan" => *calls > 0,
+                    "escalation" => true,
+                    "coder_permission" => *cost_cap_micros > 0 || deadline_remaining_ms.is_some(),
+                    _ => false,
+                }
         }
         _ => true,
     }
@@ -4528,8 +4572,8 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     if !event_repair_attempt_coherent(event) {
         return;
     }
-    // ADR-531: never persist a MeterShown event
-    // stating a surface no writer stamps.
+    // ADR-531/578: never persist a MeterShown event
+    // stating a surface or snapshot no writer stamps.
     if !event_meter_surface_coherent(event) {
         return;
     }
@@ -4743,9 +4787,10 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // attempt other than the one, or no role, is
             // corrupt the same way, never counted as a
             // repair, recovery, or re-prompt.
-            // ADR-531: a MeterShown event stating a
-            // surface no writer stamps is corrupt the
-            // same way, never counted as a coder line.
+            // ADR-531/578: a MeterShown event stating a
+            // surface or snapshot no writer stamps is
+            // corrupt the same way, never counted as a
+            // coder line or floored into the digest.
             // ADR-532: a remaining repair-family event
             // stating a shape no writer leaves is
             // corrupt the same way, never counted as a
@@ -12744,6 +12789,92 @@ mod tests {
                     succeeded: true,
                 }));
         assert!(crate::chat_store::validate_message_shape(&message).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn meter_shown_event_must_state_a_snapshot_its_writer_rendered() {
+        // ADR-578: the snapshot twin of the surface
+        // vocabulary (ADR-531 judged the surface, never
+        // the figures beside it), so a crafted log
+        // stating a Boss replan meter before any wire
+        // call, a coder-permission line under no budget
+        // bound, prompt bytes beside no calls, and a
+        // deadline remaining past any run timeout read
+        // clean, and the digest floors certified calls,
+        // bytes, and spend no prompt was ever shown.
+        // The writers render exactly the measured
+        // snapshot: the Boss line only once a call has
+        // happened, the coder line only under a cost
+        // cap or a deadline, bytes only beside the
+        // calls that sent them, and a remaining time
+        // inside the run-timeout bound.
+        let root = temp_root("event-meter-snapshot");
+        let meter = |surface: &str,
+                     calls: u64,
+                     prompt: u64,
+                     completion: u64,
+                     cap: u64,
+                     deadline: Option<u64>| {
+            AgentEvent::new(
+                "run-meter-snapshot",
+                1,
+                11,
+                AgentEventKind::MeterShown {
+                    surface: surface.to_string(),
+                    calls,
+                    prompt_bytes: prompt,
+                    completion_bytes: completion,
+                    elapsed_ms: 4_000,
+                    spent_micros: 25_000,
+                    cost_cap_micros: cap,
+                    deadline_remaining_ms: deadline,
+                },
+            )
+        };
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            // Impossible shapes first.
+            meter("boss_replan", 0, 0, 0, 1_000_000, None),
+            meter("coder_permission", 3, 12_000, 900, 0, None),
+            meter("escalation", 0, 12_000, 0, 1_000_000, None),
+            meter("escalation", 0, 0, 900, 1_000_000, None),
+            meter("escalation", 3, 0, 900, 1_000_000, None),
+            meter("boss_replan", 3, 12_000, 900, 0, Some(3_600_001)),
+            // Stated shapes: each surface under its
+            // bound, an escalation before any call
+            // stating no bytes, a coder line under a
+            // deadline alone, the deadline bound itself.
+            meter("boss_replan", 3, 12_000, 900, 1_000_000, None),
+            meter("escalation", 0, 0, 0, 0, None),
+            meter("coder_permission", 0, 0, 0, 0, Some(60_000)),
+            meter("coder_permission", 3, 12_000, 900, 1_000_000, None),
+            meter("boss_replan", 3, 12_000, 900, 0, Some(3_600_000)),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-meter-snapshot"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-meter-snapshot").unwrap();
+        assert_eq!(events.len(), 5, "only the stated snapshots bind");
+        assert_eq!(skipped, 6, "the impossible snapshots skip and count");
+        append_event(
+            &root,
+            "run-meter-snapshot",
+            &meter("boss_replan", 0, 0, 0, 1_000_000, None),
+        );
+        append_event(
+            &root,
+            "run-meter-snapshot",
+            &meter("coder_permission", 3, 12_000, 900, 0, None),
+        );
+        let (events, skipped) = read_events(&root, "run-meter-snapshot").unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(skipped, 6);
         let _ = std::fs::remove_dir_all(&root);
     }
 
