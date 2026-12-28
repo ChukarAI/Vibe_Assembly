@@ -4881,9 +4881,27 @@ fn event_connection_refused_wait_coherent(event: &AgentEvent) -> bool {
 /// a failed finish one past it, at the step that
 /// failed), a terminal event at the step count it
 /// states, and a slice receipt at the step it
-/// receipts. Planner and engine events state
-/// segment-local counters no single-event boundary
-/// re-derives, and bind as before.
+/// receipts. Planner events state a segment-local
+/// counter no single-event boundary re-derives, and
+/// bind as before.
+///
+/// ADR-593: the engine events state the step their
+/// writer stamped, the segment-local counter
+/// ADR-575 named as not re-derived. The engine
+/// increments its counter before the step starts
+/// and stamps it on every in-step event, and the
+/// completed count on the boundary events, inside
+/// a segment whose remaining steps never pass the
+/// bounded 1..=1000 step cap; a crafted log
+/// stating a step finished at step zero or step
+/// 99999, a patch applied before the first step,
+/// and a cancel requested past every cap read
+/// clean, and the replay and digest certified
+/// steps no writer took. A planner checkpoint at
+/// the cap binds beside the engine's opening
+/// checkpoint at zero; planner events and the
+/// receipt and terminal logical step, which can
+/// grow past the cap across resumes, stay stated.
 fn event_envelope_step_coherent(event: &AgentEvent) -> bool {
     match &event.kind {
         // ADR-580: a stale recovery binds no envelope
@@ -4913,6 +4931,22 @@ fn event_envelope_step_coherent(event: &AgentEvent) -> bool {
             event.step == *steps
         }
         AgentEventKind::SliceReceipt { receipt } => event.step == receipt.step,
+        // ADR-593: an in-step engine event states the
+        // incremented counter inside the bounded cap;
+        // a boundary event states the completed count
+        // before the next increment, and a checkpoint
+        // the opening zero or the planner's step.
+        AgentEventKind::StepStarted { .. }
+        | AgentEventKind::StepFinished { .. }
+        | AgentEventKind::PatchApplied { .. }
+        | AgentEventKind::Verification { .. }
+        | AgentEventKind::ScopeDenied { .. }
+        | AgentEventKind::GateBaselineUpdate { .. }
+        | AgentEventKind::SliceCheckpointRestored { .. } => (1..=1000).contains(&event.step),
+        AgentEventKind::Checkpoint { .. } => event.step <= 1000,
+        AgentEventKind::CancelRequested | AgentEventKind::DeadlineWarning { .. } => {
+            event.step <= 999
+        }
         _ => true,
     }
 }
@@ -5082,7 +5116,7 @@ pub fn append_event(root: &Path, run_id: &str, event: &AgentEvent) {
     if !event_connection_refused_wait_coherent(event) {
         return;
     }
-    // ADR-575: never persist an event enveloped at a
+    // ADR-575/593: never persist an event enveloped at a
     // step its writer never stamped.
     if !event_envelope_step_coherent(event) {
         return;
@@ -5272,7 +5306,7 @@ pub fn read_events(root: &Path, run_id: &str) -> Result<(Vec<AgentEvent>, usize)
             // wire attempt no writer sent is corrupt
             // the same way, never certified as usage
             // measured.
-            // ADR-575: an event enveloped at a step
+            // ADR-575/593: an event enveloped at a step
             // its writer never stamped is corrupt
             // the same way, never certified as the
             // step story it states.
@@ -13921,6 +13955,152 @@ mod tests {
         append_event(&root, "run-read-path", &read_event("../outside.rs", false));
         append_event(&root, "run-read-path", &read_event(".env", false));
         let (events, skipped) = read_events(&root, "run-read-path").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_event_must_state_the_step_its_writer_stamped() {
+        // ADR-593: the engine twin of the envelope
+        // step ADR-575 judges, the segment-local
+        // counter it named as not re-derived. The
+        // engine increments its step counter before
+        // the step starts and stamps that counter on
+        // every in-step event (started, finished,
+        // patch applied, verification, scope denied,
+        // baseline update, checkpoint restored), and
+        // the completed count on the boundary events
+        // (checkpoint, cancel requested, deadline
+        // warning), inside a segment whose step cap
+        // the bounded limits and stated overrides
+        // hold to 1..=1000 and whose remaining steps
+        // never pass that cap; the envelope judge
+        // bound none of these kinds, so a crafted log
+        // stating a step finished at step zero or
+        // step 99999, a patch applied before the
+        // first step, and a cancel requested past
+        // every cap read clean, and the replay and
+        // digest certified steps no writer took.
+        // The first and last in-step steps, the
+        // boundary count at zero and at its last
+        // reachable value, and a planner checkpoint
+        // at the cap bind as before; planner events
+        // state their own segment counter and the
+        // receipt and terminal logical step can grow
+        // past the cap across resumes, so those
+        // envelopes stay stated.
+        let root = temp_root("engine-envelope-step");
+        let event =
+            |step: u32, kind: AgentEventKind| AgentEvent::new("run-engine-step", step, 11, kind);
+        let started = || AgentEventKind::StepStarted {
+            action: "patch src/a.rs".to_string(),
+            role: Some("code".to_string()),
+        };
+        let finished = || AgentEventKind::StepFinished {
+            action: "patch src/a.rs".to_string(),
+            verified: true,
+            judge: None,
+            gate_command: None,
+            gate_tree: None,
+        };
+        let patch = || AgentEventKind::PatchApplied {
+            path: "src/a.rs".to_string(),
+            bytes_before: 1,
+            bytes_after: 2,
+            edit_tier: "exact_hash".to_string(),
+        };
+        let verification = || AgentEventKind::Verification {
+            command: "cargo test".to_string(),
+            passed: true,
+            excluded_baseline_failures: Vec::new(),
+        };
+        let scope_denied = || AgentEventKind::ScopeDenied {
+            role: "code".to_string(),
+            tool: "patch".to_string(),
+            reason: "role `code` has patch=false in its tool scope (read-only role)".to_string(),
+        };
+        let baseline_update = || AgentEventKind::GateBaselineUpdate {
+            fixed_tests: vec!["tests::fixed".to_string()],
+            detail: "1 baseline failing test(s) no longer failing \
+                     (fixed, removed, or renamed): tests::fixed"
+                .to_string(),
+        };
+        let restored = || AgentEventKind::SliceCheckpointRestored {
+            files: Vec::new(),
+            restored: false,
+            detail: "the planner holds its own rollback contract for the in-flight step"
+                .to_string(),
+        };
+        let checkpoint = || AgentEventKind::Checkpoint {
+            session_head: Some(1),
+        };
+        let impossible = [
+            event(0, started()),
+            event(1001, started()),
+            event(0, finished()),
+            event(99999, finished()),
+            event(0, patch()),
+            event(1001, patch()),
+            event(0, verification()),
+            event(1001, verification()),
+            event(0, scope_denied()),
+            event(1001, scope_denied()),
+            event(0, baseline_update()),
+            event(1001, baseline_update()),
+            event(0, restored()),
+            event(1001, restored()),
+            event(1001, checkpoint()),
+            event(1000, AgentEventKind::CancelRequested),
+            event(1000, AgentEventKind::DeadlineWarning { remaining_ms: 1000 }),
+        ];
+        let stated = [
+            event(1, started()),
+            event(1000, finished()),
+            event(1, patch()),
+            event(1000, verification()),
+            event(1, scope_denied()),
+            event(1, baseline_update()),
+            event(1, restored()),
+            event(0, checkpoint()),
+            event(1000, checkpoint()),
+            event(0, AgentEventKind::CancelRequested),
+            event(999, AgentEventKind::CancelRequested),
+            event(0, AgentEventKind::DeadlineWarning { remaining_ms: 1000 }),
+            event(999, AgentEventKind::DeadlineWarning { remaining_ms: 1000 }),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-engine-step"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-engine-step").unwrap();
+        assert_eq!(
+            events.len(),
+            stated.len(),
+            "only the stated engine steps bind"
+        );
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the impossible engine steps are skipped and counted"
+        );
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-engine-step", &event(0, finished()));
+        append_event(&root, "run-engine-step", &event(99999, finished()));
+        append_event(
+            &root,
+            "run-engine-step",
+            &event(1000, AgentEventKind::CancelRequested),
+        );
+        let (events, skipped) = read_events(&root, "run-engine-step").unwrap();
         assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
