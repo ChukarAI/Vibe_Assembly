@@ -3309,10 +3309,24 @@ fn event_orientation_round_coherent(event: &AgentEvent) -> bool {
     fn named(role: &str) -> bool {
         !role.trim().is_empty() && role.trim() == role
     }
+    // ADR-592: a stated read file is the confined
+    // workspace-relative label read_inline stamped,
+    // never an escaped or secret-looking file the
+    // read boundary refuses before any inline. The
+    // root label a not-a-file read stamps, a padded
+    // or ./-prefixed spelling, and a colon name the
+    // read path never refused bind as before.
+    fn stated_read_path_binds(file: &str) -> bool {
+        let stated = file.trim();
+        !stated.is_empty()
+            && !stated.starts_with(['/', '\\'])
+            && stated.split(['/', '\\']).all(|component| component != "..")
+            && !crate::is_secret_path(std::path::Path::new(&stated.replace('\\', "/")))
+    }
     match &event.kind {
         AgentEventKind::CodeRead {
             role, round, file, ..
-        } => named(role) && (1..=7).contains(round) && !file.trim().is_empty(),
+        } => named(role) && (1..=7).contains(round) && stated_read_path_binds(file),
         AgentEventKind::GraphQuery {
             role,
             round,
@@ -13828,6 +13842,87 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-orientation").unwrap();
         assert_eq!(events.len(), 9);
         assert_eq!(skipped, 15);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn code_read_event_must_state_a_file_its_writer_inlined() {
+        // ADR-592: the read twin of the stated write
+        // path ADR-590/591 judge. The orientation judge
+        // (ADR-539) read a CodeRead file for blankness
+        // only, never the path, so a crafted log
+        // stating a read of ../outside.rs, /etc/passwd,
+        // or .env read clean and the digest certified
+        // orientation rounds inlining files the read
+        // boundary refuses. resolve_read_target
+        // confines every read to the workspace and
+        // refuses a secret-looking file before
+        // read_inline stamps the confined relative
+        // label it inlined, missed, or found not a
+        // file, so an escaped or secret stated file
+        // is a shape no writer leaves. The root label
+        // a not-a-file read of the workspace itself
+        // stamps, a padded or ./-prefixed spelling, a
+        // colon name the read path never refused, and
+        // a secret-managing source file bind as
+        // before; the block hash states a measured
+        // fact no boundary here re-derives.
+        let root = temp_root("code-read-path");
+        let read_event = |file: &str, duplicate: bool| {
+            AgentEvent::new(
+                "run-read-path",
+                1,
+                11,
+                AgentEventKind::CodeRead {
+                    role: "code".to_string(),
+                    round: 1,
+                    file: file.to_string(),
+                    block_hash: None,
+                    duplicate,
+                },
+            )
+        };
+        let impossible = [
+            read_event("../outside.rs", false),
+            read_event("/etc/passwd", false),
+            read_event("..\\outside.rs", false),
+            read_event(".env", false),
+            read_event("src/.env", true),
+            read_event("src\\.env", false),
+        ];
+        let stated = [
+            read_event("src/lib.rs", false),
+            read_event(".", false),
+            read_event(" src/lib.rs ", false),
+            read_event("./src/lib.rs", false),
+            read_event("src/a:b.rs", false),
+            read_event("src/secrets_manager.rs", false),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(events_path(&root, "run-read-path"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-read-path").unwrap();
+        assert_eq!(
+            events.len(),
+            stated.len(),
+            "only the stated read paths bind"
+        );
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the escaped or secret read paths are skipped and counted"
+        );
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-read-path", &read_event("../outside.rs", false));
+        append_event(&root, "run-read-path", &read_event(".env", false));
+        let (events, skipped) = read_events(&root, "run-read-path").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
     }
 
