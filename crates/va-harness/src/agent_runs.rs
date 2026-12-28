@@ -1471,18 +1471,72 @@ fn load_snapshot_store(root: &Path, path: &Path) -> (RunSnapshots, bool) {
         .values()
         .filter_map(|e| e.before.as_ref().map(|b| b.len()))
         .fold(0usize, usize::saturating_add);
+    // ADR-570: the store states a before-image its
+    // writer took, as a receipt states a step its
+    // writer took (ADR-569). `record_first_touch`
+    // stamps exactly one of an image or an unavailable
+    // reason from its three branches (secret withheld,
+    // over the per-file cap, over the total cap) under
+    // the confined write path's rendered key, and the
+    // total branch fires only once the stored images
+    // plus a within-cap image pass the total; a crafted
+    // store stating both an image and a reason, a
+    // secret file's image, a reason no branch stamps,
+    // a total-cap reason beside no stored images, or a
+    // traversal key loaded readable, so the diff
+    // certified its notes verbatim and a resume kept
+    // the forged entry as the file's first touch. A
+    // legacy secret-withheld entry, a spaced path, and
+    // a total-cap reason once the images reach the cap
+    // bind as before; an innocent-named alias's image
+    // states a target no boundary here re-derives.
+    let total_cap_reason =
+        format!("run snapshot total cap ({SNAPSHOT_MAX_TOTAL_BYTES} bytes) reached");
+    let entry_shape = |key: &str, entry: &SnapshotEntry| {
+        let rel = Path::new(key);
+        let key_binds = !key.trim().is_empty()
+            && !key.contains(['\\', ':'])
+            && !rel.is_absolute()
+            && rel.components().all(|component| {
+                !matches!(
+                    component,
+                    std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                )
+            });
+        if !key_binds {
+            return false;
+        }
+        let secret = crate::is_secret_path(rel);
+        match (&entry.before, &entry.unavailable) {
+            (Some(before), None) => before.len() <= SNAPSHOT_MAX_FILE_BYTES && !secret,
+            (None, Some(reason)) if reason.len() <= 1024 => {
+                if reason == "secret-looking file: before-image withheld (ADR-042 denylist)" {
+                    secret
+                } else if reason == &total_cap_reason {
+                    !secret && total > SNAPSHOT_MAX_TOTAL_BYTES - SNAPSHOT_MAX_FILE_BYTES
+                } else if !secret {
+                    reason
+                        .strip_prefix("file is ")
+                        .and_then(|rest| {
+                            rest.strip_suffix(&format!(
+                                " bytes, over the {SNAPSHOT_MAX_FILE_BYTES}-byte snapshot cap"
+                            ))
+                        })
+                        .and_then(|size| size.parse::<usize>().ok())
+                        .is_some_and(|size| size > SNAPSHOT_MAX_FILE_BYTES)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
     let valid = data.files.len() <= SNAPSHOT_MAX_FILES
         && total <= SNAPSHOT_MAX_TOTAL_BYTES
-        && data.files.values().all(|e| {
-            e.before
-                .as_ref()
-                .map(|b| b.len() <= SNAPSHOT_MAX_FILE_BYTES)
-                .unwrap_or(true)
-                && e.unavailable
-                    .as_ref()
-                    .map(|u| u.len() <= 1024)
-                    .unwrap_or(true)
-        });
+        && data
+            .files
+            .iter()
+            .all(|(key, entry)| entry_shape(key, entry));
     if valid {
         (data, false)
     } else {
@@ -15175,6 +15229,83 @@ mod tests {
         let mut store = SnapshotStore::load(&root, "run-hostile");
         assert!(!store.record_first_touch(Path::new("a.txt"), "before\n"));
         assert!(store.save().is_err(), "unreadable store overwritten");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_store_must_state_a_before_image_its_writer_took() {
+        // ADR-570: every entry states one before-image or
+        // one unavailable reason its writer stamps, under
+        // a workspace-relative key the write path states.
+        let root = temp_root("diff-snapshot-shape");
+        let path = snapshots_path(&root, "run-shape");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let secret_reason = "secret-looking file: before-image withheld (ADR-042 denylist)";
+        let total_reason = "run snapshot total cap (2097152 bytes) reached";
+        let over_reason = format!(
+            "file is {} bytes, over the {SNAPSHOT_MAX_FILE_BYTES}-byte snapshot cap",
+            SNAPSHOT_MAX_FILE_BYTES + 1
+        );
+        let refused: Vec<serde_json::Value> = vec![
+            // Both an image and a reason, or neither.
+            serde_json::json!({"a.txt": {"before": "x\n", "unavailable": total_reason}}),
+            serde_json::json!({"a.txt": {}}),
+            // A reason outside the writer's vocabulary, or
+            // stating a size the cap branch never took.
+            serde_json::json!({"a.txt": {"unavailable": ""}}),
+            serde_json::json!({"a.txt": {"unavailable": "deleted by owner"}}),
+            serde_json::json!({"a.txt": {"unavailable": format!(
+                "file is {SNAPSHOT_MAX_FILE_BYTES} bytes, over the {SNAPSHOT_MAX_FILE_BYTES}-byte snapshot cap"
+            )}}),
+            // The secret reason names a secret file, and a
+            // secret file states no image and no other reason.
+            serde_json::json!({"a.txt": {"unavailable": secret_reason}}),
+            serde_json::json!({".env": {"before": "TOKEN=x\n"}}),
+            serde_json::json!({".env": {"unavailable": over_reason}}),
+            // A total-cap reason beside no stored images:
+            // the cap branch fires only past the total.
+            serde_json::json!({"a.txt": {"unavailable": total_reason}}),
+            // Keys the confined write path never states.
+            serde_json::json!({"../a.txt": {"before": "x\n"}}),
+            serde_json::json!({"/etc/passwd": {"before": "x\n"}}),
+            serde_json::json!({"": {"before": "x\n"}}),
+            serde_json::json!({"src\\a.rs": {"before": "x\n"}}),
+            serde_json::json!({"src/a.rs:stream": {"before": "x\n"}}),
+        ];
+        for (index, files) in refused.iter().enumerate() {
+            std::fs::write(&path, serde_json::json!({"files": files}).to_string()).unwrap();
+            let (_, unreadable) = load_snapshot_store(&root, &path);
+            assert!(unreadable, "seeded store {index} loaded readable: {files}");
+        }
+        // Stated histories bind: each writer branch, a
+        // spaced path, and the total cap once the stored
+        // images reach it.
+        let mut bound: Vec<serde_json::Value> = vec![
+            serde_json::json!({}),
+            serde_json::json!({"a.txt": {"before": "x\n"}}),
+            serde_json::json!({"my file.rs": {"before": "x\n"}}),
+            serde_json::json!({"./src/a.rs": {"before": "x\n"}}),
+            serde_json::json!({".env": {"unavailable": secret_reason}}),
+            serde_json::json!({"big.txt": {"unavailable": over_reason}}),
+        ];
+        let mut full = serde_json::Map::new();
+        for index in 0..8 {
+            full.insert(
+                format!("f{index}.txt"),
+                serde_json::json!({"before": "x".repeat(SNAPSHOT_MAX_FILE_BYTES)}),
+            );
+        }
+        full.insert(
+            "capped.txt".to_string(),
+            serde_json::json!({"unavailable": total_reason}),
+        );
+        bound.push(serde_json::Value::Object(full));
+        for (index, files) in bound.iter().enumerate() {
+            std::fs::write(&path, serde_json::json!({"files": files}).to_string()).unwrap();
+            let (data, unreadable) = load_snapshot_store(&root, &path);
+            assert!(!unreadable, "stated store {index} loaded unreadable");
+            assert_eq!(data.files.len(), files.as_object().unwrap().len());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
