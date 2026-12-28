@@ -414,6 +414,60 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
     if receipt.calls > 0 && receipt.models.is_empty() {
         return Err(refuse("states wire calls but no model called"));
     }
+    // ADR-583: the receipt states the wire attempts
+    // its accumulator folded, as a ModelCall event
+    // states the attempt its writer sent (ADR-577)
+    // and a chat call record states the call behind
+    // a reply (ADR-299). The accumulator sums each
+    // attempt's system-plus-user prompt bytes and
+    // its completion bytes (zero on a failure, which
+    // has no completion to measure), splits the same
+    // sums by seat, and prices a `local:` attempt
+    // zero by construction (ADR-113) as it observes
+    // it; a crafted receipt stating a call under no
+    // prompt, completion bytes beside every attempt
+    // failed, a seat call under no prompt, or an
+    // unpriced attempt beside only local models
+    // validated clean, and the digest certified
+    // usage and cost honesty no wire attempt made.
+    // A no-call slice, an empty successful reply, a
+    // mixed local/remote slice stating its unpriced
+    // remote attempt, and the legacy pre-split shape
+    // bind as before; the byte and latency values
+    // state measured facts no boundary re-derives.
+    if receipt.calls > 0 && receipt.prompt_bytes == 0 {
+        return Err(refuse(
+            "states wire calls beside 0 prompt bytes; a stated call states \
+             the system prompt its attempt sent",
+        ));
+    }
+    if receipt.calls > 0 && receipt.failed_calls == receipt.calls && receipt.completion_bytes > 0 {
+        return Err(refuse(&format!(
+            "states every attempt failed beside {} completion bytes; \
+             a failed attempt delivers no completion",
+            receipt.completion_bytes
+        )));
+    }
+    if (receipt.boss_calls > 0 && receipt.boss_prompt_bytes == 0)
+        || (receipt.coder_calls > 0 && receipt.coder_prompt_bytes == 0)
+    {
+        return Err(refuse(
+            "states a seat call beside 0 seat prompt bytes; a stated seat \
+             call states the system prompt its attempt sent",
+        ));
+    }
+    if receipt.calls > 0
+        && receipt.unknown_cost_calls > 0
+        && receipt
+            .models
+            .iter()
+            .all(|model| model.starts_with("local:"))
+    {
+        return Err(refuse(
+            "states unpriced calls beside only local models; a local \
+             attempt is priced zero by construction",
+        ));
+    }
     // Boss/coder split (ADR-193): either the legacy all-absent
     // shape or an exact partition of calls and bytes; a seat
     // with no calls spent no bytes.
@@ -1664,6 +1718,165 @@ mod tests {
             "cargo test",
             false,
         ));
+        for (index, receipt) in bound.iter().enumerate() {
+            assert!(
+                validate_receipt_shape(receipt).is_ok(),
+                "stated receipt {index} refused: {:?}",
+                validate_receipt_shape(receipt)
+            );
+        }
+    }
+    #[test]
+    fn receipt_must_state_wire_attempts_its_writer_sent() {
+        // ADR-583: the receipt states the wire attempts
+        // its accumulator folded, as a ModelCall event
+        // states the attempt its writer sent (ADR-577).
+        // The validator judged the call count against
+        // the models, the priced split, and the seat
+        // partition, but never the bytes those attempts
+        // carried or the local pricing the accumulator
+        // stamps, so a crafted receipt stating a call
+        // under no prompt, completion bytes beside
+        // every attempt failed, a seat call under no
+        // prompt, and an unpriced local attempt
+        // validated clean, and the digest certified
+        // usage and cost honesty no wire attempt made.
+        fn honest() -> SliceReceipt {
+            SliceReceipt {
+                step: 1,
+                action: "patch a.rs".to_string(),
+                outcome: "applied".to_string(),
+                models: vec!["coder".to_string()],
+                calls: 1,
+                failed_calls: 0,
+                prompt_bytes: 1_000,
+                completion_bytes: 50,
+                boss_calls: 0,
+                boss_prompt_bytes: 0,
+                boss_completion_bytes: 0,
+                coder_calls: 0,
+                coder_prompt_bytes: 0,
+                coder_completion_bytes: 0,
+                latency_ms_total: 900,
+                latency_ms_max: 900,
+                patches: 1,
+                gate_command: None,
+                gate_passed: None,
+                gate_tree: None,
+                cost_state: CostState::Unknown,
+                measured_cost_micros: None,
+                priced_calls: 0,
+                unknown_cost_calls: 1,
+                quota_signals: Vec::new(),
+                detail: String::new(),
+            }
+        }
+        let mut refused: Vec<SliceReceipt> = Vec::new();
+        // A stated call sent the system prompt its
+        // writer always renders.
+        let mut r = honest();
+        r.prompt_bytes = 0;
+        refused.push(r);
+        // Every attempt failed, yet completion bytes
+        // came back.
+        let mut r = honest();
+        r.failed_calls = 1;
+        refused.push(r);
+        // A seat call under no prompt, beside the
+        // other seat's stated prompt.
+        for boss in [true, false] {
+            let mut r = honest();
+            r.models = vec!["boss-model".to_string(), "coder".to_string()];
+            r.calls = 2;
+            r.unknown_cost_calls = 2;
+            r.boss_calls = 1;
+            r.coder_calls = 1;
+            if boss {
+                r.boss_prompt_bytes = 0;
+                r.boss_completion_bytes = 50;
+                r.coder_prompt_bytes = 1_000;
+                r.coder_completion_bytes = 0;
+            } else {
+                r.boss_prompt_bytes = 1_000;
+                r.boss_completion_bytes = 0;
+                r.coder_prompt_bytes = 0;
+                r.coder_completion_bytes = 50;
+            }
+            refused.push(r);
+        }
+        // A local attempt is priced zero by
+        // construction, never unpriced: unknown beside
+        // only local models, and partial beside them.
+        let mut r = honest();
+        r.models = vec!["local:qwen".to_string()];
+        refused.push(r);
+        let mut r = honest();
+        r.models = vec!["local:qwen".to_string()];
+        r.calls = 2;
+        r.priced_calls = 1;
+        r.unknown_cost_calls = 1;
+        r.cost_state = CostState::Partial;
+        r.measured_cost_micros = Some(0);
+        refused.push(r);
+        for (index, receipt) in refused.iter().enumerate() {
+            assert!(
+                validate_receipt_shape(receipt).is_err(),
+                "seeded receipt {index} validated clean: {receipt:?}"
+            );
+        }
+        // Stated histories bind: the honest slice, a
+        // local slice at its measured zero, a mixed
+        // local/remote slice stating its unpriced
+        // remote attempt, every attempt failed beside
+        // no completion, an exact seat split, a
+        // no-call slice, and an empty successful reply.
+        let mut bound: Vec<SliceReceipt> = Vec::new();
+        bound.push(honest());
+        let mut r = honest();
+        r.models = vec!["local:qwen".to_string()];
+        r.priced_calls = 1;
+        r.unknown_cost_calls = 0;
+        r.cost_state = CostState::Measured;
+        r.measured_cost_micros = Some(0);
+        bound.push(r);
+        let mut r = honest();
+        r.models = vec!["local:qwen".to_string(), "coder".to_string()];
+        r.calls = 2;
+        r.priced_calls = 1;
+        r.unknown_cost_calls = 1;
+        r.cost_state = CostState::Partial;
+        r.measured_cost_micros = Some(0);
+        bound.push(r);
+        let mut r = honest();
+        r.failed_calls = 1;
+        r.completion_bytes = 0;
+        bound.push(r);
+        let mut r = honest();
+        r.models = vec!["boss-model".to_string(), "coder".to_string()];
+        r.calls = 2;
+        r.unknown_cost_calls = 2;
+        r.boss_calls = 1;
+        r.boss_prompt_bytes = 400;
+        r.boss_completion_bytes = 20;
+        r.coder_calls = 1;
+        r.coder_prompt_bytes = 600;
+        r.coder_completion_bytes = 30;
+        bound.push(r);
+        let mut r = honest();
+        r.models = Vec::new();
+        r.calls = 0;
+        r.prompt_bytes = 0;
+        r.completion_bytes = 0;
+        r.latency_ms_total = 0;
+        r.latency_ms_max = 0;
+        r.priced_calls = 0;
+        r.unknown_cost_calls = 0;
+        r.cost_state = CostState::Measured;
+        r.measured_cost_micros = Some(0);
+        bound.push(r);
+        let mut r = honest();
+        r.completion_bytes = 0;
+        bound.push(r);
         for (index, receipt) in bound.iter().enumerate() {
             assert!(
                 validate_receipt_shape(receipt).is_ok(),
