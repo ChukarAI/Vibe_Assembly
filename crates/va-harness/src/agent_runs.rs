@@ -4922,9 +4922,33 @@ fn event_connection_refused_wait_coherent(event: &AgentEvent) -> bool {
 /// clean, and the replay and digest certified
 /// steps no writer took. A planner checkpoint at
 /// the cap binds beside the engine's opening
-/// checkpoint at zero; planner events and the
-/// receipt and terminal logical step, which can
-/// grow past the cap across resumes, stay stated.
+/// checkpoint at zero; the receipt and terminal
+/// logical step, which can grow past the cap
+/// across resumes, stay stated.
+///
+/// ADR-595: the planner events state the step
+/// their writer stamped, the segment-local
+/// counter ADR-575 and ADR-593 named as stated.
+/// Every planner event is stamped with the
+/// planner's own step index, reset to zero at
+/// begin_task and incremented at most once per
+/// next_action, and the engine calls next_action
+/// at most once per step inside a segment whose
+/// remaining steps never pass the bounded
+/// 1..=1000 cap, while a parallel child inherits
+/// the parent's index and a chat ask and the
+/// pre-flight chain drop stamp the opening zero;
+/// a crafted log stating a model call, a
+/// completion, or a code read at step 99999 read
+/// clean, and the replay and digest certified
+/// wire calls and orientation at a step no
+/// segment ran. The opening zero, the first
+/// step, and the cap bind as before, and which
+/// planner kinds can reach the opening zero is
+/// not re-derived per kind; a stale recovery
+/// states the logical count a cancel reached, so
+/// its envelope stays stated beside the receipt
+/// and terminal logical step.
 fn event_envelope_step_coherent(event: &AgentEvent) -> bool {
     match &event.kind {
         // ADR-580: a stale recovery binds no envelope
@@ -4933,6 +4957,7 @@ fn event_envelope_step_coherent(event: &AgentEvent) -> bool {
         // step the run had reached, so binding it to
         // zero refused the cancel writer's own event
         // at append and skipped it in older logs.
+        AgentEventKind::StaleRunRecovered { .. } => true,
         AgentEventKind::RunStarted { .. }
         | AgentEventKind::RunResumed { .. }
         | AgentEventKind::CostEstimate { .. }
@@ -4970,7 +4995,42 @@ fn event_envelope_step_coherent(event: &AgentEvent) -> bool {
         AgentEventKind::CancelRequested | AgentEventKind::DeadlineWarning { .. } => {
             event.step <= 999
         }
-        _ => true,
+        // ADR-595: a planner event states the
+        // planner's segment-local index, the
+        // opening zero or a step inside the cap.
+        AgentEventKind::Completion { .. }
+        | AgentEventKind::ModelCall { .. }
+        | AgentEventKind::FallbackUsed { .. }
+        | AgentEventKind::BudgetDowngrade { .. }
+        | AgentEventKind::StagnationBreak { .. }
+        | AgentEventKind::JsonRepair { .. }
+        | AgentEventKind::TruncationRecovery { .. }
+        | AgentEventKind::EmptyAction { .. }
+        | AgentEventKind::AbortReprompt { .. }
+        | AgentEventKind::MalformedRead { .. }
+        | AgentEventKind::FormatBudgetExhausted { .. }
+        | AgentEventKind::InputRepair { .. }
+        | AgentEventKind::JsonExtraction { .. }
+        | AgentEventKind::EnvelopeRejected { .. }
+        | AgentEventKind::TransportRetryBudgetExhausted { .. }
+        | AgentEventKind::ConnectionRefusedWait { .. }
+        | AgentEventKind::ContextBudgetExceeded { .. }
+        | AgentEventKind::ContextWindowUnknown { .. }
+        | AgentEventKind::ProtocolTermination { .. }
+        | AgentEventKind::RecipeAttached { .. }
+        | AgentEventKind::SliceSpecDeclared { .. }
+        | AgentEventKind::MeterShown { .. }
+        | AgentEventKind::AtomicStep { .. }
+        | AgentEventKind::ParallelStep { .. }
+        | AgentEventKind::GraphSource { .. }
+        | AgentEventKind::TestSelection { .. }
+        | AgentEventKind::CodeRead { .. }
+        | AgentEventKind::GraphQuery { .. }
+        | AgentEventKind::FinderDispatch { .. }
+        | AgentEventKind::CompletionReview { .. }
+        | AgentEventKind::OrientationForced { .. }
+        | AgentEventKind::DeadlineSizing { .. }
+        | AgentEventKind::CostExceeded { .. } => event.step <= 1000,
     }
 }
 
@@ -14188,6 +14248,311 @@ mod tests {
             &event(1000, AgentEventKind::CancelRequested),
         );
         let (events, skipped) = read_events(&root, "run-engine-step").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn planner_event_must_state_the_step_its_writer_stamped() {
+        // ADR-595: the planner twin of the engine
+        // envelope step ADR-593 judges, the
+        // segment-local counter ADR-575 and ADR-593
+        // named as stated. Every planner event is
+        // stamped with the planner's own step index:
+        // reset to zero at begin_task, incremented
+        // at most once per next_action, and the
+        // engine calls next_action at most once per
+        // step inside a segment whose remaining
+        // steps never pass the bounded 1..=1000 cap,
+        // while a parallel child inherits the
+        // parent's index and a chat ask and the
+        // pre-flight chain drop stamp the opening
+        // zero; the envelope judge bound none of
+        // these kinds, so a crafted log stating a
+        // model call, a completion, or a code read
+        // at step 99999 read clean, and the replay
+        // and digest certified wire calls and
+        // orientation at a step no segment ran. The
+        // opening zero the chat ask and pre-flight
+        // stamp, the first step, and the cap bind
+        // as before, and which planner kinds can
+        // reach the opening zero is not re-derived
+        // per kind; a stale recovery states
+        // the logical count a cancel reached and
+        // the receipt and terminal logical step can
+        // grow past the cap across resumes, so
+        // those envelopes stay stated.
+        let root = temp_root("planner-envelope-step");
+        let event =
+            |step: u32, kind: AgentEventKind| AgentEvent::new("run-planner-step", step, 11, kind);
+        let repair = |make: fn(String, u32, bool, String) -> AgentEventKind| {
+            make(
+                "code".to_string(),
+                1,
+                true,
+                "the reply carried no usable envelope".to_string(),
+            )
+        };
+        let kinds: Vec<AgentEventKind> = vec![
+            AgentEventKind::Completion {
+                role: "code".to_string(),
+                model: "model-x".to_string(),
+                cost_micros: 5,
+                total_cost_micros: 5,
+                role_total_cost_micros: 5,
+            },
+            AgentEventKind::ModelCall {
+                role: "code".to_string(),
+                model: "model-x".to_string(),
+                system_bytes: 100,
+                user_bytes: 50,
+                completion_bytes: 10,
+                latency_ms: 5,
+                succeeded: true,
+            },
+            AgentEventKind::FallbackUsed {
+                role: "code".to_string(),
+                failed_model: "model-x".to_string(),
+                reason: "rate limited".to_string(),
+                next_model: "model-y".to_string(),
+            },
+            AgentEventKind::BudgetDowngrade {
+                role: "code".to_string(),
+                from_model: "model-x".to_string(),
+                to_model: "model-y".to_string(),
+                spent_micros: 900,
+                cap_micros: 1000,
+                basis: "pricing".to_string(),
+            },
+            AgentEventKind::StagnationBreak {
+                attempts: 2,
+                action: "strategy_change".to_string(),
+                signature: "the same failure".to_string(),
+            },
+            repair(
+                |role, attempt, succeeded, detail| AgentEventKind::JsonRepair {
+                    role,
+                    attempt,
+                    succeeded,
+                    detail,
+                },
+            ),
+            repair(
+                |role, attempt, succeeded, detail| AgentEventKind::TruncationRecovery {
+                    role,
+                    attempt,
+                    succeeded,
+                    detail,
+                },
+            ),
+            repair(
+                |role, attempt, succeeded, detail| AgentEventKind::EmptyAction {
+                    role,
+                    attempt,
+                    succeeded,
+                    detail,
+                },
+            ),
+            repair(
+                |role, attempt, succeeded, detail| AgentEventKind::AbortReprompt {
+                    role,
+                    attempt,
+                    succeeded,
+                    detail,
+                },
+            ),
+            repair(
+                |role, attempt, succeeded, detail| AgentEventKind::MalformedRead {
+                    role,
+                    attempt,
+                    succeeded,
+                    detail,
+                },
+            ),
+            AgentEventKind::FormatBudgetExhausted {
+                role: "code".to_string(),
+                failures: 3,
+                detail: "the reply carried no usable envelope".to_string(),
+            },
+            AgentEventKind::InputRepair {
+                role: "code".to_string(),
+                field: "done".to_string(),
+                coercion: "boolean_string".to_string(),
+            },
+            AgentEventKind::JsonExtraction {
+                role: "code".to_string(),
+                discarded_bytes: 0,
+                detail: "the envelope closed the reply".to_string(),
+            },
+            AgentEventKind::EnvelopeRejected {
+                role: "code".to_string(),
+                field: "extra".to_string(),
+                detail: "unknown field".to_string(),
+            },
+            AgentEventKind::TransportRetryBudgetExhausted {
+                role: "code".to_string(),
+                budget_ms: 10_000,
+                spent_ms: 10_000,
+                detail: "the chain burned the budget".to_string(),
+            },
+            AgentEventKind::ConnectionRefusedWait {
+                role: "code".to_string(),
+                model: "model-x".to_string(),
+                endpoint: "127.0.0.1:20199".to_string(),
+                wait_ms: 100,
+                budget_ms: 10_000,
+                spent_ms: 0,
+                detail: "local endpoint 127.0.0.1:20199 refused the connect; waiting up to \
+                         100 ms inside the 10000 ms per-step transport budget for it to \
+                         accept connections again"
+                    .to_string(),
+            },
+            AgentEventKind::ContextBudgetExceeded {
+                role: "code".to_string(),
+                model: "model-x".to_string(),
+                prompt_bytes: 4000,
+                estimated_prompt_tokens: 1000,
+                output_cap_tokens: 100,
+                window_tokens: 500,
+                detail: "the estimate exceeds the window".to_string(),
+            },
+            AgentEventKind::ContextWindowUnknown {
+                role: "code".to_string(),
+                model: "model-x".to_string(),
+                detail: "the Router stated no window".to_string(),
+            },
+            AgentEventKind::ProtocolTermination {
+                role: "code".to_string(),
+                shape: "empty_content".to_string(),
+                attempt: 1,
+                detail: "state the action envelope".to_string(),
+            },
+            AgentEventKind::RecipeAttached {
+                name: "rust-fix".to_string(),
+                source: "builtin".to_string(),
+            },
+            AgentEventKind::SliceSpecDeclared {
+                success_check: "cargo test".to_string(),
+                success_declared: true,
+                retry: "standard".to_string(),
+                declared: true,
+                wire_ref: "adr141:measured:omit-temperature:reasoning_content".to_string(),
+                termination_ref: "adr140:protocol-termination".to_string(),
+            },
+            AgentEventKind::MeterShown {
+                surface: "boss_replan".to_string(),
+                calls: 1,
+                prompt_bytes: 100,
+                completion_bytes: 10,
+                elapsed_ms: 1000,
+                spent_micros: 5,
+                cost_cap_micros: 1000,
+                deadline_remaining_ms: Some(60_000),
+            },
+            AgentEventKind::AtomicStep {
+                symbol: "fix_it".to_string(),
+                phase: "declared".to_string(),
+                files: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+                detail: "the declared set".to_string(),
+            },
+            AgentEventKind::ParallelStep {
+                phase: "declared".to_string(),
+                groups: vec![vec!["src/a.rs".to_string()], vec!["src/b.rs".to_string()]],
+                detail: "disjoint targets".to_string(),
+            },
+            AgentEventKind::GraphSource {
+                source: "text".to_string(),
+                note: "rust-analyzer absent".to_string(),
+            },
+            AgentEventKind::TestSelection {
+                selected: 1,
+                total: 3,
+                reason: "graph-connected to 1 changed file(s); full suite still runs \
+                         before review"
+                    .to_string(),
+            },
+            AgentEventKind::CodeRead {
+                role: "code".to_string(),
+                round: 1,
+                file: "src/a.rs".to_string(),
+                block_hash: None,
+                duplicate: false,
+            },
+            AgentEventKind::GraphQuery {
+                role: "code".to_string(),
+                round: 1,
+                kind: "callers".to_string(),
+                target: "target_fn".to_string(),
+                depth: 1,
+                generation: 1,
+                answer_bytes: 10,
+                duplicate: false,
+            },
+            AgentEventKind::FinderDispatch {
+                question: "where is the parser".to_string(),
+                terms: vec!["parser".to_string()],
+                candidates: 3,
+                verified: 1,
+                dropped: 1,
+                detail: String::new(),
+            },
+            AgentEventKind::CompletionReview {
+                attempt: 1,
+                complete: true,
+                missing_count: 0,
+                detail: "task judged complete".to_string(),
+            },
+            AgentEventKind::OrientationForced {
+                role: "code".to_string(),
+                model: "model-x".to_string(),
+                detail: "the orientation budget is spent".to_string(),
+            },
+            AgentEventKind::DeadlineSizing {
+                role: "code".to_string(),
+                detail: "a faster fallback was preferred".to_string(),
+            },
+            AgentEventKind::CostExceeded {
+                role: Some("code".to_string()),
+                spent_micros: 1000,
+                cap_micros: 1000,
+                scope: "run".to_string(),
+            },
+        ];
+        let impossible: Vec<AgentEvent> =
+            kinds.iter().map(|kind| event(1001, kind.clone())).collect();
+        let stated: Vec<AgentEvent> = kinds
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| event([0, 1, 1000][index % 3], kind.clone()))
+            .collect();
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-planner-step"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-planner-step").unwrap();
+        assert_eq!(
+            events.len(),
+            stated.len(),
+            "only the stated planner steps bind"
+        );
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the impossible planner steps are skipped and counted"
+        );
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-planner-step", &event(99999, kinds[1].clone()));
+        append_event(&root, "run-planner-step", &event(1001, kinds[0].clone()));
+        let (events, skipped) = read_events(&root, "run-planner-step").unwrap();
         assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
