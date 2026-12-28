@@ -4171,8 +4171,148 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                         .slice_receipts
                         .iter()
                         .all(|receipt| crate::receipt::validate_receipt_shape(receipt).is_ok());
+                // ADR-600: the digest states usage
+                // its own maps bound, beside the
+                // counts ADR-599 judges. The builder
+                // floors the same maps the record
+                // validator judges (ADR-515/516/519),
+                // states totals at or past the usage
+                // sums (or a stated meter figure
+                // beside no map), unions quota
+                // signals deduplicated per model and
+                // kind under the classification
+                // ADR-584 judges, derives savings
+                // exactly from the Boss/coder split,
+                // names only seats running the Boss
+                // model in canonical order, and
+                // states unreceipted calls only
+                // beside the receipts and total they
+                // lag. An absent usage map, totals,
+                // or savings (the pre-field shapes),
+                // a shorter same-model list, and a
+                // truncated quota detail bind as
+                // before; the measured sum beside
+                // the total stays stated, since a
+                // death-lagged completion can leave
+                // it past the total.
+                let named_role = |role: &str| !role.trim().is_empty() && role.trim() == role;
+                let usage_bind = {
+                    let maps_named = summary.cost_by_role.keys().all(|r| named_role(r))
+                        && summary
+                            .models_used
+                            .iter()
+                            .all(|(role, model)| named_role(role) && !model.trim().is_empty())
+                        && summary
+                            .cost_by_role
+                            .values()
+                            .map(|spent| u128::from(*spent))
+                            .sum::<u128>()
+                            <= u128::from(summary.cost_micros);
+                    let usage_sums = summary.usage_by_role.as_ref().map(|by_role| {
+                        let mut sums = (0u64, 0u64, 0u64);
+                        for usage in by_role.values() {
+                            sums.0 = sums.0.saturating_add(usage.calls);
+                            sums.1 = sums.1.saturating_add(usage.prompt_bytes());
+                            sums.2 = sums.2.saturating_add(usage.completion_bytes);
+                        }
+                        sums
+                    });
+                    let usage_shape = summary.usage_by_role.as_ref().is_none_or(|by_role| {
+                        by_role.iter().all(|(role, usage)| {
+                            named_role(role)
+                                && usage.calls > 0
+                                && usage.system_bytes > 0
+                                && usage.latency_ms_max <= usage.latency_ms_total
+                        })
+                    });
+                    let totals_bind = match usage_sums {
+                        Some((calls, prompt, completion)) => {
+                            summary.model_calls.is_some_and(|n| n >= calls)
+                                && summary.prompt_bytes.is_some_and(|n| n >= prompt)
+                                && summary.completion_bytes.is_some_and(|n| n >= completion)
+                        }
+                        None => [
+                            summary.model_calls,
+                            summary.prompt_bytes,
+                            summary.completion_bytes,
+                        ]
+                        .iter()
+                        .all(|total| total.is_none_or(|n| n > 0)),
+                    };
+                    let quota_bind = summary.quota_signals.iter().enumerate().all(|(i, signal)| {
+                        !signal.model.trim().is_empty()
+                            && matches!(signal.kind.as_str(), "rate_limited" | "quota_exhausted")
+                            && !signal.detail.trim().is_empty()
+                            && signal.detail.chars().count() <= 200
+                            && !summary.quota_signals[..i].iter().any(|earlier| {
+                                earlier.model == signal.model && earlier.kind == signal.kind
+                            })
+                            && {
+                                let classified =
+                                    crate::receipt::classify_quota_signal(&signal.detail);
+                                if signal.detail.chars().count() < 200 {
+                                    classified == Some(signal.kind.as_str())
+                                } else {
+                                    !(classified == Some("quota_exhausted")
+                                        && signal.kind != "quota_exhausted")
+                                }
+                            }
+                    });
+                    let savings_bind = summary.savings.as_ref().is_none_or(|savings| {
+                        summary.usage_by_role.as_ref().is_some_and(|by_role| {
+                            let boss = by_role.get("boss").cloned().unwrap_or_default();
+                            let mut coder = RolePromptUsage::default();
+                            for (role, usage) in by_role {
+                                if role != "boss" {
+                                    coder.add(usage);
+                                }
+                            }
+                            *savings
+                                == SavingsEstimate::from_split(
+                                    boss.calls,
+                                    boss.prompt_bytes(),
+                                    boss.completion_bytes,
+                                    coder.calls,
+                                    coder.prompt_bytes(),
+                                    coder.completion_bytes,
+                                )
+                        })
+                    });
+                    let same_model_bind = {
+                        let derived = same_model_as_boss(&summary.models_used);
+                        let mut rest = derived.as_slice();
+                        summary.same_model_roles.iter().all(|role| {
+                            match rest.iter().position(|stated| stated == role) {
+                                Some(index) => {
+                                    rest = &rest[index + 1..];
+                                    true
+                                }
+                                None => false,
+                            }
+                        })
+                    };
+                    let receipt_calls: u64 = summary
+                        .slice_receipts
+                        .iter()
+                        .map(|receipt| receipt.calls)
+                        .fold(0u64, u64::saturating_add);
+                    let unreceipted_bind = if summary.slice_receipts.is_empty() {
+                        summary.unreceipted_calls == 0
+                    } else {
+                        receipt_calls.saturating_add(summary.unreceipted_calls)
+                            <= summary.model_calls.unwrap_or(0)
+                    };
+                    maps_named
+                        && usage_shape
+                        && totals_bind
+                        && quota_bind
+                        && savings_bind
+                        && same_model_bind
+                        && unreceipted_bind
+                };
                 trio_binds
                     && counts_bind
+                    && usage_bind
                     && summary.status == *status
                     && summary.error == *error
                     && summary.error_kind == *error_kind
@@ -21385,6 +21525,10 @@ mod tests {
             boundary.lines.push("stated line".to_string());
         }
         boundary.slice_receipts = vec![receipt(1)];
+        // ADR-600: a receipted call states its total.
+        boundary.model_calls = Some(1);
+        boundary.prompt_bytes = Some(1_000);
+        boundary.completion_bytes = Some(50);
         let mut ok_summary = base.clone();
         ok_summary.status = "ok".to_string();
         ok_summary.error = None;
@@ -21482,6 +21626,314 @@ mod tests {
         append_event(&root, "run-summary-counts", &impossible[0]);
         append_event(&root, "run-summary-counts", &impossible[16]);
         let (events, skipped) = read_events(&root, "run-summary-counts").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_summary_must_state_usage_its_maps_bound() {
+        // ADR-600: the embedded digest states usage
+        // its own maps bound, beside the counts
+        // ADR-599 judges. The boundary judged the
+        // digest beside itself for counts, never
+        // for spend, models, usage, quota, or
+        // savings, so a crafted log stating role
+        // spend past its total, a blank model, usage
+        // beside no call, totals below the usage
+        // map, a quota signal no upstream stated,
+        // savings no split derived, and a same-model
+        // seat the map refutes read clean, and the
+        // replay certified usage no writer measured.
+        // The builder floors the same maps the
+        // record validator judges (ADR-515/516/519),
+        // states totals at or past the usage sums
+        // (or a stated meter figure beside no map),
+        // unions quota signals deduplicated per
+        // model and kind under the classification
+        // ADR-584 judges, derives savings exactly
+        // from the Boss/coder split, and names only
+        // seats running the Boss model. An absent
+        // usage map, totals, or savings (the
+        // pre-field shapes), a shorter same-model
+        // list, and a truncated quota detail bind
+        // as before; the measured sum beside the
+        // total stays stated, since a death-lagged
+        // completion can leave it past the total.
+        let root = temp_root("event-terminal-summary-usage");
+        let mut record = RunRecord::new("run-summary-usage", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.steps = 1;
+        record.patches = 1;
+        record.verifications = 1;
+        record.cost_micros = 100;
+        record.duration_ms = 50;
+        record.files_touched = vec!["src/lib.rs".to_string()];
+        record.error = Some("ended".to_string());
+        record.error_kind = Some("error".to_string());
+        record.stop_reason = Some(StopReason::Other);
+        record.failure_category = Some(FailureCategory::Unclassified);
+        record.finished_at_ms = Some(record.started_at_ms);
+        save_record(&root, &record).unwrap();
+        let base = summarize_run(&root, "run-summary-usage").unwrap();
+        let detail = base.next_action_detail.clone();
+        let finished = |summary: RunSummary| {
+            AgentEvent::new(
+                "run-summary-usage",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: "error".to_string(),
+                    steps: 1,
+                    patches: 1,
+                    verifications: 1,
+                    cost_micros: 100,
+                    duration_ms: 50,
+                    files_touched: vec!["src/lib.rs".to_string()],
+                    error: Some("ended".to_string()),
+                    error_kind: Some("error".to_string()),
+                    stop_reason: StopReason::Other,
+                    budget_kind: None,
+                    failure_category: Some(FailureCategory::Unclassified),
+                    next_action: NextAction::Inspect,
+                    next_action_detail: detail.clone(),
+                    summary: Some(Box::new(summary)),
+                },
+            )
+        };
+        let usage = |calls: u64, system: u64, user: u64, completion: u64, total: u64, max: u64| {
+            RolePromptUsage {
+                calls,
+                system_bytes: system,
+                user_bytes: user,
+                completion_bytes: completion,
+                latency_ms_total: total,
+                latency_ms_max: max,
+            }
+        };
+        let mut full = base.clone();
+        full.cost_by_role = BTreeMap::from([("boss".to_string(), 40), ("code".to_string(), 60)]);
+        full.models_used = BTreeMap::from([
+            ("boss".to_string(), "model-a".to_string()),
+            ("code".to_string(), "model-a".to_string()),
+            ("debug".to_string(), "model-b".to_string()),
+        ]);
+        full.same_model_roles = vec!["code".to_string()];
+        full.usage_by_role = Some(BTreeMap::from([
+            ("boss".to_string(), usage(1, 100, 900, 50, 900, 900)),
+            ("code".to_string(), usage(2, 200, 800, 100, 1_000, 600)),
+        ]));
+        full.model_calls = Some(3);
+        full.prompt_bytes = Some(2_000);
+        full.completion_bytes = Some(150);
+        full.savings = Some(SavingsEstimate::from_split(1, 1_000, 50, 2, 1_000, 100));
+        full.quota_signals = vec![QuotaSignal {
+            model: "model-a".to_string(),
+            kind: "rate_limited".to_string(),
+            detail: "http 429 too many requests".to_string(),
+        }];
+        full.slice_receipts = vec![SliceReceipt {
+            step: 1,
+            action: "patch src/lib.rs".to_string(),
+            outcome: "applied".to_string(),
+            models: vec!["model-a".to_string()],
+            calls: 1,
+            failed_calls: 0,
+            prompt_bytes: 1_000,
+            completion_bytes: 50,
+            boss_calls: 0,
+            boss_prompt_bytes: 0,
+            boss_completion_bytes: 0,
+            coder_calls: 1,
+            coder_prompt_bytes: 1_000,
+            coder_completion_bytes: 50,
+            latency_ms_total: 900,
+            latency_ms_max: 900,
+            patches: 1,
+            gate_command: None,
+            gate_passed: None,
+            gate_tree: None,
+            cost_state: CostState::Measured,
+            measured_cost_micros: Some(100),
+            priced_calls: 1,
+            unknown_cost_calls: 0,
+            quota_signals: Vec::new(),
+            detail: String::new(),
+        }];
+        full.unreceipted_calls = 2;
+        let mut meter_only = base.clone();
+        meter_only.model_calls = Some(2);
+        meter_only.prompt_bytes = Some(10);
+        meter_only.completion_bytes = Some(5);
+        let mut empty_usage = base.clone();
+        empty_usage.usage_by_role = Some(BTreeMap::new());
+        empty_usage.model_calls = Some(0);
+        empty_usage.prompt_bytes = Some(0);
+        empty_usage.completion_bytes = Some(0);
+        empty_usage.savings = Some(SavingsEstimate::from_split(0, 0, 0, 0, 0, 0));
+        let mut pre_savings = full.clone();
+        pre_savings.savings = None;
+        pre_savings.same_model_roles.clear();
+        let stated = [
+            finished(base.clone()),
+            finished(full.clone()),
+            finished(meter_only),
+            finished(empty_usage),
+            finished(pre_savings),
+        ];
+        let mutated = |change: &dyn Fn(&mut RunSummary)| {
+            let mut summary = full.clone();
+            change(&mut summary);
+            finished(summary)
+        };
+        let signal = |kind: &str, detail: String| QuotaSignal {
+            model: "model-a".to_string(),
+            kind: kind.to_string(),
+            detail,
+        };
+        let impossible = [
+            mutated(&|s| {
+                s.cost_by_role = BTreeMap::from([(" ".to_string(), 1)]);
+            }),
+            mutated(&|s| {
+                s.cost_by_role = BTreeMap::from([(" code".to_string(), 1)]);
+            }),
+            mutated(&|s| {
+                s.cost_by_role = BTreeMap::from([("code".to_string(), 101)]);
+            }),
+            mutated(&|s| {
+                s.models_used = BTreeMap::from([(" ".to_string(), "model-a".to_string())]);
+                s.same_model_roles.clear();
+            }),
+            mutated(&|s| {
+                s.models_used = BTreeMap::from([("boss".to_string(), " ".to_string())]);
+                s.same_model_roles.clear();
+            }),
+            mutated(&|s| {
+                s.usage_by_role = Some(BTreeMap::from([(
+                    " ".to_string(),
+                    usage(1, 100, 900, 50, 900, 900),
+                )]));
+                s.savings = None;
+            }),
+            mutated(&|s| {
+                s.usage_by_role = Some(BTreeMap::from([(
+                    "code".to_string(),
+                    usage(0, 100, 900, 50, 900, 900),
+                )]));
+                s.savings = None;
+            }),
+            mutated(&|s| {
+                s.usage_by_role = Some(BTreeMap::from([(
+                    "code".to_string(),
+                    usage(1, 0, 900, 50, 900, 900),
+                )]));
+                s.savings = None;
+            }),
+            mutated(&|s| {
+                s.usage_by_role = Some(BTreeMap::from([(
+                    "code".to_string(),
+                    usage(1, 100, 900, 50, 900, 901),
+                )]));
+                s.savings = None;
+            }),
+            mutated(&|s| s.model_calls = None),
+            mutated(&|s| s.model_calls = Some(2)),
+            mutated(&|s| s.prompt_bytes = Some(1_999)),
+            mutated(&|s| s.completion_bytes = Some(149)),
+            mutated(&|s| {
+                s.usage_by_role = None;
+                s.savings = None;
+                s.model_calls = Some(0);
+                s.prompt_bytes = None;
+                s.completion_bytes = None;
+                s.slice_receipts.clear();
+                s.unreceipted_calls = 0;
+            }),
+            mutated(&|s| {
+                s.quota_signals = vec![
+                    signal("rate_limited", "http 429".to_string()),
+                    signal("rate_limited", "http 429 again".to_string()),
+                ];
+            }),
+            mutated(&|s| {
+                s.quota_signals = vec![QuotaSignal {
+                    model: " ".to_string(),
+                    kind: "rate_limited".to_string(),
+                    detail: "http 429".to_string(),
+                }];
+            }),
+            mutated(&|s| {
+                s.quota_signals = vec![signal("banana", "http 429".to_string())];
+            }),
+            mutated(&|s| {
+                s.quota_signals = vec![signal("rate_limited", " ".to_string())];
+            }),
+            mutated(&|s| {
+                s.quota_signals = vec![signal("rate_limited", "x".repeat(201))];
+            }),
+            mutated(&|s| {
+                s.quota_signals = vec![signal(
+                    "quota_exhausted",
+                    "http 429 too many requests".to_string(),
+                )];
+            }),
+            mutated(&|s| {
+                s.quota_signals = vec![signal("rate_limited", "quota exceeded".to_string())];
+            }),
+            mutated(&|s| {
+                s.usage_by_role = None;
+                s.model_calls = Some(3);
+            }),
+            mutated(&|s| {
+                s.savings = Some(SavingsEstimate::from_split(9, 1_000, 50, 2, 1_000, 100));
+            }),
+            mutated(&|s| {
+                if let Some(savings) = &mut s.savings {
+                    savings.kind = "measured".to_string();
+                }
+            }),
+            mutated(&|s| {
+                if let Some(savings) = &mut s.savings {
+                    savings.baseline_method = "invented".to_string();
+                }
+            }),
+            mutated(&|s| s.same_model_roles = vec!["debug".to_string()]),
+            mutated(&|s| {
+                s.same_model_roles = vec!["code".to_string(), "code".to_string()];
+            }),
+            mutated(&|s| {
+                s.models_used
+                    .insert("debug".to_string(), "model-a".to_string());
+                s.same_model_roles = vec!["debug".to_string(), "code".to_string()];
+            }),
+            mutated(&|s| {
+                s.slice_receipts.clear();
+                s.unreceipted_calls = 1;
+            }),
+            mutated(&|s| s.unreceipted_calls = 3),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-summary-usage"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-summary-usage").unwrap();
+        assert_eq!(events.len(), stated.len(), "only the bounded digests bind");
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the unbounded digests skip and count"
+        );
+        append_event(&root, "run-summary-usage", &impossible[0]);
+        append_event(&root, "run-summary-usage", &impossible[21]);
+        let (events, skipped) = read_events(&root, "run-summary-usage").unwrap();
         assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
