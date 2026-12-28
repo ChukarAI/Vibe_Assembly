@@ -231,10 +231,7 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
     // no gate verdict, more models than calls, or a
     // quota signal for a model never called validated
     // clean, and the digest certified its outcome,
-    // gate story, and quota signal verbatim. The gate
-    // command's equality with the verify label and the
-    // hashline anchor shape state facts no boundary
-    // here re-derives.
+    // gate story, and quota signal verbatim.
     if receipt.step == 0 {
         return Err(refuse("states step 0; slices count from the first step"));
     }
@@ -244,13 +241,50 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
             .strip_prefix(prefix)
             .is_some_and(|p| !p.trim().is_empty())
     });
-    let hashline_action = action
-        .strip_prefix("hashline ")
-        .is_some_and(|p| !p.trim().is_empty());
-    let verify_action = action
+    // ADR-569: the receipt states gate evidence its
+    // step ran, the residual ADR-567 named. `describe`
+    // stamps a hashline label with its anchored range
+    // (the shape the step event already must state,
+    // ADR-549), a Verification event is emitted only
+    // by the verify step itself and by the fresh-gate
+    // re-run inside a Done, and a gate tree stamps
+    // only a terminal verify pass or an accepted Done;
+    // a crafted receipt stating a hashline with no
+    // anchor, a verify beside another command's gate,
+    // gate fields inside a write slice, or a gate tree
+    // beside a judge-passed write validated clean, and
+    // the digest certified gate evidence no step ran.
+    // A Done's evidence command and a flush receipt's
+    // last-run gate bind as before.
+    let anchor = |text: &str| {
+        let Some((line, hash)) = text.split_once('#') else {
+            return false;
+        };
+        !line.is_empty()
+            && line.chars().all(|c| c.is_ascii_digit())
+            && hash.len() == 4
+            && hash
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c))
+    };
+    let hashline_action = action.strip_prefix("hashline ").is_some_and(|rest| {
+        rest.rsplit_once(' ').is_some_and(|(path, range)| {
+            !path.trim().is_empty()
+                && range
+                    .split_once('-')
+                    .is_some_and(|(start, end)| anchor(start) && anchor(end))
+        })
+    });
+    if (action == "hashline" || action.starts_with("hashline ")) && !hashline_action {
+        return Err(refuse(&format!(
+            "states action `{action}`; a hashline label states its path and anchored range"
+        )));
+    }
+    let verify_command = action
         .strip_prefix("verify `")
         .and_then(|rest| rest.strip_suffix('`'))
-        .is_some_and(|command| !command.trim().is_empty());
+        .filter(|command| !command.trim().is_empty());
+    let verify_action = verify_command.is_some();
     let label_action = action == "done"
         || action.starts_with("abort: ")
         || write_action
@@ -416,14 +450,36 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
     if receipt.gate_passed.is_some() && receipt.gate_command.is_none() {
         return Err(refuse("states a gate verdict with no gate command"));
     }
+    // ADR-569: a stated gate command is the verify
+    // label's own command or the evidence a Done
+    // certified, beside an outcome a gate can end;
+    // no other slice ran a verification.
+    if let Some(command) = &receipt.gate_command {
+        let binds = match verify_command {
+            Some(label) => command == label,
+            None => action == "done",
+        } && !matches!(
+            receipt.outcome.as_str(),
+            "applied" | "write_failed" | "aborted" | "judge_rejected" | "unverified"
+        );
+        if !binds {
+            return Err(refuse(&format!(
+                "states gate command `{command}` beside action `{action}` and outcome `{}`; \
+                 a stated gate is the verification its step ran",
+                receipt.outcome
+            )));
+        }
+    }
     if let Some(tree) = &receipt.gate_tree {
         // A tree certifies a terminal gate pass or an accepted
-        // Done (ADR-142); no other outcome ends on one.
+        // Done (ADR-142); no other outcome ends on one, and
+        // a judge-passed write ends on no tree at all.
         if tree.trim().is_empty()
-            || !matches!(receipt.outcome.as_str(), "done_verified" | "verified")
+            || !(receipt.outcome == "done_verified"
+                || (receipt.outcome == "verified" && verify_action))
         {
             return Err(refuse(&format!(
-                "states a gate tree beside outcome `{}`",
+                "states a gate tree beside outcome `{}` and action `{action}`",
                 receipt.outcome
             )));
         }
@@ -1418,6 +1474,175 @@ mod tests {
             detail: "HTTP 429".to_string(),
         }];
         bound.push(r);
+        for (index, receipt) in bound.iter().enumerate() {
+            assert!(
+                validate_receipt_shape(receipt).is_ok(),
+                "stated receipt {index} refused: {:?}",
+                validate_receipt_shape(receipt)
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_must_state_gate_evidence_its_step_ran() {
+        // ADR-569: the gate command, verdict, and tree state
+        // the verification the slice's own step ran, and a
+        // hashline label states its anchored range.
+        fn honest() -> SliceReceipt {
+            SliceReceipt {
+                step: 1,
+                action: "patch a.rs".to_string(),
+                outcome: "applied".to_string(),
+                models: vec!["coder".to_string()],
+                calls: 1,
+                failed_calls: 0,
+                prompt_bytes: 1_000,
+                completion_bytes: 50,
+                boss_calls: 0,
+                boss_prompt_bytes: 0,
+                boss_completion_bytes: 0,
+                coder_calls: 0,
+                coder_prompt_bytes: 0,
+                coder_completion_bytes: 0,
+                latency_ms_total: 900,
+                latency_ms_max: 900,
+                patches: 1,
+                gate_command: None,
+                gate_passed: None,
+                gate_tree: None,
+                cost_state: CostState::Unknown,
+                measured_cost_micros: None,
+                priced_calls: 0,
+                unknown_cost_calls: 1,
+                quota_signals: Vec::new(),
+                detail: String::new(),
+            }
+        }
+        fn gated(action: &str, outcome: &str, command: &str, passed: bool) -> SliceReceipt {
+            let mut r = honest();
+            r.action = action.to_string();
+            r.outcome = outcome.to_string();
+            r.patches = 0;
+            r.gate_command = Some(command.to_string());
+            r.gate_passed = Some(passed);
+            r
+        }
+        let mut refused: Vec<SliceReceipt> = Vec::new();
+        // A hashline label states path and anchored range.
+        for action in [
+            "hashline a.rs",
+            "hashline a.rs 1#aaaa-2#bbbb",
+            "hashline a.rs 1#AAA-2#BBB",
+            "hashline 1#AAAA-2#BBBB",
+            "hashline a.rs 1#AAAA",
+        ] {
+            let mut r = honest();
+            r.action = action.to_string();
+            r.outcome = "unverified".to_string();
+            refused.push(r);
+        }
+        // The gate command is the verify label's command.
+        refused.push(gated(
+            "verify `cargo test`",
+            "verified",
+            "cargo check",
+            true,
+        ));
+        refused.push(gated(
+            "verify `cargo test`",
+            "gate_failed",
+            "cargo check",
+            false,
+        ));
+        refused.push(gated("verify `cargo test`", "failed", "cargo check", false));
+        // No verification runs inside a write, hashline,
+        // abort, chat, or unfinished slice.
+        let mut r = gated("patch a.rs", "applied", "cargo test", true);
+        r.patches = 1;
+        refused.push(r);
+        let mut r = gated(
+            "hashline a.rs 1#AAAA-2#BBBB",
+            "verified",
+            "cargo test",
+            true,
+        );
+        r.patches = 1;
+        refused.push(r);
+        refused.push(gated("abort: no", "aborted", "cargo test", false));
+        refused.push(gated("chat", "completed", "cargo test", true));
+        refused.push(gated("unfinished", "failed", "cargo test", false));
+        // A judge rejection or unverified Done ends before
+        // any gate runs in its slice.
+        refused.push(gated("done", "judge_rejected", "cargo test", true));
+        refused.push(gated("done", "unverified", "cargo test", false));
+        // A gate tree certifies a Done or a verify pass,
+        // never a write the judge passed.
+        let mut r = honest();
+        r.action = "hashline a.rs 1#AAAA-2#BBBB".to_string();
+        r.outcome = "verified".to_string();
+        r.gate_tree = Some("tree".to_string());
+        refused.push(r);
+        let mut r = honest();
+        r.outcome = "verified".to_string();
+        r.patches = 0;
+        r.gate_tree = Some("tree".to_string());
+        refused.push(r);
+        for (index, receipt) in refused.iter().enumerate() {
+            assert!(
+                validate_receipt_shape(receipt).is_err(),
+                "seeded receipt {index} validated clean: {receipt:?}"
+            );
+        }
+        // Stated histories bind: the gate shapes each
+        // minting path leaves.
+        let mut bound: Vec<SliceReceipt> = Vec::new();
+        bound.push(honest());
+        let mut r = gated("verify `cargo test`", "verified", "cargo test", true);
+        r.gate_tree = Some("tree".to_string());
+        bound.push(r);
+        bound.push(gated(
+            "verify `cargo test`",
+            "gate_failed",
+            "cargo test",
+            false,
+        ));
+        // A Done certifies its evidence command, or a tree
+        // no evidence command covers.
+        let mut r = honest();
+        r.action = "done".to_string();
+        r.outcome = "done_verified".to_string();
+        r.patches = 0;
+        r.gate_command = Some("cargo test".to_string());
+        r.gate_tree = Some("tree".to_string());
+        bound.push(r);
+        let mut r = honest();
+        r.action = "done".to_string();
+        r.outcome = "done_verified".to_string();
+        r.patches = 0;
+        r.gate_tree = Some("tree".to_string());
+        bound.push(r);
+        // A hashline path may carry spaces; its anchored
+        // range is the label's last word.
+        let mut r = honest();
+        r.action = "hashline my file.rs 1#AAAA-2#BBBB".to_string();
+        r.outcome = "unverified".to_string();
+        bound.push(r);
+        // Flush receipts keep the gate their started step
+        // ran: a Done whose fresh gate failed, a verify
+        // that passed before the run died, a cancelled
+        // verify.
+        let mut r = gated("done", "failed", "cargo test", false);
+        r.detail = "gate failed".to_string();
+        bound.push(r);
+        let mut r = gated("verify `cargo test`", "failed", "cargo test", true);
+        r.detail = "died".to_string();
+        bound.push(r);
+        bound.push(gated(
+            "verify `cargo test`",
+            "cancelled",
+            "cargo test",
+            false,
+        ));
         for (index, receipt) in bound.iter().enumerate() {
             assert!(
                 validate_receipt_shape(receipt).is_ok(),
