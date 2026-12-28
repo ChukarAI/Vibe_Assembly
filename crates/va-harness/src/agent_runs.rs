@@ -5467,6 +5467,51 @@ pub fn floored_run_state(
     (counters, honesty)
 }
 
+/// ADR-560: floor a record in place at every
+/// stated source, for the resume seed and the
+/// record result the auto-resume parent reports.
+/// The surfaces floor their counters and cost
+/// honesty (ADR-557/559), but resume seeded its
+/// step cap, run-wide and per-role cost caps,
+/// usage, and terminal cost fields from the record
+/// verbatim, so a segment that died after its
+/// events appended resumed as if those steps and
+/// that spend never happened. The lag is the writer
+/// shape ADR-555 proved, so every stated counter
+/// and spend floors the seed the same way it floors
+/// the surfaces. Parallel groups state each role's
+/// seeded share in its Completion receipt, so the
+/// floored per-role spends are disjoint and their
+/// sum floors the run-wide spend beside the highest
+/// stated total and the measured sum, which also
+/// keeps the restamped record inside the ADR-516
+/// bound. The floor raises, never lowers: a record
+/// ahead of its log is unchanged, and a missing or
+/// unreadable log keeps the record.
+pub fn floor_record_at_stated_sources(root: &Path, record: &mut RunRecord) {
+    let (counters, honesty) = floored_run_state(root, record);
+    record.steps = counters.steps;
+    record.current_step = record.current_step.max(counters.steps);
+    record.patches = counters.patches;
+    record.verifications = counters.verifications;
+    record.judge_rejections = counters.judge_rejections;
+    record.duration_ms = counters.duration_ms;
+    record.files_touched = counters.files_touched;
+    let role_sum = honesty
+        .cost_by_role
+        .values()
+        .fold(0u64, |sum, spent| sum.saturating_add(*spent));
+    record.cost_micros = counters
+        .cost_micros
+        .max(role_sum)
+        .max(honesty.measured_cost_micros.unwrap_or(0));
+    record.cost_state = honesty.cost_state;
+    record.measured_cost_micros = honesty.measured_cost_micros;
+    record.unknown_cost_calls = honesty.unknown_cost_calls;
+    record.cost_by_role = honesty.cost_by_role;
+    record.usage_by_role = honesty.usage_by_role;
+}
+
 /// Build the digest for a finished (or in-flight) run. The record is
 /// required; a missing event log is reported, not fatal.
 pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError> {

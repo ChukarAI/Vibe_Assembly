@@ -355,6 +355,13 @@ pub fn should_auto_resume_with_stop_reason(
 /// to retry. Chat answers are not carried: chat runs cannot resume,
 /// so a resumed record never has one to report.
 pub fn result_from_record(root: &Path, record: &RunRecord) -> AgentRunResult {
+    // ADR-560: the rebuilt result states the floored
+    // counters and cost honesty the digest states,
+    // not the record verbatim beside a log stating
+    // more; the record file is untouched.
+    let mut floored = record.clone();
+    crate::agent_runs::floor_record_at_stated_sources(root, &mut floored);
+    let record = &floored;
     let now = now_ms();
     let status = record.effective_status(now);
     // ADR-151: resumable/next_action from the shared derivation
@@ -829,6 +836,14 @@ pub fn resume_agent_run(
         r.duration_ms = started.elapsed().as_millis() as u64;
         return r;
     }
+    // ADR-560: seed the resumed segment at every
+    // stated source, not the record verbatim beside
+    // a log stating more steps and spend than the
+    // checkpoint recorded. In memory only here: a
+    // refused resume leaves the record file
+    // untouched, and the Running write below stamps
+    // the floored seed the caps then bound.
+    crate::agent_runs::floor_record_at_stated_sources(root, &mut record);
     let session = match crate::agent_runs::load_checkpoint_session(root, run_id) {
         Ok(s) => s,
         Err(e) => {
@@ -4541,6 +4556,274 @@ mod tests {
         assert_eq!(record.resumes, 1);
         assert_eq!(record.status, crate::agent_runs::RunStatus::Ok);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_seeding_must_not_lag_a_stated_source() {
+        // ADR-560: the resume twin of ADR-557/559.
+        // The digest, list, and status floor their
+        // counters and cost honesty at every stated
+        // source, but resume still seeded its step
+        // cap, run-wide and per-role cost caps, usage,
+        // and terminal cost fields from the record
+        // verbatim, so a segment that died after its
+        // events appended resumed as if those steps
+        // and that spend never happened: the step cap
+        // read the checkpointed count beside
+        // StepFinished events stating the cap already
+        // spent, and the cost caps read the lagging
+        // checkpoint spend beside Completion receipts
+        // stating more. The lag is the writer shape
+        // ADR-555 proved: patches, verifications,
+        // judge rejections, touched files, usage, and
+        // per-role spend land on the record only at a
+        // checkpoint or the terminal write, while the
+        // log appends per attempt and per step, so
+        // every stated counter and spend floors the
+        // seed the same way it floors the surfaces.
+        // Parallel groups state each role's seeded
+        // share in its Completion receipt, so the
+        // floored per-role spends are disjoint and
+        // their sum floors the run-wide seed beside
+        // the highest stated total. The floor raises,
+        // never lowers: a record ahead of its log
+        // seeds exactly as before, and a refused
+        // resume leaves the record file untouched.
+        use crate::agent_events::AgentEvent;
+        use crate::agent_runs::{append_event, load_record, save_record};
+        let seed = |tag: &str| {
+            let root = temp_root(tag);
+            std::fs::write(root.join("README.md"), "# Title\n\nSome text.\n").unwrap();
+            let first = run_agent_task(
+                &root,
+                AgentRunRequest {
+                    task: "add nothing".to_string(),
+                    mode: ExecutionMode::Code,
+                    offline_mock: true,
+                    max_steps: Some(1),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(first.status, "error", "error: {:?}", first.error);
+            (root, first.run_id)
+        };
+        let call = |run_id: &str| {
+            AgentEvent::new(
+                run_id,
+                1,
+                10,
+                AgentEventKind::ModelCall {
+                    role: "code".to_string(),
+                    model: "coder:free".to_string(),
+                    system_bytes: 100,
+                    user_bytes: 900,
+                    completion_bytes: 50,
+                    latency_ms: 300,
+                    succeeded: true,
+                },
+            )
+        };
+        let priced = |run_id: &str, role: &str, micros: u64| {
+            AgentEvent::new(
+                run_id,
+                1,
+                11,
+                AgentEventKind::Completion {
+                    role: role.to_string(),
+                    model: "coder:free".to_string(),
+                    cost_micros: micros,
+                    total_cost_micros: micros,
+                    role_total_cost_micros: micros,
+                },
+            )
+        };
+        let usage = |calls: u64| RolePromptUsage {
+            calls,
+            ..Default::default()
+        };
+        type SeedShape = (String, bool, bool, bool);
+        let mut shapes: Vec<(SeedShape, SeedShape)> = Vec::new();
+        // Step cap already spent in the log: resume
+        // refuses instead of seeding past the cap.
+        {
+            let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let (root, run_id) = seed("resume-floor-steps");
+            for _ in 0..5 {
+                append_event(
+                    &root,
+                    &run_id,
+                    &AgentEvent::new(
+                        &run_id,
+                        1,
+                        10,
+                        AgentEventKind::StepFinished {
+                            action: "patch README.md".to_string(),
+                            verified: true,
+                            judge: None,
+                            gate_command: None,
+                            gate_tree: None,
+                        },
+                    ),
+                );
+            }
+            let resumed = resume_agent_run(
+                &root,
+                &run_id,
+                ResumeRequest {
+                    max_steps: Some(5),
+                    ..Default::default()
+                },
+                None,
+            );
+            let record = load_record(&root, &run_id).unwrap();
+            shapes.push((
+                (
+                    resumed.status.clone(),
+                    resumed.error_kind.as_deref() == Some("run_not_resumable"),
+                    record.resumes == 0,
+                    record.steps == 1,
+                ),
+                ("refused".to_string(), true, true, true),
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Spend, unpriced calls, and usage stated by
+        // the log seed the resumed segment.
+        {
+            let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let (root, run_id) = seed("resume-floor-spend");
+            let mut record = load_record(&root, &run_id).unwrap();
+            record.cost_micros = 10;
+            record.cost_state = CostState::Measured;
+            record.measured_cost_micros = Some(10);
+            record.unknown_cost_calls = Some(0);
+            record.cost_by_role = BTreeMap::from([("code".to_string(), 10)]);
+            record.usage_by_role = Some(BTreeMap::from([("code".to_string(), usage(1))]));
+            save_record(&root, &record).unwrap();
+            for _ in 0..3 {
+                append_event(&root, &run_id, &call(&run_id));
+            }
+            append_event(&root, &run_id, &priced(&run_id, "code", 900));
+            // The auto-resume parent's record result
+            // states the same floored story.
+            let stated = result_from_record(&root, &load_record(&root, &run_id).unwrap());
+            shapes.push((
+                (
+                    stated.status.clone(),
+                    stated.cost_micros >= 900,
+                    stated.unknown_cost_calls.is_some_and(|n| n >= 2),
+                    stated.model_calls.is_some_and(|n| n >= 3),
+                ),
+                ("error".to_string(), true, true, true),
+            ));
+            let resumed = resume_agent_run(
+                &root,
+                &run_id,
+                ResumeRequest {
+                    max_steps: Some(5),
+                    ..Default::default()
+                },
+                None,
+            );
+            let record = load_record(&root, &run_id).unwrap();
+            shapes.push((
+                (
+                    resumed.status.clone(),
+                    resumed.cost_micros >= 900
+                        && resumed.measured_cost_micros.is_some_and(|n| n >= 900),
+                    resumed.unknown_cost_calls.is_some_and(|n| n >= 2)
+                        && resumed.model_calls.is_some_and(|n| n >= 3),
+                    record.cost_by_role.get("code").copied().unwrap_or(0) >= 900,
+                ),
+                ("ok".to_string(), true, true, true),
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Parallel role shares: each role's floored
+        // spend is disjoint, so their sum floors the
+        // run-wide seed beside the highest total.
+        {
+            let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let (root, run_id) = seed("resume-floor-parallel");
+            let mut record = load_record(&root, &run_id).unwrap();
+            record.cost_micros = 100;
+            record.cost_state = CostState::Measured;
+            record.measured_cost_micros = Some(100);
+            record.unknown_cost_calls = Some(0);
+            record.cost_by_role =
+                BTreeMap::from([("boss".to_string(), 50), ("code".to_string(), 50)]);
+            record.usage_by_role = Some(BTreeMap::from([
+                ("boss".to_string(), usage(1)),
+                ("code".to_string(), usage(1)),
+            ]));
+            save_record(&root, &record).unwrap();
+            append_event(&root, &run_id, &priced(&run_id, "boss", 100));
+            append_event(&root, &run_id, &priced(&run_id, "code", 100));
+            let resumed = resume_agent_run(
+                &root,
+                &run_id,
+                ResumeRequest {
+                    max_steps: Some(5),
+                    ..Default::default()
+                },
+                None,
+            );
+            let record = load_record(&root, &run_id).unwrap();
+            let role_sum: u64 = record.cost_by_role.values().sum();
+            shapes.push((
+                (
+                    resumed.status.clone(),
+                    resumed.cost_micros >= 200,
+                    record.cost_by_role.get("boss").copied().unwrap_or(0) >= 100
+                        && record.cost_by_role.get("code").copied().unwrap_or(0) >= 100,
+                    role_sum <= record.cost_micros,
+                ),
+                ("ok".to_string(), true, true, true),
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // A record ahead of its log seeds as before.
+        {
+            let _guard = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let (root, run_id) = seed("resume-floor-ahead");
+            let mut record = load_record(&root, &run_id).unwrap();
+            record.steps = 2;
+            record.current_step = 2;
+            record.cost_micros = 900;
+            record.cost_state = CostState::Measured;
+            record.measured_cost_micros = Some(900);
+            record.unknown_cost_calls = Some(0);
+            record.cost_by_role = BTreeMap::from([("code".to_string(), 900)]);
+            record.usage_by_role = Some(BTreeMap::from([("code".to_string(), usage(2))]));
+            save_record(&root, &record).unwrap();
+            let resumed = resume_agent_run(
+                &root,
+                &run_id,
+                ResumeRequest {
+                    max_steps: Some(5),
+                    ..Default::default()
+                },
+                None,
+            );
+            shapes.push((
+                (
+                    resumed.status.clone(),
+                    resumed.cost_micros >= 900,
+                    resumed.steps > 2,
+                    resumed.unknown_cost_calls == Some(0),
+                ),
+                ("ok".to_string(), true, true, true),
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted)| actual != wanted)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "resume seeding lagging a stated source: {lagging:?}"
+        );
     }
 
     #[test]
