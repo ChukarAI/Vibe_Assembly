@@ -3812,7 +3812,10 @@ pub fn run_agent(
             if *json {
                 let mut doc = serde_json::to_value(&record).unwrap_or_default();
                 doc["steps"] = serde_json::json!(counters.steps);
-                doc["current_step"] = serde_json::json!(record.current_step.max(counters.steps));
+                // ADR-589: the current pair floors
+                // together at the last finished step.
+                doc["current_step"] = serde_json::json!(counters.current_step);
+                doc["current_action"] = serde_json::json!(counters.current_action);
                 doc["patches"] = serde_json::json!(counters.patches);
                 doc["verifications"] = serde_json::json!(counters.verifications);
                 doc["judge_rejections"] = serde_json::json!(counters.judge_rejections);
@@ -3876,7 +3879,7 @@ pub fn run_agent(
                 println!("   task: {}", record.task);
                 println!(
                     "   step {} · {} patch(es) · {} verification(s) · cost {} · {} ms",
-                    record.current_step.max(counters.steps),
+                    counters.current_step,
                     counters.patches,
                     counters.verifications,
                     cost_label(
@@ -3887,7 +3890,7 @@ pub fn run_agent(
                     ),
                     elapsed
                 );
-                if let Some(action) = &record.current_action {
+                if let Some(action) = &counters.current_action {
                     println!("   current: {action}");
                 }
                 if !honesty.models_used.is_empty() {

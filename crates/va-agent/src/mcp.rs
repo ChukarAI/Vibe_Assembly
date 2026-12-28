@@ -3866,7 +3866,10 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     // the record file is untouched.
                     let (counters, honesty) = floored_run_state(r, &record);
                     doc["steps"] = json!(counters.steps);
-                    doc["current_step"] = json!(record.current_step.max(counters.steps));
+                    // ADR-589: the current pair floors
+                    // together at the last finished step.
+                    doc["current_step"] = json!(counters.current_step);
+                    doc["current_action"] = json!(counters.current_action);
                     doc["patches"] = json!(counters.patches);
                     doc["verifications"] = json!(counters.verifications);
                     doc["judge_rejections"] = json!(counters.judge_rejections);
@@ -7706,7 +7709,17 @@ mod tests {
             vec![patch("run-row-ahead", "src/a.rs")],
         );
         type RowShape = (u64, u64, u64, String);
-        type StatusShape = (u64, u64, u64, u64, u64, u64, u64, Vec<String>);
+        type StatusShape = (
+            u64,
+            u64,
+            Option<String>,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            Vec<String>,
+        );
         let listed = call_tool(&root, "vibe_assembly_agent_runs", json!({"action": "list"}));
         let doc = tool_doc(&listed);
         let row = |run_id: &str| -> RowShape {
@@ -7733,6 +7746,9 @@ mod tests {
             (
                 doc["steps"].as_u64().unwrap(),
                 doc["current_step"].as_u64().unwrap(),
+                // ADR-589: the action beside the floored
+                // step is the last step the log finished.
+                doc["current_action"].as_str().map(str::to_string),
                 doc["patches"].as_u64().unwrap(),
                 doc["verifications"].as_u64().unwrap(),
                 doc["judge_rejections"].as_u64().unwrap(),
@@ -7754,6 +7770,7 @@ mod tests {
                     (
                         3,
                         3,
+                        Some("verify `cargo test`".to_string()),
                         2,
                         1,
                         1,
@@ -7767,14 +7784,34 @@ mod tests {
                 (row("run-row-terminal"), status("run-row-terminal")),
                 (
                     (7, 900, 900, "measured".to_string()),
-                    (7, 7, 4, 3, 0, 900, 5_000, vec!["src/a.rs".to_string()]),
+                    (
+                        7,
+                        7,
+                        None,
+                        4,
+                        3,
+                        0,
+                        900,
+                        5_000,
+                        vec!["src/a.rs".to_string()],
+                    ),
                 ),
             ),
             (
                 (row("run-row-ahead"), status("run-row-ahead")),
                 (
                     (9, 900, 900, "measured".to_string()),
-                    (9, 9, 6, 4, 2, 900, 5_000, vec!["src/a.rs".to_string()]),
+                    (
+                        9,
+                        9,
+                        None,
+                        6,
+                        4,
+                        2,
+                        900,
+                        5_000,
+                        vec!["src/a.rs".to_string()],
+                    ),
                 ),
             ),
         ];

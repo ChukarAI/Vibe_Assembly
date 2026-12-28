@@ -6324,6 +6324,11 @@ fn event_usage_of(events: &[AgentEvent]) -> BTreeMap<String, RolePromptUsage> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlooredRunCounters {
     pub steps: u32,
+    /// ADR-589: the current step and action the
+    /// status surfaces and resume seed state, floored
+    /// together at the last step the log finished.
+    pub current_step: u32,
+    pub current_action: Option<String>,
     pub patches: u32,
     pub verifications: u32,
     pub judge_rejections: u32,
@@ -6359,10 +6364,12 @@ fn counter_floors(record: &RunRecord, events: &[AgentEvent]) -> FlooredRunCounte
     let mut receipt_role_spend: BTreeMap<String, u64> = BTreeMap::new();
     let mut terminal_duration_floor: u64 = 0;
     let mut event_files: Vec<String> = Vec::new();
+    let mut last_finished_action: Option<String> = None;
     for event in events {
         match &event.kind {
-            AgentEventKind::StepFinished { judge, .. } => {
+            AgentEventKind::StepFinished { action, judge, .. } => {
                 event_steps = event_steps.saturating_add(1);
+                last_finished_action = Some(action.clone());
                 if judge.is_some() {
                     event_judge_rejections = event_judge_rejections.saturating_add(1);
                 }
@@ -6442,8 +6449,25 @@ fn counter_floors(record: &RunRecord, events: &[AgentEvent]) -> FlooredRunCounte
             files_touched.push(file);
         }
     }
+    let steps = record.steps.max(event_steps).max(terminal_steps);
+    // ADR-589: the current pair floors together.
+    // The sink stamps current_step and
+    // current_action from each StepFinished event
+    // before appending it, so a record level with
+    // or ahead of its finished count keeps its
+    // stated pair, and a record behind that count
+    // states the last action its log finished
+    // beside the floored step, never an earlier
+    // step's action (or none) beside a later count.
+    let current_action = if event_steps > record.current_step {
+        last_finished_action
+    } else {
+        record.current_action.clone()
+    };
     FlooredRunCounters {
-        steps: record.steps.max(event_steps).max(terminal_steps),
+        steps,
+        current_step: record.current_step.max(steps),
+        current_action,
         patches: record.patches.max(event_patches).max(terminal_patches),
         verifications: record
             .verifications
@@ -6807,7 +6831,10 @@ pub fn floored_run_state(
 pub fn floor_record_at_stated_sources(root: &Path, record: &mut RunRecord) {
     let (counters, honesty) = floored_run_state(root, record);
     record.steps = counters.steps;
-    record.current_step = record.current_step.max(counters.steps);
+    // ADR-589: the seed states the floored current
+    // pair, not a raised step beside a stale action.
+    record.current_step = counters.current_step;
+    record.current_action = counters.current_action.clone();
     record.patches = counters.patches;
     record.verifications = counters.verifications;
     record.judge_rejections = counters.judge_rejections;
@@ -12133,6 +12160,201 @@ mod tests {
         assert!(
             lagging.is_empty(),
             "summary models lagging event or fallback statements: {lagging:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn current_action_must_not_lag_the_steps_its_log_finished() {
+        // ADR-589: the current-action twin of the
+        // counter floor (ADR-555/557) and the record
+        // label ADR-588 judges. The status surfaces
+        // raise current_step at the floored counters
+        // and the resume seed floors the same way, but
+        // both stated the record's current_action
+        // verbatim, so a record lagging its log
+        // certified a step count beside an action an
+        // earlier step finished (or none), a pair no
+        // writer stamped: the sink stamps
+        // current_step and current_action together
+        // from each StepFinished event, before
+        // appending it, so a record ahead of or level
+        // with its finished count keeps its stated
+        // pair, and a record behind that count states
+        // the last action its log finished. The
+        // terminal attempted count still raises the
+        // step beside that last finished action, and
+        // an incoherent StepFinished the loader skips
+        // floors nothing.
+        let root = temp_root("current-action-floor");
+        let finished = |run_id: &str, step: u32, action: &str| {
+            AgentEvent::new(
+                run_id,
+                step,
+                10,
+                AgentEventKind::StepFinished {
+                    action: action.to_string(),
+                    verified: true,
+                    judge: None,
+                    gate_command: None,
+                    gate_tree: None,
+                },
+            )
+        };
+        let seed =
+            |run_id: &str, steps: u32, current: (u32, Option<&str>), events: Vec<AgentEvent>| {
+                let mut record = RunRecord::new(run_id, "task", "code");
+                record.status = RunStatus::Ok;
+                record.finished_at_ms = Some(record.started_at_ms);
+                record.steps = steps;
+                record.current_step = current.0;
+                record.current_action = current.1.map(str::to_string);
+                save_record(&root, &record).unwrap();
+                std::fs::create_dir_all(runs_dir(&root)).unwrap();
+                let lines: Vec<String> = events.iter().map(|event| event.to_json_line()).collect();
+                std::fs::write(
+                    events_path(&root, run_id),
+                    if lines.is_empty() {
+                        String::new()
+                    } else {
+                        lines.join("\n") + "\n"
+                    },
+                )
+                .unwrap();
+                let (counters, _) = floored_run_state(&root, &record);
+                let mut floored = record.clone();
+                floor_record_at_stated_sources(&root, &mut floored);
+                (
+                    counters.steps,
+                    floored.current_step,
+                    floored.current_action.clone(),
+                )
+            };
+        type CurrentShape = (u32, u32, Option<String>);
+        let mut shapes: Vec<(CurrentShape, CurrentShape)> = Vec::new();
+        // Lagging record: three finished steps, the
+        // record still stating the first.
+        shapes.push((
+            seed(
+                "run-current-lagging",
+                1,
+                (1, Some("patch src/a.rs")),
+                vec![
+                    finished("run-current-lagging", 1, "patch src/a.rs"),
+                    finished("run-current-lagging", 2, "verify `cargo test`"),
+                    finished("run-current-lagging", 3, "done"),
+                ],
+            ),
+            (3, 3, Some("done".to_string())),
+        ));
+        // No action stated beside finished steps.
+        shapes.push((
+            seed(
+                "run-current-absent",
+                0,
+                (0, None),
+                vec![
+                    finished("run-current-absent", 1, "patch src/a.rs"),
+                    finished("run-current-absent", 2, "verify `cargo test`"),
+                ],
+            ),
+            (2, 2, Some("verify `cargo test`".to_string())),
+        ));
+        // Terminal attempted count past the finished
+        // steps: the step raises to the terminal
+        // statement, the action to the last finished.
+        shapes.push((
+            seed(
+                "run-current-terminal",
+                1,
+                (1, Some("patch src/a.rs")),
+                vec![
+                    finished("run-current-terminal", 1, "patch src/a.rs"),
+                    finished("run-current-terminal", 2, "patch src/b.rs"),
+                    AgentEvent::new(
+                        "run-current-terminal",
+                        7,
+                        11,
+                        AgentEventKind::RunFinished {
+                            status: "ok".to_string(),
+                            steps: 7,
+                            patches: 2,
+                            verifications: 0,
+                            cost_micros: 0,
+                            duration_ms: 5,
+                            files_touched: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+                            error: None,
+                            error_kind: None,
+                            stop_reason: crate::engine::StopReason::Complete,
+                            budget_kind: None,
+                            failure_category: None,
+                            next_action: crate::engine::NextAction::NoneComplete,
+                            next_action_detail: "run finished".to_string(),
+                            summary: None,
+                        },
+                    ),
+                ],
+            ),
+            (7, 7, Some("patch src/b.rs".to_string())),
+        ));
+        // Survivors bind as before: a record ahead of
+        // its log (the sink saves before appending),
+        // a record level with its finished count
+        // stating another action, no log at all, and
+        // an incoherent finished step the loader
+        // skips beside a stated one.
+        shapes.push((
+            seed(
+                "run-current-ahead",
+                5,
+                (5, Some("patch src/x.rs")),
+                vec![
+                    finished("run-current-ahead", 1, "patch src/a.rs"),
+                    finished("run-current-ahead", 2, "done"),
+                ],
+            ),
+            (5, 5, Some("patch src/x.rs".to_string())),
+        ));
+        shapes.push((
+            seed(
+                "run-current-level",
+                2,
+                (2, Some("patch src/x.rs")),
+                vec![
+                    finished("run-current-level", 1, "patch src/a.rs"),
+                    finished("run-current-level", 2, "done"),
+                ],
+            ),
+            (2, 2, Some("patch src/x.rs".to_string())),
+        ));
+        shapes.push((
+            seed(
+                "run-current-nolog",
+                2,
+                (2, Some("patch src/a.rs")),
+                Vec::new(),
+            ),
+            (2, 2, Some("patch src/a.rs".to_string())),
+        ));
+        shapes.push((
+            seed(
+                "run-current-skipped",
+                0,
+                (0, None),
+                vec![
+                    finished("run-current-skipped", 1, "patch src/a.rs"),
+                    finished("run-current-skipped", 2, "banana"),
+                ],
+            ),
+            (1, 1, Some("patch src/a.rs".to_string())),
+        ));
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted)| actual != wanted)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "current action lagging the finished steps: {lagging:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
