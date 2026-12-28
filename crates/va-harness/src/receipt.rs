@@ -403,6 +403,30 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
             receipt.measured_cost_micros
         )));
     }
+    // ADR-596: measured spend states a priced
+    // attempt behind it, beside the wire attempts
+    // ADR-583 judges. The accumulator grows its
+    // measured sum only on a Completion, which
+    // prices the attempt it follows or follows a
+    // local attempt already priced at its
+    // ModelCall, so a measured sum beside no
+    // priced attempt is spend no wire attempt
+    // made; a crafted receipt stating measured
+    // spend beside no call validated clean and
+    // the digest certified the invented sum. The
+    // no-call measured zero and a priced measured
+    // sum bind as before.
+    if receipt.priced_calls == 0
+        && receipt
+            .measured_cost_micros
+            .is_some_and(|measured| measured > 0)
+    {
+        return Err(refuse(&format!(
+            "states measured_cost_micros {} beside no priced call; \
+             a measured sum states the priced attempts behind it",
+            receipt.measured_cost_micros.unwrap_or(0)
+        )));
+    }
     if receipt.calls == 0
         && (!receipt.models.is_empty()
             || receipt.prompt_bytes > 0

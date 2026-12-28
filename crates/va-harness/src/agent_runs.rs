@@ -1300,7 +1300,30 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
     // `runs list` stated the measured zero verbatim. An
     // unrecorded count (None) and the pre-ADR-143 unknown
     // shape stay as they were.
+    //
+    // ADR-596: a measured state states its sum,
+    // beside the receipt sum ADR-596 judges. The
+    // writer stamps a measured state only with its
+    // measured sum (the fresh record and every
+    // mint), and the pre-ADR-143 shape states
+    // unknown beside no sum, so a measured state
+    // beside no sum is a completeness claim no
+    // writer proved; a crafted record stating one
+    // validated clean and list and status
+    // certified the measured state verbatim. A
+    // measured sum beside an unrecorded count (the
+    // ADR-513 survivor the finalize digest stamps
+    // back), a partial floor beside an unrecorded
+    // count (the pre-ADR-143 resume), and the
+    // unknown shape bind as before.
     match record.cost_state {
+        CostState::Measured if record.measured_cost_micros.is_none() => {
+            return Err(
+                "run record cost_state is `measured` but measured_cost_micros is absent; \
+                 a measured cost states its measured sum; refusing"
+                    .to_string(),
+            );
+        }
         CostState::Measured if record.unknown_cost_calls.is_some_and(|n| n > 0) => {
             return Err(format!(
                 "run record cost_state is `measured` but unknown_cost_calls is {}; \
@@ -4059,8 +4082,42 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
             // (the pre-field shape) bind as before;
             // the headline, lines, and open items
             // state wording no boundary re-derives.
+            //
+            // ADR-596: the embedded digest states a
+            // cost-honesty trio its derivation stamps,
+            // beside the receipt and record trios
+            // ADR-596 judges. The derivation stamps a
+            // measured state only with its sum beside
+            // no unpriced call (an unrecorded count
+            // beside the record's own measured sum),
+            // a partial floor beside unpriced calls
+            // or an unrecorded count (neither floor
+            // nor count beside the record-partial
+            // shape), and an unknown state beside no
+            // sum; a crafted digest stating a
+            // measured state beside unpriced calls or
+            // an unknown state beside a measured sum
+            // read clean and the replay certified
+            // completeness no writer proved.
             let summary_binds = summary.as_ref().is_none_or(|summary| {
-                summary.status == *status
+                let trio_binds = match summary.cost_state {
+                    CostState::Measured => {
+                        summary.measured_cost_micros.is_some()
+                            && summary.unknown_cost_calls.is_none_or(|n| n == 0)
+                    }
+                    CostState::Partial => {
+                        (summary.measured_cost_micros.is_some()
+                            && summary.unknown_cost_calls.is_none_or(|n| n > 0))
+                            || (summary.measured_cost_micros.is_none()
+                                && summary.unknown_cost_calls.is_none())
+                    }
+                    CostState::Unknown => {
+                        summary.measured_cost_micros.is_none()
+                            && summary.unknown_cost_calls.is_none_or(|n| n > 0)
+                    }
+                };
+                trio_binds
+                    && summary.status == *status
                     && summary.error == *error
                     && summary.error_kind == *error_kind
                     && summary.next_action == *next_action
@@ -14555,6 +14612,222 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-planner-step").unwrap();
         assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cost_honesty_trio_must_state_one_history_on_every_surface() {
+        // ADR-596: the cost-honesty trio states one
+        // history on every surface that states it, as
+        // a receipt states the wire attempts its
+        // accumulator folded (ADR-583) and a record
+        // states the trio its writer combined
+        // (ADR-513). The accumulator grows its
+        // measured sum only on a Completion, which
+        // prices the attempt it follows or follows a
+        // local attempt already priced at its
+        // ModelCall, so measured spend beside no
+        // priced attempt is a sum no wire attempt
+        // made; the record writer stamps a measured
+        // state only with its measured sum (the
+        // fresh record and every mint), the
+        // pre-ADR-143 shape stating unknown beside
+        // no sum; and
+        // the digest derivation stamps a measured
+        // state only with its sum beside no unpriced
+        // call, a partial floor beside unpriced
+        // calls or an unrecorded count, and an
+        // unknown state beside no sum. A crafted
+        // receipt stating measured spend beside no
+        // call, a record stating a measured state
+        // beside no sum, and a terminal
+        // digest stating a measured state beside
+        // unpriced calls or an unknown state beside
+        // a measured sum read clean, and list,
+        // status, and the replay certified spend and
+        // completeness no writer proved. The no-call
+        // measured zero, a priced measured sum, a
+        // partial floor beside an unrecorded count
+        // (the pre-ADR-143 resume), a partial digest
+        // stating neither floor nor count (the
+        // record-partial shape), a measured digest
+        // beside an unrecorded count, and an unknown
+        // state beside no sum bind as before; the
+        // measured figure itself and the lag between
+        // the priced total and the measured sum at a
+        // checkpoint state measured facts no
+        // boundary here re-derives.
+        let root = temp_root("cost-honesty-trio");
+        // The receipt surface, through the log.
+        let receipt = |calls: u64, priced: u64, measured: Option<u64>| SliceReceipt {
+            step: 1,
+            action: "done".to_string(),
+            outcome: "done_verified".to_string(),
+            models: if calls > 0 {
+                vec!["model-x".to_string()]
+            } else {
+                Vec::new()
+            },
+            calls,
+            failed_calls: 0,
+            prompt_bytes: calls * 100,
+            completion_bytes: calls * 10,
+            boss_calls: 0,
+            boss_prompt_bytes: 0,
+            boss_completion_bytes: 0,
+            coder_calls: calls,
+            coder_prompt_bytes: calls * 100,
+            coder_completion_bytes: calls * 10,
+            latency_ms_total: calls * 5,
+            latency_ms_max: if calls > 0 { 5 } else { 0 },
+            patches: 0,
+            gate_command: None,
+            gate_passed: None,
+            gate_tree: None,
+            cost_state: CostState::Measured,
+            measured_cost_micros: measured,
+            priced_calls: priced,
+            unknown_cost_calls: 0,
+            quota_signals: Vec::new(),
+            detail: String::new(),
+        };
+        let receipt_event = |receipt: SliceReceipt| {
+            AgentEvent::new(
+                "run-cost-trio",
+                receipt.step,
+                11,
+                AgentEventKind::SliceReceipt { receipt },
+            )
+        };
+        let impossible_receipts = [receipt_event(receipt(0, 0, Some(999_999)))];
+        let stated_receipts = [
+            receipt_event(receipt(0, 0, Some(0))),
+            receipt_event(receipt(1, 1, Some(500))),
+        ];
+        // The record surface, through the one validator.
+        let record = |state: CostState, measured: Option<u64>, unknown: Option<u64>| {
+            let mut record = RunRecord::new("run-cost-trio", "do a thing", "code");
+            record.cost_state = state;
+            record.measured_cost_micros = measured;
+            record.unknown_cost_calls = unknown;
+            record
+        };
+        let impossible_records = [record(CostState::Measured, None, Some(0))];
+        let stated_records = [
+            record(CostState::Measured, Some(0), Some(0)),
+            record(CostState::Measured, Some(420), None),
+            record(CostState::Partial, Some(5), None),
+            record(CostState::Unknown, None, None),
+            record(CostState::Unknown, None, Some(3)),
+        ];
+        // The embedded-digest surface, through the
+        // terminal event beside its ending.
+        let mut seed = RunRecord::new("run-cost-trio", "do a thing", "code");
+        seed.status = RunStatus::Error;
+        seed.steps = 1;
+        seed.cost_micros = 100;
+        seed.duration_ms = 50;
+        seed.error = Some("ended".to_string());
+        seed.error_kind = Some("error".to_string());
+        seed.stop_reason = Some(StopReason::Other);
+        seed.failure_category = Some(FailureCategory::Unclassified);
+        seed.finished_at_ms = Some(seed.started_at_ms);
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        save_record(&root, &seed).unwrap();
+        let base = summarize_run(&root, "run-cost-trio").unwrap();
+        let detail = base.next_action_detail.clone();
+        let terminal = |summary: RunSummary| {
+            AgentEvent::new(
+                "run-cost-trio",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: "error".to_string(),
+                    steps: 1,
+                    patches: 0,
+                    verifications: 0,
+                    cost_micros: 100,
+                    duration_ms: 50,
+                    files_touched: Vec::new(),
+                    error: Some("ended".to_string()),
+                    error_kind: Some("error".to_string()),
+                    stop_reason: StopReason::Other,
+                    budget_kind: None,
+                    failure_category: Some(FailureCategory::Unclassified),
+                    next_action: NextAction::Inspect,
+                    next_action_detail: detail.clone(),
+                    summary: Some(Box::new(summary)),
+                },
+            )
+        };
+        let trio = |state: CostState, measured: Option<u64>, unknown: Option<u64>| {
+            let mut summary = base.clone();
+            summary.cost_state = state;
+            summary.measured_cost_micros = measured;
+            summary.unknown_cost_calls = unknown;
+            terminal(summary)
+        };
+        let impossible_summaries = [
+            trio(CostState::Measured, None, Some(0)),
+            trio(CostState::Measured, Some(100), Some(3)),
+            trio(CostState::Partial, Some(50), Some(0)),
+            trio(CostState::Unknown, Some(50), None),
+            trio(CostState::Unknown, None, Some(0)),
+        ];
+        let stated_summaries = [
+            terminal(base.clone()),
+            trio(CostState::Measured, Some(100), None),
+            trio(CostState::Partial, None, None),
+            trio(CostState::Partial, Some(50), None),
+            trio(CostState::Unknown, None, None),
+            trio(CostState::Unknown, None, Some(3)),
+        ];
+        let impossible: Vec<AgentEvent> = impossible_receipts
+            .into_iter()
+            .chain(impossible_summaries)
+            .collect();
+        let stated: Vec<AgentEvent> = stated_receipts
+            .into_iter()
+            .chain(stated_summaries)
+            .collect();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(events_path(&root, "run-cost-trio"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-cost-trio").unwrap();
+        assert_eq!(events.len(), stated.len(), "only the stated trios bind");
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the impossible trios are skipped and counted"
+        );
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-cost-trio", &impossible[0]);
+        append_event(&root, "run-cost-trio", &impossible[1]);
+        let (events, skipped) = read_events(&root, "run-cost-trio").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let refused_records = impossible_records
+            .iter()
+            .filter(|record| validate_record_shape(record).is_err())
+            .count();
+        assert_eq!(
+            refused_records,
+            impossible_records.len(),
+            "a measured state beside no sum refuses"
+        );
+        for record in &stated_records {
+            assert!(
+                validate_record_shape(record).is_ok(),
+                "the stated trio binds: {:?} {:?} {:?}",
+                record.cost_state,
+                record.measured_cost_micros,
+                record.unknown_cost_calls
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
