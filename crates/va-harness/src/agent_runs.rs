@@ -3569,7 +3569,82 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                 }
                 _ => false,
             };
+            // ADR-574: the terminal event states an
+            // error kind its ending stamped, the
+            // vocabulary ADR-546 and ADR-571 named as
+            // their residual. The boundary judged a
+            // stated kind's shape, never the ending it
+            // names: a crafted log stating stagnation
+            // beside a cost-cap kind, an error beside
+            // an invented kind, a refusal beside the
+            // generic kind, and a cost-cap kind beside
+            // a scope stop read clean, and the replay
+            // certified two endings at once. The
+            // writer shape is the record's (ADR-571):
+            // finalize stamps the kind the typed ending
+            // proves beside the stop it proves,
+            // stagnation stamps no kind, and an absent
+            // kind (old logs, the plain refusal) binds
+            // as before; a stated kind beside the
+            // other stop reason is the pre-ADR-061
+            // shape whose stop the log never stated,
+            // so only a stated stop beside the kind
+            // is judged.
+            let kind_binds = match error_kind.as_deref() {
+                None => true,
+                Some(kind) => {
+                    let status_binds = match status.as_str() {
+                        "stagnation" => false,
+                        "router_unreachable" => kind == "router_unreachable",
+                        "error" => matches!(
+                            kind,
+                            "cancelled"
+                                | "cost_cap_exceeded"
+                                | "deadline_exceeded"
+                                | "scope_denied"
+                                | "role_external"
+                                | "error"
+                        ),
+                        "refused" => matches!(
+                            kind,
+                            "invalid_router_endpoint"
+                                | "invalid_models_timeout"
+                                | "unknown_model"
+                                | "local_unavailable"
+                        ),
+                        _ => false,
+                    };
+                    let stop_binds = match (kind, *stop_reason) {
+                        (_, StopReason::Other) => true,
+                        ("cancelled", stop) => stop == StopReason::Cancelled,
+                        ("cost_cap_exceeded", stop) => {
+                            stop == StopReason::BudgetExhausted
+                                && *budget_kind == Some(BudgetKind::Cost)
+                        }
+                        ("deadline_exceeded", stop) => {
+                            stop == StopReason::BudgetExhausted
+                                && *budget_kind == Some(BudgetKind::Deadline)
+                        }
+                        ("scope_denied", stop) => stop == StopReason::ScopeDenied,
+                        ("error", stop) => {
+                            !matches!(
+                                stop,
+                                StopReason::Complete
+                                    | StopReason::Cancelled
+                                    | StopReason::ScopeDenied
+                            ) && (stop != StopReason::BudgetExhausted
+                                || *budget_kind == Some(BudgetKind::Steps))
+                        }
+                        ("router_unreachable" | "local_unavailable", stop) => {
+                            stop == StopReason::UpstreamUnavailable
+                        }
+                        _ => false,
+                    };
+                    status_binds && stop_binds
+                }
+            };
             ending
+                && kind_binds
                 && budget_kind.is_some() == matches!(stop_reason, StopReason::BudgetExhausted)
                 && files_touched.iter().all(|file| !file.trim().is_empty())
                 && files_touched
@@ -12882,7 +12957,7 @@ mod tests {
             finished(
                 "stagnation",
                 Some("gate kept failing"),
-                Some("error"),
+                None,
                 StopReason::VerificationFailed,
                 None,
                 Some(FailureCategory::GatePressure),
@@ -12891,8 +12966,8 @@ mod tests {
             ),
             finished(
                 "refused",
-                Some("empty task"),
-                Some("empty_task"),
+                Some("unknown model"),
+                Some("unknown_model"),
                 StopReason::Other,
                 None,
                 Some(FailureCategory::Unclassified),
@@ -12935,6 +13010,202 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-end").unwrap();
         assert_eq!(events.len(), 10);
         assert_eq!(skipped, 19);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_terminal_event_must_state_an_error_kind_its_ending_stamped() {
+        // ADR-574: the terminal-event kind vocabulary
+        // ADR-546 and ADR-571 named as their residual.
+        // The terminal boundary judged a stated kind's
+        // shape, never the ending it names: a crafted
+        // log stating stagnation beside a cost-cap
+        // kind, an error beside an invented kind, a
+        // refusal beside the generic kind, and a
+        // cost-cap kind beside a scope stop read
+        // clean, and the replay certified two endings
+        // at once. The writer shape is the record's
+        // (ADR-571): finalize stamps the kind the
+        // typed ending proves beside the stop it
+        // proves, stagnation stamps no kind, and an
+        // absent kind (old logs, the plain refusal)
+        // binds as before; a stated kind beside the
+        // other stop reason is the pre-ADR-061 shape
+        // whose stop the log never stated.
+        let root = temp_root("event-terminal-kind");
+        let finished = |status: &str,
+                        error_kind: Option<&str>,
+                        stop_reason: StopReason,
+                        budget_kind: Option<BudgetKind>| {
+            AgentEvent::new(
+                "run-end-kind",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: status.to_string(),
+                    steps: 1,
+                    patches: 0,
+                    verifications: 0,
+                    cost_micros: 0,
+                    duration_ms: 10,
+                    files_touched: Vec::new(),
+                    error: Some("ended".to_string()),
+                    error_kind: error_kind.map(str::to_string),
+                    stop_reason,
+                    budget_kind,
+                    failure_category: None,
+                    next_action: NextAction::Inspect,
+                    next_action_detail: "inspect".to_string(),
+                    summary: None,
+                },
+            )
+        };
+        let mut lines: Vec<String> = Vec::new();
+        // Impossible endings: a kind outside its
+        // status vocabulary.
+        for (status, kind) in [
+            ("stagnation", "cost_cap_exceeded"),
+            ("stagnation", "error"),
+            ("router_unreachable", "error"),
+            ("router_unreachable", "cancelled"),
+            ("error", "banana"),
+            ("error", "gate_failed"),
+            ("error", "router_unreachable"),
+            ("error", "unknown_model"),
+            ("error", "caller_step_failed"),
+            ("error", "empty_task"),
+            ("refused", "error"),
+            ("refused", "cancelled"),
+            ("refused", "banana"),
+            ("refused", "empty_task"),
+        ] {
+            lines.push(finished(status, Some(kind), StopReason::Other, None).to_json_line());
+        }
+        // Impossible endings: a kind beside a stop
+        // that ending never proves.
+        for (kind, stop, budget) in [
+            ("cost_cap_exceeded", StopReason::ScopeDenied, None),
+            (
+                "cost_cap_exceeded",
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Deadline),
+            ),
+            (
+                "deadline_exceeded",
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Steps),
+            ),
+            ("scope_denied", StopReason::VerificationFailed, None),
+            ("cancelled", StopReason::VerificationFailed, None),
+            ("role_external", StopReason::ScopeDenied, None),
+            ("error", StopReason::Cancelled, None),
+            ("error", StopReason::ScopeDenied, None),
+            ("error", StopReason::Complete, None),
+            ("error", StopReason::BudgetExhausted, Some(BudgetKind::Cost)),
+        ] {
+            lines.push(finished("error", Some(kind), stop, budget).to_json_line());
+        }
+        for (status, kind, stop) in [
+            ("refused", "unknown_model", StopReason::UpstreamUnavailable),
+            (
+                "refused",
+                "local_unavailable",
+                StopReason::VerificationFailed,
+            ),
+            (
+                "refused",
+                "invalid_router_endpoint",
+                StopReason::UpstreamUnavailable,
+            ),
+            (
+                "router_unreachable",
+                "router_unreachable",
+                StopReason::VerificationFailed,
+            ),
+        ] {
+            lines.push(finished(status, Some(kind), stop, None).to_json_line());
+        }
+        let refused = lines.len();
+        // Stated histories bind: every kind beside
+        // the stop it proves, a stated kind beside
+        // the other stop (the pre-ADR-061 shape), and
+        // the absent kind old logs state.
+        for (kind, stop, budget) in [
+            (
+                "cost_cap_exceeded",
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Cost),
+            ),
+            (
+                "deadline_exceeded",
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Deadline),
+            ),
+            ("scope_denied", StopReason::ScopeDenied, None),
+            ("cancelled", StopReason::Cancelled, None),
+            ("role_external", StopReason::Other, None),
+            ("error", StopReason::VerificationFailed, None),
+            ("error", StopReason::UpstreamUnavailable, None),
+            (
+                "error",
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Steps),
+            ),
+            ("error", StopReason::Other, None),
+            ("cost_cap_exceeded", StopReason::Other, None),
+            ("scope_denied", StopReason::Other, None),
+        ] {
+            lines.push(finished("error", Some(kind), stop, budget).to_json_line());
+        }
+        for (status, kind, stop) in [
+            (
+                "refused",
+                Some("invalid_router_endpoint"),
+                StopReason::Other,
+            ),
+            ("refused", Some("invalid_models_timeout"), StopReason::Other),
+            ("refused", Some("unknown_model"), StopReason::Other),
+            (
+                "refused",
+                Some("local_unavailable"),
+                StopReason::UpstreamUnavailable,
+            ),
+            (
+                "router_unreachable",
+                Some("router_unreachable"),
+                StopReason::UpstreamUnavailable,
+            ),
+            ("stagnation", None, StopReason::VerificationFailed),
+            ("error", None, StopReason::Other),
+            ("refused", None, StopReason::Other),
+            ("router_unreachable", None, StopReason::Other),
+        ] {
+            lines.push(finished(status, kind, stop, None).to_json_line());
+        }
+        let bound = lines.len() - refused;
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        std::fs::write(events_path(&root, "run-end-kind"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-end-kind").unwrap();
+        assert_eq!(events.len(), bound, "only the stated endings bind");
+        assert_eq!(
+            skipped, refused,
+            "the impossible kinds are skipped and counted"
+        );
+        // The writer side refuses the same shape: an
+        // append the loader would skip is never persisted.
+        append_event(
+            &root,
+            "run-end-kind",
+            &finished(
+                "stagnation",
+                Some("cost_cap_exceeded"),
+                StopReason::Other,
+                None,
+            ),
+        );
+        let (events, skipped) = read_events(&root, "run-end-kind").unwrap();
+        assert_eq!(events.len(), bound);
+        assert_eq!(skipped, refused);
         let _ = std::fs::remove_dir_all(&root);
     }
 
