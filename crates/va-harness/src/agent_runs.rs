@@ -3938,10 +3938,97 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                     && (failure_category.is_none() || summary.failure_category == *failure_category)
                     && (!summary.resumable || status.as_str() == "error")
             });
+            // ADR-582: the terminal event states a
+            // stop and a failure category its ending
+            // stamped, as the record already must
+            // (ADR-565) and the event states a kind
+            // and a next action its ending derived
+            // (ADR-574, ADR-579). The boundary judged
+            // the category only beside an ok or
+            // cancelled ending, so a crafted log
+            // stating a stagnation beside a transport
+            // category, a router death beside an
+            // unclassified label, a refusal beside a
+            // scope stop, and the eval-only slice
+            // coverage label on a run read clean, and
+            // a failure aggregate grouped the run
+            // under a cause its ending never proved.
+            // Finalize stamps the exact category the
+            // typed ending proves or the coarse label
+            // its stop proves (ADR-157), beside the
+            // stop that ending stamps: stagnation
+            // categories only on a stagnation ending,
+            // transport only where the upstream
+            // died, and every other stated pair the
+            // stop reason's own category, refined
+            // only where the variant proves it. An
+            // absent category is the pre-ADR-157
+            // shape and binds as before, as does the
+            // other stop reason beside an ending
+            // whose stop the old log never stated
+            // when no category is stated either; a
+            // stated category beside that unstated
+            // stop binds only where the writer's own
+            // stop is the other reason. The detail
+            // text beside the category stays stated
+            // wording no boundary re-derives.
+            let category_binds = {
+                use FailureCategory as Category;
+                let stop_binds = match status.as_str() {
+                    "ok" => matches!(stop_reason, StopReason::Complete | StopReason::Other),
+                    "error" => *stop_reason != StopReason::Complete,
+                    "stagnation" => matches!(
+                        stop_reason,
+                        StopReason::VerificationFailed | StopReason::Other
+                    ),
+                    "router_unreachable" => matches!(
+                        stop_reason,
+                        StopReason::UpstreamUnavailable | StopReason::Other
+                    ),
+                    "refused" => matches!(
+                        stop_reason,
+                        StopReason::Other | StopReason::UpstreamUnavailable
+                    ),
+                    _ => false,
+                };
+                let pair_binds = match failure_category {
+                    None => true,
+                    Some(Category::SliceCoverage) => false,
+                    Some(category) => match status.as_str() {
+                        "stagnation" => matches!(
+                            category,
+                            Category::StagnationIdentical | Category::GatePressure
+                        ),
+                        "router_unreachable" => {
+                            *category == Category::Transport
+                                && *stop_reason == StopReason::UpstreamUnavailable
+                        }
+                        "refused" => {
+                            (*category == Category::Unclassified
+                                && *stop_reason == StopReason::Other)
+                                || (*category == Category::Transport
+                                    && *stop_reason == StopReason::UpstreamUnavailable)
+                        }
+                        "error" => match stop_reason {
+                            StopReason::VerificationFailed => *category == Category::GateFailure,
+                            StopReason::ReviewRejected => matches!(
+                                category,
+                                Category::ReviewReject | Category::CriterionUnmet
+                            ),
+                            StopReason::Other => *category == Category::Unclassified,
+                            StopReason::Complete => false,
+                            stop => FailureCategory::from_stop_reason(*stop) == Some(*category),
+                        },
+                        _ => false,
+                    },
+                };
+                stop_binds && pair_binds
+            };
             ending
                 && kind_binds
                 && action_binds
                 && summary_binds
+                && category_binds
                 && budget_kind.is_some() == matches!(stop_reason, StopReason::BudgetExhausted)
                 && files_touched.iter().all(|file| !file.trim().is_empty())
                 && files_touched
@@ -13646,6 +13733,228 @@ mod tests {
         append_event(&root, "run-end-summary", &impossible[0]);
         append_event(&root, "run-end-summary", &impossible[3]);
         let (events, skipped) = read_events(&root, "run-end-summary").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_terminal_event_must_state_a_category_its_ending_stamped() {
+        // ADR-582: the terminal event states a stop
+        // and a failure category its ending stamped,
+        // as the record already must (ADR-565) and
+        // the event states a kind and a next action
+        // its ending derived (ADR-574, ADR-579). The
+        // boundary judged the category only beside
+        // an ok or cancelled ending, so a crafted log
+        // stating a stagnation beside a transport
+        // category, a router death beside an
+        // unclassified label, a refusal beside a
+        // scope stop, and the eval-only slice
+        // coverage label on a run read clean, and a
+        // failure aggregate grouped the run under a
+        // cause its ending never proved. Finalize
+        // stamps the exact category the typed ending
+        // proves or the coarse label its stop proves
+        // (ADR-157), beside the stop that ending
+        // stamps; an absent category is the
+        // pre-ADR-157 shape and binds as before, as
+        // does the other stop reason beside an
+        // ending whose stop the old log never stated
+        // when no category is stated either. The
+        // detail text beside the category stays
+        // stated wording no boundary re-derives.
+        let root = temp_root("event-terminal-category");
+        let finished = |status: &str,
+                        stop_reason: StopReason,
+                        budget_kind: Option<BudgetKind>,
+                        failure_category: Option<FailureCategory>| {
+            AgentEvent::new(
+                "run-end-category",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: status.to_string(),
+                    steps: 1,
+                    patches: 0,
+                    verifications: 0,
+                    cost_micros: 0,
+                    duration_ms: 10,
+                    files_touched: Vec::new(),
+                    error: (status != "ok").then(|| "ended".to_string()),
+                    error_kind: (budget_kind == Some(BudgetKind::Cost))
+                        .then(|| "cost_cap_exceeded".to_string()),
+                    stop_reason,
+                    budget_kind,
+                    failure_category,
+                    next_action: if status == "ok" {
+                        NextAction::NoneComplete
+                    } else {
+                        NextAction::Inspect
+                    },
+                    next_action_detail: if status == "ok" {
+                        "run complete".to_string()
+                    } else {
+                        "inspect the stop".to_string()
+                    },
+                    summary: None,
+                },
+            )
+        };
+        use FailureCategory as Category;
+        use StopReason as Stop;
+        let stated = [
+            finished(
+                "stagnation",
+                Stop::VerificationFailed,
+                None,
+                Some(Category::StagnationIdentical),
+            ),
+            finished(
+                "stagnation",
+                Stop::Other,
+                None,
+                Some(Category::GatePressure),
+            ),
+            finished("stagnation", Stop::VerificationFailed, None, None),
+            finished(
+                "router_unreachable",
+                Stop::UpstreamUnavailable,
+                None,
+                Some(Category::Transport),
+            ),
+            finished("router_unreachable", Stop::Other, None, None),
+            finished("refused", Stop::Other, None, Some(Category::Unclassified)),
+            finished(
+                "refused",
+                Stop::UpstreamUnavailable,
+                None,
+                Some(Category::Transport),
+            ),
+            finished(
+                "error",
+                Stop::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                Some(Category::Budget),
+            ),
+            finished(
+                "error",
+                Stop::ReviewRejected,
+                None,
+                Some(Category::CriterionUnmet),
+            ),
+            finished(
+                "error",
+                Stop::ReviewRejected,
+                None,
+                Some(Category::ReviewReject),
+            ),
+            finished(
+                "error",
+                Stop::VerificationFailed,
+                None,
+                Some(Category::GateFailure),
+            ),
+            finished("error", Stop::Other, None, Some(Category::Unclassified)),
+            finished("error", Stop::Other, None, None),
+            finished("error", Stop::Cancelled, None, Some(Category::Cancelled)),
+            finished("error", Stop::ScopeDenied, None, Some(Category::Scope)),
+            finished("ok", Stop::Complete, None, None),
+        ];
+        let impossible = [
+            finished(
+                "stagnation",
+                Stop::VerificationFailed,
+                None,
+                Some(Category::Transport),
+            ),
+            finished(
+                "stagnation",
+                Stop::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                Some(Category::StagnationIdentical),
+            ),
+            finished(
+                "stagnation",
+                Stop::VerificationFailed,
+                None,
+                Some(Category::GateFailure),
+            ),
+            finished(
+                "router_unreachable",
+                Stop::UpstreamUnavailable,
+                None,
+                Some(Category::Unclassified),
+            ),
+            finished(
+                "router_unreachable",
+                Stop::Other,
+                None,
+                Some(Category::Transport),
+            ),
+            finished("router_unreachable", Stop::ScopeDenied, None, None),
+            finished("refused", Stop::Other, None, Some(Category::Transport)),
+            finished(
+                "refused",
+                Stop::UpstreamUnavailable,
+                None,
+                Some(Category::Unclassified),
+            ),
+            finished("refused", Stop::ScopeDenied, None, Some(Category::Scope)),
+            finished(
+                "error",
+                Stop::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                Some(Category::Transport),
+            ),
+            finished(
+                "error",
+                Stop::ReviewRejected,
+                None,
+                Some(Category::GateFailure),
+            ),
+            finished(
+                "error",
+                Stop::VerificationFailed,
+                None,
+                Some(Category::StagnationIdentical),
+            ),
+            finished("error", Stop::Other, None, Some(Category::Envelope)),
+            finished("error", Stop::Complete, None, Some(Category::Unclassified)),
+            finished("error", Stop::Other, None, Some(Category::SliceCoverage)),
+            finished("ok", Stop::ScopeDenied, None, None),
+            finished(
+                "error",
+                Stop::UpstreamUnavailable,
+                None,
+                Some(Category::Budget),
+            ),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-end-category"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-end-category").unwrap();
+        assert_eq!(
+            events.len(),
+            stated.len(),
+            "only the stamped categories bind"
+        );
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the unstamped categories skip and count"
+        );
+        append_event(&root, "run-end-category", &impossible[0]);
+        append_event(&root, "run-end-category", &impossible[14]);
+        let (events, skipped) = read_events(&root, "run-end-category").unwrap();
         assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
