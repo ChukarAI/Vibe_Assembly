@@ -629,6 +629,92 @@ pub fn validate_record_shape(record: &RunRecord) -> Result<(), String> {
     if record.task.trim().is_empty() {
         return Err("run record task is blank; a run states the task it ran; refusing".to_string());
     }
+    // ADR-563: the record states an opening its writer
+    // made, as a run-opening event already must
+    // (ADR-542). The writer stamps the limits from the
+    // bounded roles file, the defaults, or the bounded
+    // stated overrides, the owner from its own process,
+    // and the estimate from `estimate_cost`, which
+    // states a zero on a known-free basis or an unknown
+    // on a stated basis, never a price, beside the
+    // fresh record's absent pair before the estimate
+    // lands; a crafted record stating caps past every
+    // hard bound validated clean and a resume seeded
+    // its limits verbatim from the record, so the
+    // stated caps evaded the bounds every other surface
+    // enforces. The boundary limits, a stated owner
+    // with or without its start time, an absent owner
+    // pair (pre-ADR-103 records), and each stated
+    // estimate basis bind as before; the cost cap
+    // states any figure, zero meaning no cap, and the
+    // estimate is not re-derived from the models.
+    if !(1..=1_000).contains(&record.max_steps) {
+        return Err(format!(
+            "run record max_steps is {}; \
+             a run states max_steps within 1..=1000; refusing",
+            record.max_steps
+        ));
+    }
+    if !(1_000..=3_600_000).contains(&record.run_timeout_ms) {
+        return Err(format!(
+            "run record run_timeout_ms is {}; \
+             a run states run_timeout_ms within 1000..=3600000; refusing",
+            record.run_timeout_ms
+        ));
+    }
+    if !(1..=5).contains(&record.max_depth) {
+        return Err(format!(
+            "run record max_depth is {}; \
+             a run states max_depth within 1..=5; refusing",
+            record.max_depth
+        ));
+    }
+    if record.owner_pid == Some(0) {
+        return Err(
+            "run record owner_pid is 0; a stated owner is the writer's own process; refusing"
+                .to_string(),
+        );
+    }
+    if record.owner_pid.is_none() && record.owner_started_at_ms.is_some() {
+        return Err(
+            "run record owner_started_at_ms is stated with no owner_pid; \
+             a stated owner start names its owner; refusing"
+                .to_string(),
+        );
+    }
+    match (record.estimated_cost_micros, &record.cost_estimate_basis) {
+        (None, None) => {}
+        (Some(0), Some(basis))
+            if matches!(
+                basis.as_str(),
+                "offline mock makes no Router calls"
+                    | "every role this run uses is external \u{2014} the caller supplies them, so Assembly makes no Router calls"
+                    | "every model this run will use is local ($0)"
+                    | "every model this run will use is free or local ($0)"
+                    | "every model this run will use is free via the Router"
+            ) => {}
+        (None, Some(basis))
+            if basis.as_str()
+                == "the Router publishes no per-model pricing, so the cost of paid models cannot be estimated"
+                || ["boss", "code", "debug", "chat"].iter().any(|role| {
+                    basis.as_str()
+                        == format!("role `{role}` has no mapped model; its cost is unknown")
+                }) => {}
+        (Some(estimated), _) if estimated > 0 => {
+            return Err(format!(
+                "run record estimated_cost_micros is {estimated}; \
+                 an estimate states a known zero or an unknown, never a price; refusing"
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "run record cost_estimate_basis states `{}` beside estimated_cost_micros {:?}; \
+                 a stated basis is the one estimate_cost stamps for that estimate; refusing",
+                record.cost_estimate_basis.as_deref().unwrap_or(""),
+                record.estimated_cost_micros
+            ));
+        }
+    }
     // ADR-525: a chat record states no write counters
     // or touched files, as its mode must already be
     // canonical (ADR-521). Chat is one read-only ask
@@ -7442,6 +7528,145 @@ mod tests {
         let b = new_run_id("do a thing");
         assert!(a.starts_with("run-"));
         assert_ne!(a, b, "two runs must not share an id");
+    }
+
+    #[test]
+    fn run_record_must_state_an_opening_its_writer_made() {
+        // ADR-563: the record twin of the run-opening
+        // event shape ADR-542 judges. A RunStarted or
+        // CostEstimate event stating caps outside the
+        // hard bounds, a stale owner of pid zero, or a
+        // priced estimate on an invented basis is
+        // skipped and counted, but the record stating
+        // the same opening was judged nowhere: a crafted
+        // record stating a hundred-thousand-step cap, a
+        // day-long deadline, a depth of ninety-nine, an
+        // owner of pid zero, and a priced estimate
+        // validated clean, status certified it, and a
+        // resume seeded its limits verbatim from the
+        // record, past every bound the roles file and
+        // the stated arguments enforce. The writer
+        // stamps the limits from the bounded roles file,
+        // the defaults, or the bounded stated
+        // overrides, the owner from its own process,
+        // and the estimate from estimate_cost, which
+        // states a zero on a known-free basis or an
+        // unknown on a stated basis, never a price; a
+        // fresh record states neither estimate field
+        // until the estimate lands. The boundary
+        // limits, a stated owner with or without its
+        // start time, an absent owner pair (pre-ADR-103
+        // records), and each stated estimate basis bind
+        // as before; the cost cap states any figure,
+        // zero meaning no cap.
+        let base = || RunRecord::new("run-opening-shape", "task", "code");
+        let mut cases: Vec<(RunRecord, &str)> = Vec::new();
+        for max_steps in [0, 1001, 100_000] {
+            let mut r = base();
+            r.max_steps = max_steps;
+            cases.push((r, "max_steps"));
+        }
+        for run_timeout_ms in [0, 999, 3_600_001, 86_400_000] {
+            let mut r = base();
+            r.run_timeout_ms = run_timeout_ms;
+            cases.push((r, "run_timeout_ms"));
+        }
+        for max_depth in [0, 6, 99] {
+            let mut r = base();
+            r.max_depth = max_depth;
+            cases.push((r, "max_depth"));
+        }
+        let mut r = base();
+        r.owner_pid = Some(0);
+        cases.push((r, "owner_pid"));
+        let mut r = base();
+        r.owner_pid = None;
+        r.owner_started_at_ms = Some(1);
+        cases.push((r, "owner_started_at_ms"));
+        let mut r = base();
+        r.estimated_cost_micros = Some(1);
+        r.cost_estimate_basis = Some("offline mock makes no Router calls".to_string());
+        cases.push((r, "estimated_cost_micros"));
+        let mut r = base();
+        r.estimated_cost_micros = Some(900_000);
+        r.cost_estimate_basis = Some("priced by vibes".to_string());
+        cases.push((r, "estimated_cost_micros"));
+        let mut r = base();
+        r.estimated_cost_micros = Some(0);
+        cases.push((r, "cost_estimate_basis"));
+        let mut r = base();
+        r.estimated_cost_micros = Some(0);
+        r.cost_estimate_basis = Some("priced by vibes".to_string());
+        cases.push((r, "cost_estimate_basis"));
+        let mut r = base();
+        r.estimated_cost_micros = Some(0);
+        r.cost_estimate_basis = Some(
+            "the Router publishes no per-model pricing, so the cost of paid models cannot be estimated"
+                .to_string(),
+        );
+        cases.push((r, "cost_estimate_basis"));
+        let mut r = base();
+        r.cost_estimate_basis = Some("priced by vibes".to_string());
+        cases.push((r, "cost_estimate_basis"));
+        let mut r = base();
+        r.cost_estimate_basis = Some("offline mock makes no Router calls".to_string());
+        cases.push((r, "cost_estimate_basis"));
+        for (record, needle) in &cases {
+            let error = validate_record_shape(record).unwrap_err();
+            assert!(error.contains(needle), "error `{error}` must name {needle}");
+            let root = temp_root("record-opening-shape");
+            assert!(save_record(&root, record).is_err());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Survivors: the boundary limits, any cost cap,
+        // the owner shapes the writer and old records
+        // state, the fresh absent estimate pair, and
+        // every basis estimate_cost stamps.
+        assert!(validate_record_shape(&base()).is_ok());
+        let mut r = base();
+        r.max_steps = 1;
+        r.run_timeout_ms = 1_000;
+        r.max_depth = 1;
+        r.max_cost_micros = 0;
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.max_steps = 1_000;
+        r.run_timeout_ms = 3_600_000;
+        r.max_depth = 5;
+        r.max_cost_micros = u64::MAX;
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.owner_started_at_ms = None;
+        assert!(validate_record_shape(&r).is_ok());
+        let mut r = base();
+        r.owner_pid = None;
+        r.owner_started_at_ms = None;
+        assert!(validate_record_shape(&r).is_ok());
+        for basis in [
+            "offline mock makes no Router calls",
+            "every role this run uses is external \u{2014} the caller supplies them, so Assembly makes no Router calls",
+            "every model this run will use is local ($0)",
+            "every model this run will use is free or local ($0)",
+            "every model this run will use is free via the Router",
+        ] {
+            let mut r = base();
+            r.estimated_cost_micros = Some(0);
+            r.cost_estimate_basis = Some(basis.to_string());
+            assert!(validate_record_shape(&r).is_ok(), "{basis}");
+        }
+        for basis in [
+            "the Router publishes no per-model pricing, so the cost of paid models cannot be estimated"
+                .to_string(),
+            "role `boss` has no mapped model; its cost is unknown".to_string(),
+            "role `code` has no mapped model; its cost is unknown".to_string(),
+            "role `debug` has no mapped model; its cost is unknown".to_string(),
+            "role `chat` has no mapped model; its cost is unknown".to_string(),
+        ] {
+            let mut r = base();
+            r.estimated_cost_micros = None;
+            r.cost_estimate_basis = Some(basis.clone());
+            assert!(validate_record_shape(&r).is_ok(), "{basis}");
+        }
     }
 
     #[test]
