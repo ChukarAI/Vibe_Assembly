@@ -5148,7 +5148,16 @@ fn event_usage_of(events: &[AgentEvent]) -> BTreeMap<String, RolePromptUsage> {
 /// floored role spends are disjoint floors and
 /// their sum floors the run cost and, through the
 /// counters, the measured sum, exactly as ADR-560
-/// floors the resume seed.
+/// floors the resume seed. ADR-562: the cost also
+/// floors at the cumulative spend the control and
+/// meter events state (a run-scope CostExceeded
+/// trip, a BudgetDowngrade, and a MeterShown
+/// snapshot each stamp the planner run total; a
+/// role-scope trip stamps that role spend, flooring
+/// the role map and its disjoint sum), since the
+/// planner seeds total, role spend, and usage from
+/// the base record on resume and every stated
+/// figure is cumulative.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlooredRunCounters {
     pub steps: u32,
@@ -5211,6 +5220,25 @@ fn counter_floors(record: &RunRecord, events: &[AgentEvent]) -> FlooredRunCounte
                 cost_floor = cost_floor.max(*total_cost_micros);
                 let floor = receipt_role_spend.entry(role.clone()).or_default();
                 *floor = (*floor).max(*role_total_cost_micros);
+            }
+            AgentEventKind::CostExceeded {
+                role,
+                spent_micros,
+                scope,
+                ..
+            } => {
+                if scope == "role" {
+                    if let Some(role) = role {
+                        let floor = receipt_role_spend.entry(role.clone()).or_default();
+                        *floor = (*floor).max(*spent_micros);
+                    }
+                } else {
+                    cost_floor = cost_floor.max(*spent_micros);
+                }
+            }
+            AgentEventKind::BudgetDowngrade { spent_micros, .. }
+            | AgentEventKind::MeterShown { spent_micros, .. } => {
+                cost_floor = cost_floor.max(*spent_micros);
             }
             AgentEventKind::RunFinished {
                 steps,
@@ -5322,6 +5350,11 @@ pub struct FlooredRunHonesty {
     /// states, for the cost label beside the floored
     /// honesty fields.
     pub model_calls: u64,
+    /// The highest prompt/completion byte totals a
+    /// MeterShown snapshot states (ADR-562), for the
+    /// digest totals beside the floored usage map.
+    pub meter_prompt_bytes: u64,
+    pub meter_completion_bytes: u64,
     pub usage_by_role: Option<BTreeMap<String, RolePromptUsage>>,
     pub cost_by_role: BTreeMap<String, u64>,
     pub unreceipted_calls: u64,
@@ -5343,6 +5376,9 @@ fn honesty_floors(
         .unwrap_or(0);
     let mut slice_receipts: Vec<SliceReceipt> = Vec::new();
     let mut receipt_role_spend: BTreeMap<String, u64> = BTreeMap::new();
+    let mut meter_calls: u64 = 0;
+    let mut meter_prompt_bytes: u64 = 0;
+    let mut meter_completion_bytes: u64 = 0;
     let mut log_accumulator = SliceAccumulator::new();
     for event in events {
         log_accumulator.observe(&event.kind);
@@ -5358,6 +5394,28 @@ fn honesty_floors(
                 let floor = receipt_role_spend.entry(role.clone()).or_default();
                 *floor = (*floor).max(*role_total_cost_micros);
             }
+            // ADR-562: a role-scope trip stamps that
+            // role cumulative spend, and a meter
+            // snapshot stamps the seeded usage totals.
+            AgentEventKind::CostExceeded {
+                role: Some(role),
+                spent_micros,
+                scope,
+                ..
+            } if scope == "role" => {
+                let floor = receipt_role_spend.entry(role.clone()).or_default();
+                *floor = (*floor).max(*spent_micros);
+            }
+            AgentEventKind::MeterShown {
+                calls,
+                prompt_bytes,
+                completion_bytes,
+                ..
+            } => {
+                meter_calls = meter_calls.max(*calls);
+                meter_prompt_bytes = meter_prompt_bytes.max(*prompt_bytes);
+                meter_completion_bytes = meter_completion_bytes.max(*completion_bytes);
+            }
             _ => {}
         }
     }
@@ -5368,7 +5426,10 @@ fn honesty_floors(
     }
     cost_by_role.retain(|role, spent| *spent > 0 || record.cost_by_role.contains_key(role));
     let receipt_agg = ReceiptAggregate::from_receipts(&slice_receipts);
-    let model_calls = log_calls.max(usage_calls).max(receipt_agg.calls);
+    let model_calls = log_calls
+        .max(usage_calls)
+        .max(receipt_agg.calls)
+        .max(meter_calls);
     let unreceipted_calls = if slice_receipts.is_empty() {
         0
     } else {
@@ -5473,6 +5534,8 @@ fn honesty_floors(
         measured_cost_micros,
         unknown_cost_calls,
         model_calls,
+        meter_prompt_bytes,
+        meter_completion_bytes,
         usage_by_role,
         cost_by_role,
         unreceipted_calls,
@@ -6144,9 +6207,22 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         completion_reviews,
         budget_downgrades,
         budget_downgrade_detail,
-        model_calls: usage_total.as_ref().map(|t| t.calls),
-        prompt_bytes: usage_total.as_ref().map(|t| t.prompt_bytes()),
-        completion_bytes: usage_total.as_ref().map(|t| t.completion_bytes),
+        // ADR-562: the digest totals floor at the
+        // meter snapshot figures beside the usage map,
+        // and a meter stating calls beside no usage
+        // map states the calls, never unknown.
+        model_calls: usage_total
+            .as_ref()
+            .map(|t| t.calls.max(honesty.model_calls))
+            .or((honesty.model_calls > 0).then_some(honesty.model_calls)),
+        prompt_bytes: usage_total
+            .as_ref()
+            .map(|t| t.prompt_bytes().max(honesty.meter_prompt_bytes))
+            .or((honesty.meter_prompt_bytes > 0).then_some(honesty.meter_prompt_bytes)),
+        completion_bytes: usage_total
+            .as_ref()
+            .map(|t| t.completion_bytes.max(honesty.meter_completion_bytes))
+            .or((honesty.meter_completion_bytes > 0).then_some(honesty.meter_completion_bytes)),
         usage_by_role,
         slice_receipts,
         cost_state,
@@ -9359,6 +9435,395 @@ mod tests {
         assert!(
             lagging.is_empty(),
             "summary cost lagging the disjoint role sum: {lagging:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summary_cost_and_calls_must_not_lag_control_and_meter_events() {
+        // ADR-562: the stated-spend twin of ADR-561.
+        // The digest, status, and list floor cost at
+        // the record, Completion totals, terminal
+        // statements, and the disjoint role sum, but
+        // the control and meter events stating the
+        // same cumulative spend floored nothing: a log
+        // stating a run cost-cap trip at 900, a budget
+        // downgrade at 800, or a meter line shown at
+        // 900 beside a record stating 100 certified
+        // cost 100 beside its own counted trip,
+        // downgrade, or meter line, a role cost-cap
+        // trip at 900 certified that role at the
+        // record spend, and a meter snapshot stating
+        // five calls certified one model call. Every
+        // figure is cumulative by writer construction:
+        // check_caps stamps the planner run total for
+        // scope run and the role spend for scope role,
+        // maybe_budget_downgrade stamps the run total,
+        // and the meter snapshot stamps the run total
+        // beside the seeded usage totals, the planner
+        // seeding total, role spend, and usage from
+        // the base record on resume, so each stated
+        // figure floors what happened. The floor
+        // raises, never lowers: an honest trip at the
+        // recorded spend and a record ahead of its log
+        // read exactly as before, a measured sum raised
+        // past the record stated measured field with
+        // no unpriced count stated reads partial, and
+        // the meter elapsed and cap figures floor
+        // nothing, elapsed being this segment wall
+        // clock and the cap a configuration, not spend.
+        let root = temp_root("summary-control-floor");
+        let exceeded = |run_id: &str, scope: &str, spent: u64| {
+            AgentEvent::new(
+                run_id,
+                1,
+                11,
+                AgentEventKind::CostExceeded {
+                    role: Some("code".to_string()),
+                    spent_micros: spent,
+                    cap_micros: spent,
+                    scope: scope.to_string(),
+                },
+            )
+        };
+        let meter = |run_id: &str, calls: u64, spent: u64| {
+            AgentEvent::new(
+                run_id,
+                1,
+                12,
+                AgentEventKind::MeterShown {
+                    surface: "boss_replan".to_string(),
+                    calls,
+                    prompt_bytes: calls * 1_000,
+                    completion_bytes: calls * 50,
+                    elapsed_ms: 500,
+                    spent_micros: spent,
+                    cost_cap_micros: 1_000,
+                    deadline_remaining_ms: None,
+                },
+            )
+        };
+        let receipt = |run_id: &str, calls: u64, measured: u64| {
+            AgentEvent::new(
+                run_id,
+                1,
+                13,
+                AgentEventKind::SliceReceipt {
+                    receipt: SliceReceipt {
+                        step: 1,
+                        action: "patch src/a.rs".to_string(),
+                        outcome: "unverified".to_string(),
+                        models: vec!["coder:free".to_string()],
+                        calls,
+                        failed_calls: 0,
+                        prompt_bytes: calls * 1_000,
+                        completion_bytes: calls * 50,
+                        boss_calls: 0,
+                        boss_prompt_bytes: 0,
+                        boss_completion_bytes: 0,
+                        coder_calls: calls,
+                        coder_prompt_bytes: calls * 1_000,
+                        coder_completion_bytes: calls * 50,
+                        latency_ms_total: calls * 300,
+                        latency_ms_max: 300,
+                        patches: 0,
+                        gate_command: None,
+                        gate_passed: None,
+                        gate_tree: None,
+                        cost_state: CostState::Measured,
+                        measured_cost_micros: Some(measured),
+                        priced_calls: calls,
+                        unknown_cost_calls: 0,
+                        quota_signals: Vec::new(),
+                        detail: String::new(),
+                    },
+                },
+            )
+        };
+        let usage = |roles: &[(&str, u64)]| {
+            Some(
+                roles
+                    .iter()
+                    .map(|(role, calls)| {
+                        (
+                            role.to_string(),
+                            RolePromptUsage {
+                                calls: *calls,
+                                system_bytes: calls * 100,
+                                user_bytes: calls * 900,
+                                completion_bytes: calls * 50,
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect::<BTreeMap<String, RolePromptUsage>>(),
+            )
+        };
+        let seed = |run_id: &str,
+                    fields: (CostState, Option<u64>, Option<u64>, u64),
+                    cost_by_role: &[(&str, u64)],
+                    usage_by_role: Option<BTreeMap<String, RolePromptUsage>>,
+                    events: Vec<AgentEvent>| {
+            let mut record = RunRecord::new(run_id, "task", "code");
+            record.status = RunStatus::Ok;
+            record.finished_at_ms = Some(record.started_at_ms);
+            record.cost_state = fields.0;
+            record.measured_cost_micros = fields.1;
+            record.unknown_cost_calls = fields.2;
+            record.cost_micros = fields.3;
+            record.cost_by_role = cost_by_role
+                .iter()
+                .map(|(role, spent)| (role.to_string(), *spent))
+                .collect();
+            record.usage_by_role = usage_by_role;
+            save_record(&root, &record).unwrap();
+            std::fs::create_dir_all(runs_dir(&root)).unwrap();
+            let lines: Vec<String> = events.iter().map(|event| event.to_json_line()).collect();
+            std::fs::write(
+                events_path(&root, run_id),
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    lines.join("\n") + "\n"
+                },
+            )
+            .unwrap();
+            let summary = summarize_run(&root, run_id).unwrap();
+            let (counters, honesty) = floored_run_state(&root, &record);
+            (summary, counters, honesty)
+        };
+        type ControlShape = (
+            u64,
+            CostState,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+            u64,
+            u64,
+        );
+        let stated = |summary: &RunSummary,
+                      counters: &FlooredRunCounters,
+                      honesty: &FlooredRunHonesty|
+         -> ControlShape {
+            (
+                summary.cost_micros.max(counters.cost_micros),
+                summary.cost_state,
+                summary.measured_cost_micros,
+                summary.unknown_cost_calls,
+                summary.model_calls,
+                summary.prompt_bytes,
+                summary.completion_bytes,
+                summary.unreceipted_calls,
+                honesty.cost_by_role.values().sum(),
+            )
+        };
+        let mut shapes: Vec<(ControlShape, ControlShape)> = Vec::new();
+        // Run cost-cap trip ahead of the record.
+        let (summary, counters, honesty) = seed(
+            "run-control-exceeded",
+            (CostState::Measured, Some(100), Some(0), 100),
+            &[("code", 100)],
+            usage(&[("code", 1)]),
+            vec![exceeded("run-control-exceeded", "run", 900)],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (
+                900,
+                CostState::Measured,
+                Some(900),
+                Some(0),
+                Some(1),
+                Some(1_000),
+                Some(50),
+                0,
+                100,
+            ),
+        ));
+        // Budget downgrade ahead of the record: its
+        // spent figure is the run total, not the role.
+        let (summary, counters, honesty) = seed(
+            "run-control-downgrade",
+            (CostState::Measured, Some(100), Some(0), 100),
+            &[("code", 100)],
+            usage(&[("code", 1)]),
+            vec![AgentEvent::new(
+                "run-control-downgrade",
+                1,
+                11,
+                AgentEventKind::BudgetDowngrade {
+                    role: "code".to_string(),
+                    from_model: "coder:paid".to_string(),
+                    to_model: "coder:free".to_string(),
+                    spent_micros: 800,
+                    cap_micros: 1_000,
+                    basis: "pricing".to_string(),
+                },
+            )],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (
+                800,
+                CostState::Measured,
+                Some(800),
+                Some(0),
+                Some(1),
+                Some(1_000),
+                Some(50),
+                0,
+                100,
+            ),
+        ));
+        // Meter snapshot ahead of the record: spend,
+        // calls, and bytes floor together.
+        let (summary, counters, honesty) = seed(
+            "run-control-meter",
+            (CostState::Measured, Some(100), Some(0), 100),
+            &[("code", 100)],
+            usage(&[("code", 1)]),
+            vec![meter("run-control-meter", 5, 900)],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (
+                900,
+                CostState::Measured,
+                Some(900),
+                Some(0),
+                Some(5),
+                Some(5_000),
+                Some(250),
+                0,
+                100,
+            ),
+        ));
+        // Role cost-cap trip ahead of the record: the
+        // role floors, and the disjoint sum with it.
+        let (summary, counters, honesty) = seed(
+            "run-control-role",
+            (CostState::Measured, Some(100), Some(0), 100),
+            &[("boss", 100)],
+            usage(&[("boss", 1)]),
+            vec![exceeded("run-control-role", "role", 900)],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (
+                1_000,
+                CostState::Measured,
+                Some(1_000),
+                Some(0),
+                Some(1),
+                Some(1_000),
+                Some(50),
+                0,
+                1_000,
+            ),
+        ));
+        // Meter calls beside receipts covering fewer:
+        // the unreceipted count floors with the calls.
+        let (summary, counters, honesty) = seed(
+            "run-control-unreceipted",
+            (CostState::Measured, Some(200), Some(0), 200),
+            &[("code", 200)],
+            usage(&[("code", 2)]),
+            vec![
+                receipt("run-control-unreceipted", 2, 200),
+                meter("run-control-unreceipted", 5, 200),
+            ],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (
+                200,
+                CostState::Measured,
+                Some(200),
+                Some(0),
+                Some(5),
+                Some(5_000),
+                Some(250),
+                3,
+                200,
+            ),
+        ));
+        // No unpriced count stated: the raised measured
+        // sum reads partial, never measured.
+        let (summary, counters, honesty) = seed(
+            "run-control-partial",
+            (CostState::Partial, Some(100), None, 100),
+            &[("code", 100)],
+            usage(&[("code", 1)]),
+            vec![exceeded("run-control-partial", "run", 900)],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (
+                900,
+                CostState::Partial,
+                Some(900),
+                None,
+                Some(1),
+                Some(1_000),
+                Some(50),
+                0,
+                100,
+            ),
+        ));
+        // Survivors bind as before: an honest trip at
+        // the recorded spend, and a record ahead of
+        // its meter line.
+        let (summary, counters, honesty) = seed(
+            "run-control-honest",
+            (CostState::Measured, Some(100), Some(0), 100),
+            &[("code", 100)],
+            usage(&[("code", 1)]),
+            vec![exceeded("run-control-honest", "run", 100)],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (
+                100,
+                CostState::Measured,
+                Some(100),
+                Some(0),
+                Some(1),
+                Some(1_000),
+                Some(50),
+                0,
+                100,
+            ),
+        ));
+        let (summary, counters, honesty) = seed(
+            "run-control-ahead",
+            (CostState::Measured, Some(900), Some(0), 900),
+            &[("code", 900)],
+            usage(&[("code", 1)]),
+            vec![meter("run-control-ahead", 1, 100)],
+        );
+        shapes.push((
+            stated(&summary, &counters, &honesty),
+            (
+                900,
+                CostState::Measured,
+                Some(900),
+                Some(0),
+                Some(1),
+                Some(1_000),
+                Some(50),
+                0,
+                900,
+            ),
+        ));
+        let lagging: Vec<_> = shapes
+            .iter()
+            .filter(|(actual, wanted)| actual != wanted)
+            .collect();
+        assert!(
+            lagging.is_empty(),
+            "summary cost and calls lagging control and meter events: {lagging:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
