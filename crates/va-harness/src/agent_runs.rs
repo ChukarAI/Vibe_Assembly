@@ -3746,6 +3746,11 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
     match &event.kind {
         AgentEventKind::RunFinished {
             status,
+            steps,
+            patches,
+            verifications,
+            cost_micros,
+            duration_ms,
             files_touched,
             error,
             error_kind,
@@ -3754,7 +3759,7 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
             failure_category,
             next_action,
             next_action_detail,
-            ..
+            summary,
         } => {
             let ending = match status.as_str() {
                 "ok" => error.is_none() && error_kind.is_none() && failure_category.is_none(),
@@ -3883,9 +3888,60 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                     _ => matches!(next_action, NextAction::Inspect),
                 }
             };
+            // ADR-581: the terminal event states a
+            // summary its writer embedded, the digest
+            // ADR-579 named beside the next action.
+            // Attribution judged the digest's run id,
+            // never the digest beside the ending: a
+            // crafted log stating an error ending
+            // beside an ok digest told to resume, or
+            // counters and files smaller than the
+            // terminal statement beside them, read
+            // clean and the replay certified two
+            // endings at once. Finalize builds the
+            // digest from the record it just stamped
+            // from the same result the event states
+            // and copies the next action and detail
+            // out of that digest (ADR-072), so status,
+            // error, kind, action, and detail agree
+            // exactly; the digest counters and files
+            // floor at the event's, since the log may
+            // state more than the record but never
+            // less (ADR-555); and a stated stop,
+            // budget, or category is the digest's own.
+            // An absent digest, the other stop reason
+            // beside a derived digest stop, an
+            // unstated category beside the coarse
+            // digest label, and a zero digest duration
+            // (the pre-field shape) bind as before;
+            // the headline, lines, and open items
+            // state wording no boundary re-derives.
+            let summary_binds = summary.as_ref().is_none_or(|summary| {
+                summary.status == *status
+                    && summary.error == *error
+                    && summary.error_kind == *error_kind
+                    && summary.next_action == *next_action
+                    && summary.next_action_detail == *next_action_detail
+                    && summary.steps >= *steps
+                    && summary.patches >= *patches
+                    && summary.verifications >= *verifications
+                    && summary.cost_micros >= *cost_micros
+                    && (summary.duration_ms == 0 || summary.duration_ms >= *duration_ms)
+                    && files_touched.iter().all(|file| {
+                        summary.files_touched.iter().any(|kept| {
+                            crate::normalize_path_separators(kept)
+                                == crate::normalize_path_separators(file)
+                        })
+                    })
+                    && (*stop_reason == StopReason::Other || summary.stop_reason == *stop_reason)
+                    && (*stop_reason == StopReason::Other || summary.budget_kind == *budget_kind)
+                    && (failure_category.is_none() || summary.failure_category == *failure_category)
+                    && (!summary.resumable || status.as_str() == "error")
+            });
             ending
                 && kind_binds
                 && action_binds
+                && summary_binds
                 && budget_kind.is_some() == matches!(stop_reason, StopReason::BudgetExhausted)
                 && files_touched.iter().all(|file| !file.trim().is_empty())
                 && files_touched
@@ -13365,6 +13421,232 @@ mod tests {
         append_event(&root, "run-resume-shape", &stated[6]);
         let (events, skipped) = read_events(&root, "run-resume-shape").unwrap();
         assert_eq!(events.len(), stated.len() + 1);
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_terminal_event_must_state_a_summary_its_writer_embedded() {
+        // ADR-581: the terminal event states a summary
+        // its writer embedded, as it states a next
+        // action its ending derived (ADR-579). The
+        // boundary judged the ending, its kind, and
+        // its next action, and attribution judged the
+        // digest's run id, but never the digest beside
+        // the ending: a crafted log stating an error
+        // ending beside an ok digest told to resume,
+        // or counters and files smaller than the
+        // terminal statement beside them, read clean
+        // and the replay certified two endings at
+        // once. Finalize builds the digest from the
+        // record it just stamped from the same result
+        // the event states, and copies the next action
+        // and detail out of that digest, so status,
+        // error, kind, action, and detail agree
+        // exactly, the digest counters and files floor
+        // at the event's (the log may state more,
+        // never less), and a stated stop, budget, or
+        // category is the digest's own. An absent
+        // digest, an unstated category beside the
+        // coarse digest label, and a zero digest
+        // duration (the pre-field shape) bind as
+        // before; the headline, lines, and open items
+        // state wording no boundary re-derives.
+        let root = temp_root("event-terminal-summary");
+        let mut record = RunRecord::new("run-end-summary", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.steps = 1;
+        record.patches = 1;
+        record.verifications = 1;
+        record.cost_micros = 100;
+        record.duration_ms = 50;
+        record.files_touched = vec!["src/lib.rs".to_string()];
+        record.error = Some("ended".to_string());
+        record.error_kind = Some("error".to_string());
+        record.stop_reason = Some(StopReason::Other);
+        record.failure_category = Some(FailureCategory::Unclassified);
+        record.finished_at_ms = Some(record.started_at_ms);
+        save_record(&root, &record).unwrap();
+        let base = summarize_run(&root, "run-end-summary").unwrap();
+        assert_eq!(base.status, "error");
+        assert_eq!(base.next_action, NextAction::Inspect);
+        let detail = base.next_action_detail.clone();
+        assert!(!detail.is_empty());
+        let finished = |status: &str,
+                        stop_reason: StopReason,
+                        budget_kind: Option<BudgetKind>,
+                        failure_category: Option<FailureCategory>,
+                        next_action: NextAction,
+                        detail: &str,
+                        summary: Option<RunSummary>| {
+            AgentEvent::new(
+                "run-end-summary",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: status.to_string(),
+                    steps: 1,
+                    patches: 1,
+                    verifications: 1,
+                    cost_micros: 100,
+                    duration_ms: 50,
+                    files_touched: vec!["src/lib.rs".to_string()],
+                    error: (status != "ok").then(|| "ended".to_string()),
+                    error_kind: (status != "ok").then(|| "error".to_string()),
+                    stop_reason,
+                    budget_kind,
+                    failure_category,
+                    next_action,
+                    next_action_detail: detail.to_string(),
+                    summary: summary.map(Box::new),
+                },
+            )
+        };
+        let error_event = |summary: Option<RunSummary>| {
+            finished(
+                "error",
+                StopReason::Other,
+                None,
+                Some(FailureCategory::Unclassified),
+                NextAction::Inspect,
+                &detail,
+                summary,
+            )
+        };
+        let mut floored = base.clone();
+        floored.steps = 2;
+        floored.patches = 2;
+        floored.verifications = 2;
+        floored.cost_micros = 200;
+        floored.duration_ms = 60;
+        floored.files_touched.push("src/main.rs".to_string());
+        let mut old = base.clone();
+        old.next_action_detail = String::new();
+        let mut no_duration = base.clone();
+        no_duration.duration_ms = 0;
+        let mut ok_summary = base.clone();
+        ok_summary.status = "ok".to_string();
+        ok_summary.error = None;
+        ok_summary.error_kind = None;
+        ok_summary.stop_reason = StopReason::Complete;
+        ok_summary.failure_category = None;
+        ok_summary.next_action = NextAction::NoneComplete;
+        ok_summary.next_action_detail = "run complete".to_string();
+        let stated = [
+            error_event(Some(base.clone())),
+            error_event(Some(floored)),
+            error_event(None),
+            finished(
+                "error",
+                StopReason::Other,
+                None,
+                None,
+                NextAction::Inspect,
+                "",
+                Some(old),
+            ),
+            error_event(Some(no_duration)),
+            finished(
+                "ok",
+                StopReason::Complete,
+                None,
+                None,
+                NextAction::NoneComplete,
+                "run complete",
+                Some(ok_summary.clone()),
+            ),
+        ];
+        let mutated = |change: &dyn Fn(&mut RunSummary)| {
+            let mut summary = base.clone();
+            change(&mut summary);
+            error_event(Some(summary))
+        };
+        let mut scope_summary = base.clone();
+        scope_summary.error_kind = Some("scope_denied".to_string());
+        scope_summary.failure_category = Some(FailureCategory::Scope);
+        let mut scope_event = finished(
+            "error",
+            StopReason::ScopeDenied,
+            None,
+            Some(FailureCategory::Scope),
+            NextAction::Inspect,
+            &detail,
+            Some(scope_summary),
+        );
+        if let AgentEventKind::RunFinished { error_kind, .. } = &mut scope_event.kind {
+            *error_kind = Some("scope_denied".to_string());
+        }
+        let mut budget_summary = base.clone();
+        budget_summary.error_kind = Some("cost_cap_exceeded".to_string());
+        budget_summary.stop_reason = StopReason::BudgetExhausted;
+        budget_summary.failure_category = Some(FailureCategory::Budget);
+        budget_summary.next_action = NextAction::RaiseBudgetThenResume;
+        budget_summary.next_action_detail = "raise the cost cap".to_string();
+        let mut budget_event = finished(
+            "error",
+            StopReason::BudgetExhausted,
+            Some(BudgetKind::Cost),
+            Some(FailureCategory::Budget),
+            NextAction::RaiseBudgetThenResume,
+            "raise the cost cap",
+            Some(budget_summary),
+        );
+        if let AgentEventKind::RunFinished { error_kind, .. } = &mut budget_event.kind {
+            *error_kind = Some("cost_cap_exceeded".to_string());
+        }
+        let mut resumable_ok = ok_summary;
+        resumable_ok.resumable = true;
+        let impossible = [
+            mutated(&|summary| summary.status = "ok".to_string()),
+            mutated(&|summary| summary.error = None),
+            mutated(&|summary| summary.error_kind = Some("scope_denied".to_string())),
+            mutated(&|summary| summary.next_action = NextAction::Resume),
+            mutated(&|summary| summary.next_action_detail = "resume it".to_string()),
+            mutated(&|summary| summary.steps = 0),
+            mutated(&|summary| summary.patches = 0),
+            mutated(&|summary| summary.verifications = 0),
+            mutated(&|summary| summary.cost_micros = 50),
+            mutated(&|summary| summary.duration_ms = 25),
+            mutated(&|summary| summary.files_touched.clear()),
+            scope_event,
+            budget_event,
+            mutated(&|summary| summary.failure_category = Some(FailureCategory::Transport)),
+            finished(
+                "ok",
+                StopReason::Complete,
+                None,
+                None,
+                NextAction::NoneComplete,
+                "run complete",
+                Some(resumable_ok),
+            ),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-end-summary"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-end-summary").unwrap();
+        assert_eq!(
+            events.len(),
+            stated.len(),
+            "only the embedded summaries bind"
+        );
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the foreign summaries skip and count"
+        );
+        append_event(&root, "run-end-summary", &impossible[0]);
+        append_event(&root, "run-end-summary", &impossible[3]);
+        let (events, skipped) = read_events(&root, "run-end-summary").unwrap();
+        assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
     }
