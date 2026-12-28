@@ -3425,7 +3425,81 @@ fn event_gate_decision_coherent(event: &AgentEvent) -> bool {
             selected,
             total,
             reason,
-        } => selected <= total && !reason.trim().is_empty(),
+        } => {
+            // ADR-585: the selection states the
+            // decision its writer made, beside the
+            // baseline ADR-576 judges. The one
+            // writer (test_selection_decision over
+            // select_tests) stamps exactly the
+            // decision it took: the always-full
+            // opt-out, the forced-full carry, no
+            // repository map, and a test command
+            // with no name filter each select
+            // nothing of no stated total; an
+            // uncertain selection selects nothing
+            // under one of the four reasons
+            // select_tests stamps (no tests known
+            // only beside no total, the ambiguous
+            // and unconnected reasons only beside
+            // a stated total, a config/build
+            // change beside either, since that
+            // check runs first); the whole suite
+            // selects every known test; and a
+            // graph-connected selection is a proper
+            // subset for a stated number of
+            // changed files. A crafted log stating
+            // five selected under the opt-out, an
+            // uncertain selection that selected, a
+            // whole suite that is a proper subset,
+            // or a graph-connected selection of
+            // nothing read clean, and the digest
+            // certified a gate decision no writer
+            // made. The changed-file count and the
+            // test command state facts no boundary
+            // here re-derives beyond their shape.
+            if selected > total {
+                return false;
+            }
+            let zero_of_none = *selected == 0 && *total == 0;
+            match reason.as_str() {
+                "always_full opt-out; full suite alone"
+                | "selected pass failed; full suite carries the gate"
+                | "no repository map; full suite alone" => zero_of_none,
+                "uncertain: no tests known to the graph; full suite alone" => zero_of_none,
+                "uncertain: config/build file changed; full suite alone" => *selected == 0,
+                "uncertain: only ambiguous links from tests to changed symbols; \
+                 full suite alone"
+                | "uncertain: no graph-connected tests found; full suite alone" => {
+                    *selected == 0 && *total > 0
+                }
+                "selection is the whole suite; full run stands" => *total > 0 && selected == total,
+                _ => {
+                    if let Some(command) = reason.strip_prefix("test command `").and_then(|rest| {
+                        rest.strip_suffix("` has no name filter; full suite alone")
+                    }) {
+                        return zero_of_none
+                            && !command.trim().is_empty()
+                            && command.trim() == command
+                            && !command.contains('`')
+                            && command != "cargo test";
+                    }
+                    let Some(changed) =
+                        reason.strip_prefix("graph-connected to ").and_then(|rest| {
+                            rest.strip_suffix(
+                                " changed file(s); full suite still runs before review",
+                            )
+                        })
+                    else {
+                        return false;
+                    };
+                    *selected > 0
+                        && selected < total
+                        && changed
+                            .parse::<usize>()
+                            .is_ok_and(|count| count > 0 && count.to_string() == changed)
+                }
+            }
+        }
         AgentEventKind::Verification {
             command,
             passed,
@@ -12940,7 +13014,14 @@ mod tests {
                 "1 baseline failing test(s) no longer failing (fixed, removed, or renamed): t",
             ),
             selection(0, 0, "always_full opt-out; full suite alone"),
-            selection(3, 10, "graph-connected to 1 changed file(s)"),
+            // ADR-585: the writer stamps the full
+            // graph-connected reason; the truncated
+            // survivor was restated to that shape.
+            selection(
+                3,
+                10,
+                "graph-connected to 1 changed file(s); full suite still runs before review",
+            ),
             selection(10, 10, "selection is the whole suite; full run stands"),
             verification(true, vec!["t"]),
             verification(false, vec![]),
@@ -12963,6 +13044,170 @@ mod tests {
         append_event(&root, "run-gate", &selection(5, 3, "five of three"));
         let (events, skipped) = read_events(&root, "run-gate").unwrap();
         assert_eq!(events.len(), 13);
+        assert_eq!(skipped, 16);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_selection_event_must_state_a_decision_its_writer_made() {
+        // ADR-585: the selection twin of the gate
+        // decision shape (ADR-540 judged a selection
+        // as a subset under a stated reason, and
+        // ADR-576 the baseline beside it), but the
+        // reason beside the counts was judged
+        // nowhere, so a crafted log stating five
+        // selected tests under the always-full
+        // opt-out, an uncertain selection that
+        // selected, a whole suite that is a proper
+        // subset, and a graph-connected selection
+        // of nothing read clean, and the digest
+        // certified a gate decision no writer made.
+        // The one writer stamps exactly the decision
+        // it took: the opt-out, forced-full, no-map,
+        // and no-name-filter shapes select nothing
+        // of no stated total, an uncertain shape
+        // selects nothing under one of the four
+        // reasons select_tests stamps, the whole
+        // suite selects every known test, and a
+        // graph-connected shape selects a proper
+        // subset for a stated number of changed
+        // files.
+        let root = temp_root("event-test-selection");
+        let selection = |selected: usize, total: usize, reason: &str| {
+            AgentEvent::new(
+                "run-test-selection",
+                1,
+                10,
+                AgentEventKind::TestSelection {
+                    selected,
+                    total,
+                    reason: reason.to_string(),
+                },
+            )
+        };
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = [
+            // Impossible shapes first.
+            selection(5, 10, "always_full opt-out; full suite alone"),
+            selection(0, 10, "always_full opt-out; full suite alone"),
+            selection(1, 0, "selected pass failed; full suite carries the gate"),
+            selection(
+                2,
+                10,
+                "uncertain: no graph-connected tests found; full suite alone",
+            ),
+            selection(
+                0,
+                10,
+                "uncertain: no tests known to the graph; full suite alone",
+            ),
+            selection(
+                0,
+                0,
+                "uncertain: only ambiguous links from tests to changed symbols; \
+                 full suite alone",
+            ),
+            selection(0, 10, "uncertain: banana; full suite alone"),
+            selection(3, 10, "selection is the whole suite; full run stands"),
+            selection(0, 0, "selection is the whole suite; full run stands"),
+            selection(
+                0,
+                10,
+                "graph-connected to 1 changed file(s); full suite still runs before review",
+            ),
+            selection(
+                10,
+                10,
+                "graph-connected to 1 changed file(s); full suite still runs before review",
+            ),
+            selection(
+                3,
+                10,
+                "graph-connected to 0 changed file(s); full suite still runs before review",
+            ),
+            selection(3, 10, "graph-connected to 1 changed file(s)"),
+            selection(
+                0,
+                0,
+                "test command `cargo test` has no name filter; full suite alone",
+            ),
+            selection(
+                2,
+                10,
+                "test command `pytest` has no name filter; full suite alone",
+            ),
+            selection(0, 0, "banana"),
+            // Stated shapes: every decision the
+            // writer stamps.
+            selection(0, 0, "always_full opt-out; full suite alone"),
+            selection(0, 0, "selected pass failed; full suite carries the gate"),
+            selection(0, 0, "no repository map; full suite alone"),
+            selection(
+                0,
+                0,
+                "test command `pytest -q` has no name filter; full suite alone",
+            ),
+            selection(
+                0,
+                0,
+                "uncertain: no tests known to the graph; full suite alone",
+            ),
+            selection(
+                0,
+                10,
+                "uncertain: config/build file changed; full suite alone",
+            ),
+            selection(
+                0,
+                0,
+                "uncertain: config/build file changed; full suite alone",
+            ),
+            selection(
+                0,
+                10,
+                "uncertain: only ambiguous links from tests to changed symbols; \
+                 full suite alone",
+            ),
+            selection(
+                0,
+                10,
+                "uncertain: no graph-connected tests found; full suite alone",
+            ),
+            selection(10, 10, "selection is the whole suite; full run stands"),
+            selection(
+                3,
+                10,
+                "graph-connected to 2 changed file(s); full suite still runs before review",
+            ),
+            selection(
+                1,
+                2,
+                "graph-connected to 1 changed file(s); full suite still runs before review",
+            ),
+        ]
+        .iter()
+        .map(|event| event.to_json_line())
+        .collect();
+        std::fs::write(
+            events_path(&root, "run-test-selection"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-test-selection").unwrap();
+        assert_eq!(events.len(), 12, "only the stated decisions bind");
+        assert_eq!(skipped, 16, "the impossible decisions skip and count");
+        append_event(
+            &root,
+            "run-test-selection",
+            &selection(5, 10, "always_full opt-out; full suite alone"),
+        );
+        append_event(
+            &root,
+            "run-test-selection",
+            &selection(3, 10, "selection is the whole suite; full run stands"),
+        );
+        let (events, skipped) = read_events(&root, "run-test-selection").unwrap();
+        assert_eq!(events.len(), 12);
         assert_eq!(skipped, 16);
         let _ = std::fs::remove_dir_all(&root);
     }
