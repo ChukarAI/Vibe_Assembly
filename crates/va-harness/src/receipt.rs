@@ -509,6 +509,46 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
     if receipt.outcome == "write_failed" && receipt.patches > 0 {
         return Err(refuse("states `write_failed` beside a landed patch"));
     }
+    // ADR-586: the receipt states the patch its
+    // slice landed, beside the wire attempts
+    // ADR-583 judges and the quota signal
+    // ADR-584 judges. The accumulator folds
+    // PatchApplied events, which only
+    // finish_file_write emits, once for the one
+    // write action an engine step takes, and
+    // the sink receipts and resets at that
+    // step's StepFinished or flushes the same
+    // slice at the terminal event, so a slice
+    // lands at most one patch and only a write
+    // or hashline slice lands it: an applied
+    // write and a verified or judge-rejected
+    // hashline landed theirs, a failed or
+    // cancelled write slice may have landed
+    // before it died, an unverified hashline
+    // states either, and every other stated
+    // slice landed none. A crafted receipt
+    // stating two patches in one slice, a patch
+    // inside a done, verify, abort, chat, or
+    // unfinished slice, or a verified hashline
+    // that landed nothing validated clean, and
+    // the receipt certified a write no slice
+    // made.
+    let landed = receipt.outcome == "applied"
+        || (hashline_action && matches!(receipt.outcome.as_str(), "verified" | "judge_rejected"));
+    let may_land = landed
+        || (hashline_action && receipt.outcome == "unverified")
+        || ((write_action || hashline_action)
+            && matches!(receipt.outcome.as_str(), "failed" | "cancelled"));
+    if receipt.patches > 1
+        || (landed && receipt.patches != 1)
+        || (!may_land && receipt.patches != 0)
+    {
+        return Err(refuse(&format!(
+            "states {} patch(es) beside action `{action}` and outcome `{}`; \
+             a stated patch is the one its slice landed",
+            receipt.patches, receipt.outcome
+        )));
+    }
     if receipt
         .gate_command
         .as_deref()
@@ -2073,6 +2113,127 @@ mod tests {
         let mut r = honest();
         r.quota_signals = vec![signal("coder", "rate_limited", "x".repeat(200))];
         bound.push(r);
+        for (index, receipt) in bound.iter().enumerate() {
+            assert!(
+                validate_receipt_shape(receipt).is_ok(),
+                "stated receipt {index} refused: {:?}",
+                validate_receipt_shape(receipt)
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_must_state_a_patch_its_slice_landed() {
+        // ADR-586: the landed-patch twin of the
+        // wire-attempt shape (ADR-583 judged the
+        // calls and ADR-584 the quota signal), but
+        // the patch count beside the action and
+        // outcome was judged only for applied and
+        // write_failed, so a crafted receipt
+        // stating two patches in one slice, a patch
+        // landed inside a done, verify, abort,
+        // chat, or unfinished slice, and a verified
+        // or judge-rejected hashline that landed
+        // nothing validated clean, and the receipt
+        // certified a write no slice made. The
+        // accumulator folds PatchApplied events,
+        // which only finish_file_write emits, once
+        // for the one write action an engine step
+        // takes, and the sink receipts and resets
+        // at that step's StepFinished or flushes
+        // the same slice at the terminal event, so
+        // a slice lands at most one patch, and
+        // only a write or hashline slice lands it:
+        // an applied write and a verified or
+        // judge-rejected hashline landed theirs,
+        // a failed or cancelled write slice may
+        // have landed before it died, and every
+        // other stated slice landed none.
+        fn honest() -> SliceReceipt {
+            SliceReceipt {
+                step: 1,
+                action: "patch a.rs".to_string(),
+                outcome: "applied".to_string(),
+                models: vec!["coder".to_string()],
+                calls: 1,
+                failed_calls: 0,
+                prompt_bytes: 1_000,
+                completion_bytes: 50,
+                boss_calls: 0,
+                boss_prompt_bytes: 0,
+                boss_completion_bytes: 0,
+                coder_calls: 0,
+                coder_prompt_bytes: 0,
+                coder_completion_bytes: 0,
+                latency_ms_total: 900,
+                latency_ms_max: 900,
+                patches: 1,
+                gate_command: None,
+                gate_passed: None,
+                gate_tree: None,
+                cost_state: CostState::Unknown,
+                measured_cost_micros: None,
+                priced_calls: 0,
+                unknown_cost_calls: 1,
+                quota_signals: Vec::new(),
+                detail: String::new(),
+            }
+        }
+        fn stated(action: &str, outcome: &str, patches: u32) -> SliceReceipt {
+            let mut r = honest();
+            r.action = action.to_string();
+            r.outcome = outcome.to_string();
+            r.patches = patches;
+            if outcome == "failed" {
+                r.detail = "boom".to_string();
+            }
+            if action.starts_with("verify ") {
+                r.gate_command = Some("cargo test".to_string());
+                r.gate_passed = Some(outcome == "verified");
+            }
+            r
+        }
+        let hashline = "hashline a.rs 1#AAAA-2#BBBB";
+        let refused = vec![
+            stated("patch a.rs", "applied", 2),
+            stated("patch a.rs", "applied", 7),
+            stated("done", "done_verified", 1),
+            stated("verify `cargo test`", "verified", 1),
+            stated("verify `cargo test`", "gate_failed", 1),
+            stated("abort: no", "aborted", 1),
+            stated("chat", "completed", 1),
+            stated("patch a.rs", "completed", 1),
+            stated("unfinished", "failed", 1),
+            stated(hashline, "verified", 0),
+            stated(hashline, "judge_rejected", 0),
+            stated("done", "judge_rejected", 1),
+            stated(hashline, "unverified", 2),
+        ];
+        for (index, receipt) in refused.iter().enumerate() {
+            assert!(
+                validate_receipt_shape(receipt).is_err(),
+                "seeded receipt {index} validated clean: {receipt:?}"
+            );
+        }
+        // Stated histories bind: the one landed
+        // patch each write slice can state, a
+        // failed or cancelled write slice that
+        // landed or died first, and the slices
+        // that land nothing.
+        let bound = vec![
+            stated("patch a.rs", "applied", 1),
+            stated("rewrite a.rs", "applied", 1),
+            stated(hashline, "verified", 1),
+            stated(hashline, "judge_rejected", 1),
+            stated(hashline, "unverified", 1),
+            stated(hashline, "unverified", 0),
+            stated("patch a.rs", "failed", 1),
+            stated("patch a.rs", "failed", 0),
+            stated("patch a.rs", "cancelled", 1),
+            stated("done", "done_verified", 0),
+            stated("verify `cargo test`", "verified", 0),
+            stated("chat", "completed", 0),
+        ];
         for (index, receipt) in bound.iter().enumerate() {
             assert!(
                 validate_receipt_shape(receipt).is_ok(),
