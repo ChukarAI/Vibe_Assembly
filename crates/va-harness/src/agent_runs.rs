@@ -36,8 +36,8 @@ use crate::envelope::has_duplicate_keys;
 use crate::failure::FailureCategory;
 use crate::live_planner::RolePromptUsage;
 use crate::receipt::{
-    same_model_as_boss, CostState, QuotaSignal, ReceiptAggregate, SavingsEstimate,
-    SliceAccumulator, SliceReceipt,
+    gate_tree_hash_shaped, same_model_as_boss, CostState, QuotaSignal, ReceiptAggregate,
+    SavingsEstimate, SliceAccumulator, SliceReceipt,
 };
 use crate::session::Session;
 
@@ -3904,7 +3904,7 @@ fn event_step_coherent(event: &AgentEvent) -> bool {
                 .is_none_or(|command| !command.trim().is_empty())
                 && gate_tree
                     .as_ref()
-                    .is_none_or(|tree| !tree.trim().is_empty())
+                    .is_none_or(|tree| gate_tree_hash_shaped(tree))
                 && (gate_command.is_none() || gate_tree.is_some());
             if !judge_stated || !gate_stated {
                 return false;
@@ -13453,7 +13453,7 @@ mod tests {
             finished("done", false, None, None, None),
             finished("done", false, Some(" "), None, None),
             finished("done", true, None, Some("cargo test"), None),
-            finished("done", true, None, Some(" "), Some("treehash")),
+            finished("done", true, None, Some(" "), Some("0123456789abcdef0123456789abcdef01234567")),
             finished("done", true, None, None, Some(" ")),
             finished("abort: missing context", true, None, None, None),
             finished(
@@ -13463,7 +13463,7 @@ mod tests {
                 None,
                 None,
             ),
-            finished("abort: missing context", false, None, None, Some("treehash")),
+            finished("abort: missing context", false, None, None, Some("0123456789abcdef0123456789abcdef01234567")),
             finished(
                 "patch src/a.rs",
                 true,
@@ -13477,21 +13477,21 @@ mod tests {
                 true,
                 None,
                 Some("cargo test"),
-                Some("treehash"),
+                Some("0123456789abcdef0123456789abcdef01234567"),
             ),
             finished(
                 "verify `cargo test`",
                 false,
                 None,
                 Some("cargo test"),
-                Some("treehash"),
+                Some("0123456789abcdef0123456789abcdef01234567"),
             ),
             finished(
                 "verify `cargo test`",
                 true,
                 None,
                 Some("cargo check"),
-                Some("treehash"),
+                Some("0123456789abcdef0123456789abcdef01234567"),
             ),
             finished("verify `cargo test`", true, None, Some("cargo test"), None),
             finished(
@@ -13533,9 +13533,9 @@ mod tests {
                 true,
                 None,
                 Some("cargo test"),
-                Some("treehash"),
+                Some("0123456789abcdef0123456789abcdef01234567"),
             ),
-            finished("done", true, None, None, Some("treehash")),
+            finished("done", true, None, None, Some("0123456789abcdef0123456789abcdef01234567")),
             finished("done", true, None, None, None),
             finished(
                 "done",
@@ -13567,7 +13567,7 @@ mod tests {
                 true,
                 None,
                 Some("cargo test"),
-                Some("treehash"),
+                Some("0123456789abcdef0123456789abcdef01234567"),
             ),
             finished("verify `cargo test`", false, None, None, None),
             finished("verify `cargo check`", true, None, None, None),
@@ -13617,6 +13617,115 @@ mod tests {
         let (events, skipped) = read_events(&root, "run-step").unwrap();
         assert_eq!(events.len(), 25);
         assert_eq!(skipped, 32);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gate_tree_must_state_a_hash_its_writer_took() {
+        // ADR-572: the gate-tree hash shape ADR-549
+        // and ADR-569 named as their residual. The
+        // step event and the slice receipt judged
+        // where gate evidence rides, never the tree
+        // it names: a crafted log stating a Done
+        // certified by the tree `banana`, and a
+        // receipt stating the same, read clean and
+        // the digest certified gate evidence bound to
+        // no tree at all. The writer shape:
+        // `worktree_tree_hash` stamps `git
+        // write-tree`'s output verbatim, a lowercase
+        // hex object id of 40 characters (SHA-1
+        // repositories) or 64 (SHA-256), or no tree
+        // when the hash could not be taken.
+        let root = temp_root("event-gate-tree");
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let step = |tree: Option<&str>| {
+            AgentEvent::new(
+                "run-tree",
+                1,
+                11,
+                AgentEventKind::StepFinished {
+                    action: "done".to_string(),
+                    verified: true,
+                    judge: None,
+                    gate_command: tree.map(|_| "cargo test".to_string()),
+                    gate_tree: tree.map(str::to_string),
+                },
+            )
+        };
+        let receipt = |tree: Option<&str>| {
+            AgentEvent::new(
+                "run-tree",
+                1,
+                11,
+                AgentEventKind::SliceReceipt {
+                    receipt: SliceReceipt {
+                        step: 1,
+                        action: "done".to_string(),
+                        outcome: "done_verified".to_string(),
+                        models: vec!["coder".to_string()],
+                        calls: 1,
+                        failed_calls: 0,
+                        prompt_bytes: 1_000,
+                        completion_bytes: 50,
+                        boss_calls: 0,
+                        boss_prompt_bytes: 0,
+                        boss_completion_bytes: 0,
+                        coder_calls: 0,
+                        coder_prompt_bytes: 0,
+                        coder_completion_bytes: 0,
+                        latency_ms_total: 900,
+                        latency_ms_max: 900,
+                        patches: 0,
+                        gate_command: tree.map(|_| "cargo test".to_string()),
+                        gate_passed: tree.map(|_| true),
+                        gate_tree: tree.map(str::to_string),
+                        cost_state: CostState::Unknown,
+                        measured_cost_micros: None,
+                        priced_calls: 0,
+                        unknown_cost_calls: 1,
+                        quota_signals: Vec::new(),
+                        detail: String::new(),
+                    },
+                },
+            )
+        };
+        // A crafted log, seeded line by line the way a
+        // stranger checkout seeds it: twenty shapes no
+        // writer could leave beside six stated ones.
+        let impossible = [
+            "banana".to_string(),
+            "treehash".to_string(),
+            "a".repeat(39),
+            "a".repeat(41),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(40),
+            format!("{}g", "a".repeat(39)),
+            format!(" {sha1}"),
+            format!("0x{}", "a".repeat(38)),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let mut lines: Vec<String> = Vec::new();
+        for tree in &impossible {
+            lines.push(step(Some(tree)).to_json_line());
+            lines.push(receipt(Some(tree)).to_json_line());
+        }
+        for tree in [Some(sha1), Some(sha256), None] {
+            lines.push(step(tree).to_json_line());
+            lines.push(receipt(tree).to_json_line());
+        }
+        std::fs::write(events_path(&root, "run-tree"), lines.join("\n") + "\n").unwrap();
+        let (events, skipped) = read_events(&root, "run-tree").unwrap();
+        assert_eq!(events.len(), 6, "only the stated trees bind");
+        assert_eq!(skipped, 20, "the impossible shapes are skipped and counted");
+        // The writer side refuses the same shapes: an
+        // append the loader would skip is never persisted.
+        append_event(&root, "run-tree", &step(Some("banana")));
+        append_event(&root, "run-tree", &receipt(Some("banana")));
+        let (events, skipped) = read_events(&root, "run-tree").unwrap();
+        assert_eq!(events.len(), 6);
+        assert_eq!(skipped, 20);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -14526,7 +14635,8 @@ mod tests {
                         patches: u32::from(outcome != "done_verified"),
                         gate_command: None,
                         gate_passed: None,
-                        gate_tree: (step == 2).then(|| "treeabc123".to_string()),
+                        gate_tree: (step == 2)
+                            .then(|| "0123456789abcdef0123456789abcdef01234567".to_string()),
                         cost_state: if unknown == 0 {
                             CostState::Measured
                         } else if priced > 0 {
@@ -14629,7 +14739,7 @@ mod tests {
         assert!(summary
             .lines
             .iter()
-            .any(|l| l.starts_with("slice receipts: 2") && l.contains("treeabc123")));
+            .any(|l| l.starts_with("slice receipts: 2") && l.contains("0123456789ab")));
         assert!(summary
             .lines
             .iter()
@@ -14765,7 +14875,7 @@ mod tests {
         // Gate tree certifying a failed outcome.
         let mut r = honest.clone();
         r.outcome = "gate_failed".to_string();
-        r.gate_tree = Some("treeabc".to_string());
+        r.gate_tree = Some("0123456789abcdef0123456789abcdef01234567".to_string());
         forgeries.push(r);
         // Gate verdict with no gate command.
         let mut r = honest.clone();

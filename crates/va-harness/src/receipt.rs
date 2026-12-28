@@ -199,6 +199,21 @@ pub struct SliceReceipt {
     pub detail: String,
 }
 
+/// Whether a stated gate tree is a hash its writer
+/// took (ADR-572): `worktree_tree_hash` stamps `git
+/// write-tree`'s output verbatim, a lowercase hex
+/// object id of 40 characters (SHA-1 repositories)
+/// or 64 (SHA-256). The step event and the slice
+/// receipt judge the same shape, so neither surface
+/// certifies gate evidence bound to a tree no
+/// writer named.
+pub(crate) fn gate_tree_hash_shaped(tree: &str) -> bool {
+    matches!(tree.len(), 40 | 64)
+        && tree
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Shape bounds every slice receipt must satisfy, wherever it
 /// came from (ADR-305): the accumulator mints one coherent
 /// story, so a receipt stating two is corrupt or hand-edited.
@@ -474,7 +489,7 @@ pub fn validate_receipt_shape(receipt: &SliceReceipt) -> Result<(), String> {
         // A tree certifies a terminal gate pass or an accepted
         // Done (ADR-142); no other outcome ends on one, and
         // a judge-passed write ends on no tree at all.
-        if tree.trim().is_empty()
+        if !gate_tree_hash_shaped(tree)
             || !(receipt.outcome == "done_verified"
                 || (receipt.outcome == "verified" && verify_action))
         {
@@ -1116,13 +1131,16 @@ mod tests {
             "verify `cargo test`".into(),
             "verified".into(),
             None,
-            Some("treeabc".into()),
+            Some("0123456789abcdef0123456789abcdef01234567".into()),
             String::new(),
         );
         assert_eq!(receipt.calls, 0);
         assert_eq!(receipt.cost_state, CostState::Measured);
         assert_eq!(receipt.measured_cost_micros, Some(0));
-        assert_eq!(receipt.gate_tree.as_deref(), Some("treeabc"));
+        assert_eq!(
+            receipt.gate_tree.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
         assert!(receipt.cost_label().contains("no wire calls"));
     }
 
@@ -1203,14 +1221,17 @@ mod tests {
             "done".into(),
             "done_verified".into(),
             None,
-            Some("tree1".into()),
+            Some("0123456789abcdef0123456789abcdef01234567".into()),
             String::new(),
         );
         let agg = ReceiptAggregate::from_receipts(&[priced, unpriced]);
         assert_eq!(agg.cost_state, CostState::Partial);
         assert_eq!(agg.measured_cost_micros, Some(100));
         assert_eq!(agg.unknown_cost_calls, 1);
-        assert_eq!(agg.last_gate_tree.as_deref(), Some("tree1"));
+        assert_eq!(
+            agg.last_gate_tree.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
         assert_eq!(agg.outcomes.len(), 2);
     }
 
@@ -1580,12 +1601,12 @@ mod tests {
         let mut r = honest();
         r.action = "hashline a.rs 1#AAAA-2#BBBB".to_string();
         r.outcome = "verified".to_string();
-        r.gate_tree = Some("tree".to_string());
+        r.gate_tree = Some("0123456789abcdef0123456789abcdef01234567".to_string());
         refused.push(r);
         let mut r = honest();
         r.outcome = "verified".to_string();
         r.patches = 0;
-        r.gate_tree = Some("tree".to_string());
+        r.gate_tree = Some("0123456789abcdef0123456789abcdef01234567".to_string());
         refused.push(r);
         for (index, receipt) in refused.iter().enumerate() {
             assert!(
@@ -1598,7 +1619,7 @@ mod tests {
         let mut bound: Vec<SliceReceipt> = Vec::new();
         bound.push(honest());
         let mut r = gated("verify `cargo test`", "verified", "cargo test", true);
-        r.gate_tree = Some("tree".to_string());
+        r.gate_tree = Some("0123456789abcdef0123456789abcdef01234567".to_string());
         bound.push(r);
         bound.push(gated(
             "verify `cargo test`",
@@ -1613,13 +1634,13 @@ mod tests {
         r.outcome = "done_verified".to_string();
         r.patches = 0;
         r.gate_command = Some("cargo test".to_string());
-        r.gate_tree = Some("tree".to_string());
+        r.gate_tree = Some("0123456789abcdef0123456789abcdef01234567".to_string());
         bound.push(r);
         let mut r = honest();
         r.action = "done".to_string();
         r.outcome = "done_verified".to_string();
         r.patches = 0;
-        r.gate_tree = Some("tree".to_string());
+        r.gate_tree = Some("0123456789abcdef0123456789abcdef01234567".to_string());
         bound.push(r);
         // A hashline path may carry spaces; its anchored
         // range is the label's last word.
