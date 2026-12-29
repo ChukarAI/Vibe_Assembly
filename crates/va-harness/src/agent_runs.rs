@@ -4310,9 +4310,51 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                         && same_model_bind
                         && unreceipted_bind
                 };
+                // ADR-601: the digest states log
+                // counters its own events_seen
+                // bounds, beside the counts ADR-599
+                // and the usage ADR-600 judge. The
+                // builder increments each counter
+                // counted from the log at most once
+                // per event, over disjoint kinds,
+                // and stamps events_seen as that
+                // same log's length, so their sum
+                // never passes it; a skipped-line
+                // count, a judge-rejection count
+                // floored from the record, and a
+                // resume count state sources beside
+                // the log and bind as before.
+                let log_counters_bind = [
+                    summary.fallbacks_used,
+                    summary.scope_denials,
+                    summary.cost_exceeded_events,
+                    summary.json_repairs,
+                    summary.json_extractions,
+                    summary.truncation_recoveries,
+                    summary.empty_actions,
+                    summary.protocol_terminations,
+                    summary.malformed_reads,
+                    summary.code_reads,
+                    summary.graph_queries,
+                    summary.duplicate_orientation,
+                    summary.finder_dispatches,
+                    summary.slice_specs_declared,
+                    summary.meter_boss_lines,
+                    summary.meter_escalation_lines,
+                    summary.meter_coder_lines,
+                    summary.stale_recoveries,
+                    summary.deadline_warnings,
+                    summary.completion_reviews,
+                    summary.budget_downgrades,
+                ]
+                .iter()
+                .map(|count| u64::from(*count))
+                .sum::<u64>()
+                    <= summary.events_seen as u64;
                 trio_binds
                     && counts_bind
                     && usage_bind
+                    && log_counters_bind
                     && summary.status == *status
                     && summary.error == *error
                     && summary.error_kind == *error_kind
@@ -21507,6 +21549,9 @@ mod tests {
             detail: String::new(),
         };
         let mut boundary = base.clone();
+        // ADR-601: the boundary counters state
+        // the events they counted.
+        boundary.events_seen = 12;
         boundary.fallbacks_used = 5;
         boundary.fallback_detail = vec![
             "code: a -> b (x)".to_string(),
@@ -21539,6 +21584,7 @@ mod tests {
         ok_summary.next_action_detail = "run complete".to_string();
         ok_summary.open_items.clear();
         let mut short_detail = base.clone();
+        short_detail.events_seen = 4;
         short_detail.fallbacks_used = 2;
         short_detail.budget_downgrades = 2;
         let stated = [
@@ -21934,6 +21980,153 @@ mod tests {
         append_event(&root, "run-summary-usage", &impossible[0]);
         append_event(&root, "run-summary-usage", &impossible[21]);
         let (events, skipped) = read_events(&root, "run-summary-usage").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn terminal_summary_must_state_counters_its_log_counted() {
+        // ADR-601: the embedded digest states log
+        // counters its own events_seen bounds,
+        // beside the counts ADR-599 and the usage
+        // ADR-600 judge. The boundary judged the
+        // digest's detail lists and maps, never
+        // the counters the builder counted from
+        // the log beside the number of events it
+        // saw, so a crafted log stating repairs,
+        // reads, meter lines, and stale recoveries
+        // beside no event seen read clean, and
+        // the replay certified a digest counted
+        // from a log that never held them. The
+        // one builder increments each such
+        // counter at most once per event it
+        // counted, over disjoint kinds, and
+        // stamps events_seen as that same log's
+        // length, so their sum never passes it.
+        // A skipped-line count, a judge-rejection
+        // count floored from the record, and a
+        // resume count beside no event seen bind
+        // as before; they state sources beside
+        // the log no boundary here re-derives.
+        let root = temp_root("event-terminal-summary-counters");
+        let mut record = RunRecord::new("run-summary-counters", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.steps = 1;
+        record.patches = 1;
+        record.verifications = 1;
+        record.cost_micros = 100;
+        record.duration_ms = 50;
+        record.files_touched = vec!["src/lib.rs".to_string()];
+        record.error = Some("ended".to_string());
+        record.error_kind = Some("error".to_string());
+        record.stop_reason = Some(StopReason::Other);
+        record.failure_category = Some(FailureCategory::Unclassified);
+        record.finished_at_ms = Some(record.started_at_ms);
+        save_record(&root, &record).unwrap();
+        let base = summarize_run(&root, "run-summary-counters").unwrap();
+        assert_eq!(base.events_seen, 0);
+        let detail = base.next_action_detail.clone();
+        let finished = |summary: RunSummary| {
+            AgentEvent::new(
+                "run-summary-counters",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: "error".to_string(),
+                    steps: 1,
+                    patches: 1,
+                    verifications: 1,
+                    cost_micros: 100,
+                    duration_ms: 50,
+                    files_touched: vec!["src/lib.rs".to_string()],
+                    error: Some("ended".to_string()),
+                    error_kind: Some("error".to_string()),
+                    stop_reason: StopReason::Other,
+                    budget_kind: None,
+                    failure_category: Some(FailureCategory::Unclassified),
+                    next_action: NextAction::Inspect,
+                    next_action_detail: detail.clone(),
+                    summary: Some(Box::new(summary)),
+                },
+            )
+        };
+        let setters: [&dyn Fn(&mut RunSummary); 21] = [
+            &|s| s.fallbacks_used = 1,
+            &|s| s.scope_denials = 1,
+            &|s| s.cost_exceeded_events = 1,
+            &|s| s.json_repairs = 1,
+            &|s| s.json_extractions = 1,
+            &|s| s.truncation_recoveries = 1,
+            &|s| s.empty_actions = 1,
+            &|s| s.protocol_terminations = 1,
+            &|s| s.malformed_reads = 1,
+            &|s| s.code_reads = 1,
+            &|s| s.graph_queries = 1,
+            &|s| s.duplicate_orientation = 1,
+            &|s| s.finder_dispatches = 1,
+            &|s| s.slice_specs_declared = 1,
+            &|s| s.meter_boss_lines = 1,
+            &|s| s.meter_escalation_lines = 1,
+            &|s| s.meter_coder_lines = 1,
+            &|s| s.stale_recoveries = 1,
+            &|s| s.deadline_warnings = 1,
+            &|s| s.completion_reviews = 1,
+            &|s| s.budget_downgrades = 1,
+        ];
+        let mut boundary = base.clone();
+        boundary.events_seen = setters.len();
+        for set in setters {
+            set(&mut boundary);
+        }
+        let mut beside_log = base.clone();
+        beside_log.events_skipped = 9;
+        beside_log.judge_rejections = 5;
+        beside_log.resumes = 3;
+        let mut exact = base.clone();
+        exact.events_seen = 2;
+        exact.json_repairs = 2;
+        let stated = [
+            finished(base.clone()),
+            finished(boundary),
+            finished(beside_log),
+            finished(exact),
+        ];
+        let mutated = |change: &dyn Fn(&mut RunSummary)| {
+            let mut summary = base.clone();
+            change(&mut summary);
+            finished(summary)
+        };
+        let mut impossible: Vec<AgentEvent> = setters.iter().map(|set| mutated(set)).collect();
+        impossible.push(mutated(&|s| {
+            s.events_seen = 2;
+            s.json_repairs = 2;
+            s.code_reads = 1;
+        }));
+        impossible.push(mutated(&|s| {
+            s.events_seen = 1;
+            s.fallbacks_used = 2;
+        }));
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-summary-counters"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-summary-counters").unwrap();
+        assert_eq!(events.len(), stated.len(), "only the counted digests bind");
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the uncounted digests skip and count"
+        );
+        append_event(&root, "run-summary-counters", &impossible[0]);
+        append_event(&root, "run-summary-counters", &impossible[21]);
+        let (events, skipped) = read_events(&root, "run-summary-counters").unwrap();
         assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
