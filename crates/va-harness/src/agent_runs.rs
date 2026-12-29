@@ -4553,6 +4553,35 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                 // stated beside no resume count.
                 let steps_bind = u64::from(summary.steps)
                     <= (1000 + u64::from(summary.resumes)).max(summary.events_seen as u64);
+                // ADR-605: the digest states work
+                // counters its steps did, beside the
+                // steps ADR-604 bounds. The boundary
+                // judged the step count beside its
+                // resumes, never the patches,
+                // verifications, judge rejections, and
+                // touched files beside the steps, so a
+                // crafted log stating ninety-nine
+                // patches and judge rejections in one
+                // step, two touched files beside one
+                // patch, and work beside no step at
+                // all read clean. The engine runs one
+                // action per step, so a segment
+                // applies at most one patch and takes
+                // at most one judge rejection per
+                // step and verifies only inside a
+                // step, and every touched file states
+                // a counted write to it, so the
+                // cumulative counters the builder
+                // floors never pass those bounds. A
+                // patch whose file never entered the
+                // working set (a write past the read
+                // cap) and a Done step's many
+                // configured verification commands
+                // bind as before.
+                let work_bind = summary.patches <= summary.steps
+                    && summary.judge_rejections <= summary.steps
+                    && (summary.steps > 0 || summary.verifications == 0)
+                    && summary.files_touched.len() as u64 <= u64::from(summary.patches);
                 trio_binds
                     && counts_bind
                     && usage_bind
@@ -4560,6 +4589,7 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                     && decisions_bind
                     && ending_bind
                     && steps_bind
+                    && work_bind
                     && summary.status == *status
                     && summary.error == *error
                     && summary.error_kind == *error_kind
@@ -22285,7 +22315,9 @@ mod tests {
         }
         let mut beside_log = base.clone();
         beside_log.events_skipped = 9;
-        beside_log.judge_rejections = 5;
+        // ADR-605: the judge count states the
+        // steps that took it.
+        beside_log.judge_rejections = 1;
         beside_log.resumes = 3;
         let mut exact = base.clone();
         exact.events_seen = 2;
@@ -22407,6 +22439,10 @@ mod tests {
             )
         };
         let mut boundary = base.clone();
+        // ADR-605: two touched files state two
+        // patches in two steps.
+        boundary.steps = 2;
+        boundary.patches = 2;
         boundary.files_touched.push("src/main.rs".to_string());
         boundary.baseline_fixed_tests = vec!["tests::old".to_string(), "tests::older".to_string()];
         boundary.gate_baseline = "captured: ran the gate before the first patch".to_string();
@@ -22417,6 +22453,8 @@ mod tests {
         stated_shapes.gate_baseline = "skipped: chat mode: no gate runs".to_string();
         stated_shapes.test_selection =
             "selected 0 of 0 tests first (always_full opt-out; full suite alone)".to_string();
+        stated_shapes.steps = 2;
+        stated_shapes.patches = 2;
         stated_shapes.files_touched.push("src\\main.rs".to_string());
         let stated = [
             finished(base.clone()),
@@ -22882,6 +22920,144 @@ mod tests {
         append_event(&root, "run-summary-steps", &impossible[0]);
         append_event(&root, "run-summary-steps", &impossible[1]);
         let (events, skipped) = read_events(&root, "run-summary-steps").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn terminal_summary_must_state_work_its_steps_did() {
+        // ADR-605: the embedded digest states work
+        // counters its steps did, beside the steps
+        // ADR-604 bounds. The terminal boundary
+        // judged the step count beside its resumes,
+        // never the patches, verifications, judge
+        // rejections, and touched files beside the
+        // steps, so a crafted log stating ninety-nine
+        // patches and judge rejections in one step,
+        // two touched files beside one patch, and
+        // work beside no step at all read clean, and
+        // the replay certified work no segment did.
+        // The engine runs one action per step, so a
+        // segment applies at most one patch and takes
+        // at most one judge rejection per step and
+        // verifies only inside a step, and every
+        // touched file states a counted write to it,
+        // so the cumulative counters the builder
+        // floors never pass those bounds. A patch
+        // whose file never entered the working set
+        // (a write past the read cap) and a Done
+        // step's many configured verification
+        // commands bind as before.
+        let root = temp_root("event-terminal-summary-work");
+        let mut record = RunRecord::new("run-summary-work", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.steps = 1;
+        record.patches = 1;
+        record.verifications = 1;
+        record.cost_micros = 100;
+        record.duration_ms = 50;
+        record.files_touched = vec!["src/lib.rs".to_string()];
+        record.error = Some("ended".to_string());
+        record.error_kind = Some("error".to_string());
+        record.stop_reason = Some(StopReason::Other);
+        record.failure_category = Some(FailureCategory::Unclassified);
+        record.finished_at_ms = Some(record.started_at_ms);
+        save_record(&root, &record).unwrap();
+        let base = summarize_run(&root, "run-summary-work").unwrap();
+        let detail = base.next_action_detail.clone();
+        let finished = |steps: u32,
+                        patches: u32,
+                        verifications: u32,
+                        files: Vec<String>,
+                        summary: RunSummary| {
+            AgentEvent::new(
+                "run-summary-work",
+                steps,
+                11,
+                AgentEventKind::RunFinished {
+                    status: "error".to_string(),
+                    steps,
+                    patches,
+                    verifications,
+                    cost_micros: 100,
+                    duration_ms: 50,
+                    files_touched: files,
+                    error: Some("ended".to_string()),
+                    error_kind: Some("error".to_string()),
+                    stop_reason: StopReason::Other,
+                    budget_kind: None,
+                    failure_category: Some(FailureCategory::Unclassified),
+                    next_action: NextAction::Inspect,
+                    next_action_detail: detail.clone(),
+                    summary: Some(Box::new(summary)),
+                },
+            )
+        };
+        let case = |steps: u32,
+                    patches: u32,
+                    verifications: u32,
+                    judge_rejections: u32,
+                    files: &[&str]| {
+            let mut summary = base.clone();
+            summary.steps = steps;
+            summary.patches = patches;
+            summary.verifications = verifications;
+            summary.judge_rejections = judge_rejections;
+            summary.files_touched = files.iter().map(|file| file.to_string()).collect();
+            finished(
+                steps.min(1),
+                patches.min(1),
+                verifications.min(1),
+                if files.is_empty() {
+                    Vec::new()
+                } else {
+                    vec!["src/lib.rs".to_string()]
+                },
+                summary,
+            )
+        };
+        let stated = [
+            finished(1, 1, 1, vec!["src/lib.rs".to_string()], base.clone()),
+            case(3, 3, 9, 3, &["src/lib.rs", "src/a.rs", "src/b.rs"]),
+            case(2, 2, 0, 2, &["src/lib.rs"]),
+            case(0, 0, 0, 0, &[]),
+            case(1, 1, 100, 1, &["src/lib.rs"]),
+        ];
+        let impossible = [
+            case(1, 2, 1, 0, &["src/lib.rs", "src/a.rs"]),
+            case(1, 99, 1, 0, &["src/lib.rs"]),
+            case(1, 1, 1, 2, &["src/lib.rs"]),
+            case(1, 1, 1, 99, &["src/lib.rs"]),
+            case(1, 1, 1, 0, &["src/lib.rs", "src/a.rs"]),
+            case(2, 2, 1, 0, &["src/lib.rs", "src/a.rs", "src/b.rs"]),
+            case(0, 1, 0, 0, &["src/lib.rs"]),
+            case(0, 0, 1, 0, &[]),
+            case(0, 0, 0, 1, &[]),
+            case(0, 0, 0, 0, &["src/lib.rs"]),
+            case(2, 3, 1, 0, &["src/lib.rs", "src/a.rs", "src/b.rs"]),
+            case(2, 1, 1, 3, &["src/lib.rs"]),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-summary-work"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-summary-work").unwrap();
+        assert_eq!(events.len(), stated.len(), "only the stepped work binds");
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the unstepped work skips and counts"
+        );
+        append_event(&root, "run-summary-work", &impossible[0]);
+        append_event(&root, "run-summary-work", &impossible[4]);
+        let (events, skipped) = read_events(&root, "run-summary-work").unwrap();
         assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
