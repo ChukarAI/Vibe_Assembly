@@ -1,0 +1,694 @@
+{
+ "budget_bytes": 4000,
+ "note": "Wave 523 orient corpus. Tuning tasks may be inspected per-task and used to design matcher changes. Held-out tasks were authored and frozen before any tuning run; only aggregate held-out numbers are read, never per-task held-out failures, until the matcher change is frozen.",
+ "repos": {
+  "assembly": {
+   "path": "Vibe_Assembly",
+   "head_at_authoring": "09c2343"
+  },
+  "router": {
+   "path": "Vibe_Router_work",
+   "head_at_authoring": "80a08ac"
+  },
+  "local": {
+   "path": "Vibe_Local",
+   "head_at_authoring": "4b31e63"
+  },
+  "radar": {
+   "path": "Vibe_Radar",
+   "head_at_authoring": "08492ff"
+  }
+ },
+ "tasks": [
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "where are run receipts rendered with cost unknown and quota signals classified",
+   "correct": [
+    "crates/va-harness/src/receipt.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "search the archive for prior art precedent before implementing an idea",
+   "correct": [
+    "crates/va-harness/src/prior_art.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "recording an incident with a duplicate signature",
+   "correct": [
+    "crates/va-harness/src/incident.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "common-token",
+   "query": "sandbox command execution isolation for coder runs",
+   "correct": [
+    "crates/va-harness/src/sandbox.rs",
+    "crates/va-core/src/sandbox.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "judge verdict rejecting a patch after verification",
+   "correct": [
+    "crates/va-harness/src/judge.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "tournament ranking of candidate patches and picking a winner",
+   "correct": [
+    "crates/va-harness/src/tournament.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "symbol",
+   "query": "repository map graph edges with ambiguous candidates",
+   "correct": [
+    "crates/va-harness/src/repomap.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "multi-token",
+   "query": "computer use emergency stop before a live click executes",
+   "correct": [
+    "crates/va-harness/src/computer_use_live.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "multi-file",
+   "query": "agent run terminal summary digest replay from the event log",
+   "correct": [
+    "crates/va-harness/src/agent_runs.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "bounded slice specification with files and token budget",
+   "correct": [
+    "crates/va-harness/src/slice_spec.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "sync bundle export and import of a workspace",
+   "correct": [
+    "crates/va-harness/src/sync_bundle.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "chat conversation store persistence and history",
+   "correct": [
+    "crates/va-harness/src/chat_store.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "filename",
+   "query": "provider rate limit cooldown after too many requests",
+   "correct": [
+    "crates/vibe-router-health/src/ratelimit.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "filename",
+   "query": "price ceiling filtering candidates by cost budget",
+   "correct": [
+    "crates/vibe-router-core/src/price_ceiling.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "short-token",
+   "query": "ssrf guard blocking private upstream addresses",
+   "correct": [
+    "crates/vibe-router-providers/src/ssrf.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "filename",
+   "query": "anthropic message format translation for upstream requests",
+   "correct": [
+    "crates/vibe-router-translate/src/anthropic.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "filename",
+   "query": "sqlite storage backend persistence for router state",
+   "correct": [
+    "crates/vibe-router-storage/src/sqlite.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "multi-file",
+   "query": "combo model rotation and fallback ordering",
+   "correct": [
+    "crates/vibe-router-core/src/combo.rs",
+    "crates/vibe-router-routing/src/rotation.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "filename",
+   "query": "trace context header propagation across requests",
+   "correct": [
+    "crates/vibe-router-core/src/trace_context.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "filename",
+   "query": "provider discovery fetching the model catalog",
+   "correct": [
+    "crates/vibe-router-providers/src/discovery.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "filename",
+   "query": "request tags classification for routing decisions",
+   "correct": [
+    "crates/vibe-router-core/src/request_tags.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "short-token",
+   "query": "sse streaming server sent events to clients",
+   "correct": [
+    "crates/vibe-router-server/src/sse.rs",
+    "crates/vibe-router-translate/src/sse.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "filename",
+   "query": "affinity sticky provider selection for a session",
+   "correct": [
+    "crates/vibe-router-routing/src/affinity.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "router",
+   "class": "filename",
+   "query": "guardrails filtering prompts during translation",
+   "correct": [
+    "crates/vibe-router-translate/src/guardrails.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "known-miss",
+   "query": "transport protocol messages between hub and node",
+   "correct": [
+    "crates/vibe-local-cluster/src/transport.rs",
+    "crates/vibe-local-cluster/src/proto.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "abbreviation",
+   "query": "authentication shared secret header check for the fleet",
+   "correct": [
+    "crates/vibe-local-cluster/src/auth.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "filename",
+   "query": "pairing a new device with a code and approval",
+   "correct": [
+    "crates/vibe-local-cluster/src/pairing.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "filename",
+   "query": "scheduler assigning workloads to cluster nodes",
+   "correct": [
+    "crates/vibe-local-cluster/src/scheduler.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "short-token",
+   "query": "gguf model file metadata parsing",
+   "correct": [
+    "crates/vibe-local-core/src/gguf.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "multi-file",
+   "query": "thermal governor throttling when the phone gets hot",
+   "correct": [
+    "android/app/src/main/java/com/vibelocal/app/core/ThermalGovernor.kt",
+    "crates/vibe-local-engine/src/thermal.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "morphological",
+   "query": "resuming interrupted model downloads with progress",
+   "correct": [
+    "android/app/src/main/java/com/vibelocal/app/data/ResumableDownloader.kt",
+    "crates/vibe-local-download/src/download.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "multi-file",
+   "query": "magnet uri torrent link parsing",
+   "correct": [
+    "crates/vibe-local-download/src/magnet.rs",
+    "android/app/src/main/java/com/vibelocal/app/data/MagnetUri.kt"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "filename",
+   "query": "grid discovery finding nearby devices on the lan",
+   "correct": [
+    "crates/vibe-local-cluster/src/grid_discovery.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "abbreviation",
+   "query": "quantisation of model weights to fewer bits",
+   "correct": [
+    "crates/vibe-local-core/src/quant.rs"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "filename",
+   "query": "context budget for prompt tokens in chat",
+   "correct": [
+    "android/app/src/main/java/com/vibelocal/app/core/ContextBudget.kt"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "local",
+   "class": "filename",
+   "query": "voice reader speaking assistant text aloud",
+   "correct": [
+    "android/app/src/main/java/com/vibelocal/app/data/VoiceReader.kt"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "radar",
+   "class": "filename",
+   "query": "offers syncing credits catalog from providers",
+   "correct": [
+    "src/adapters/offers.py"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "radar",
+   "class": "filename",
+   "query": "model identity canonical alias matching across providers",
+   "correct": [
+    "src/model_identity.py"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "radar",
+   "class": "morphological",
+   "query": "verifying endpoints are alive with a probe",
+   "correct": [
+    "src/verifier.py"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "radar",
+   "class": "filename",
+   "query": "extractor parsing pricing from provider pages",
+   "correct": [
+    "src/extractor.py"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "radar",
+   "class": "filename",
+   "query": "benchmarks scores for models publishing",
+   "correct": [
+    "src/benchmarks.py"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "radar",
+   "class": "morphological",
+   "query": "publishing the feed output files",
+   "correct": [
+    "src/publishers.py"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "radar",
+   "class": "common-token",
+   "query": "sources list of providers and their configuration",
+   "correct": [
+    "src/sources.py",
+    "src/config.py"
+   ]
+  },
+  {
+   "split": "tuning",
+   "repo": "radar",
+   "class": "filename",
+   "query": "openai compatible adapter sending a chat probe",
+   "correct": [
+    "src/adapters/openai_compat.py"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "envelope shape validation for agent messages",
+   "correct": [
+    "crates/va-harness/src/envelope.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "finder searching files by symbol name",
+   "correct": [
+    "crates/va-harness/src/finder.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "meter counting tokens and cost per model call",
+   "correct": [
+    "crates/va-harness/src/meter.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "assembly",
+   "class": "morphological",
+   "query": "applying patches to files with hash anchors",
+   "correct": [
+    "crates/va-harness/src/patcher.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "experience lessons recorded from past runs",
+   "correct": [
+    "crates/va-harness/src/experience.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "baseline archive snapshot comparison for drift",
+   "correct": [
+    "crates/va-harness/src/baseline.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "assembly",
+   "class": "filename",
+   "query": "diagnostics health checks for the workspace",
+   "correct": [
+    "crates/va-harness/src/diagnostics.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "router",
+   "class": "filename",
+   "query": "candidate scoring and selection for a request",
+   "correct": [
+    "crates/vibe-router-core/src/candidate.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "router",
+   "class": "filename",
+   "query": "identity of a model across provider aliases",
+   "correct": [
+    "crates/vibe-router-core/src/identity.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "router",
+   "class": "filename",
+   "query": "payload construction for upstream chat requests",
+   "correct": [
+    "crates/vibe-router-core/src/payload.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "router",
+   "class": "common-token",
+   "query": "pool of provider connections and keys",
+   "correct": [
+    "crates/vibe-router-providers/src/pool.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "router",
+   "class": "filename",
+   "query": "proxy forwarding requests through an http proxy",
+   "correct": [
+    "crates/vibe-router-providers/src/proxy.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "router",
+   "class": "filename",
+   "query": "metrics counters for server requests and latency",
+   "correct": [
+    "crates/vibe-router-server/src/metrics.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "router",
+   "class": "filename",
+   "query": "assignment of a request to a provider account",
+   "correct": [
+    "crates/vibe-router-server/src/assignment.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "local",
+   "class": "common-token",
+   "query": "hub coordinating cluster nodes and jobs",
+   "correct": [
+    "crates/vibe-local-cluster/src/hub.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "local",
+   "class": "common-token",
+   "query": "node agent executing assigned work in the cluster",
+   "correct": [
+    "crates/vibe-local-cluster/src/node.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "local",
+   "class": "filename",
+   "query": "residency keeping models loaded in memory",
+   "correct": [
+    "crates/vibe-local-cluster/src/residency.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "local",
+   "class": "morphological",
+   "query": "routing grid requests to the right device",
+   "correct": [
+    "crates/vibe-local-cluster/src/routing.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "local",
+   "class": "filename",
+   "query": "catalog of downloadable models and sizes",
+   "correct": [
+    "crates/vibe-local-core/src/catalog.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "local",
+   "class": "morphological",
+   "query": "recommending a model that fits device memory",
+   "correct": [
+    "crates/vibe-local-core/src/recommender.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "local",
+   "class": "filename",
+   "query": "hardware detection of cpu gpu and memory",
+   "correct": [
+    "crates/vibe-local-core/src/hardware.rs"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "radar",
+   "class": "abbreviation",
+   "query": "infrastructure providers hosting and gpu offers",
+   "correct": [
+    "src/infra.py"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "radar",
+   "class": "common-token",
+   "query": "multi provider aggregation of model lists",
+   "correct": [
+    "src/multi.py"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "radar",
+   "class": "abbreviation",
+   "query": "configuration loading from environment and files",
+   "correct": [
+    "src/config.py"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "radar",
+   "class": "directory",
+   "query": "base adapter class every provider adapter extends",
+   "correct": [
+    "src/adapters/base.py"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "radar",
+   "class": "filename",
+   "query": "registry of adapters by provider name",
+   "correct": [
+    "src/adapters/registry.py"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "radar",
+   "class": "filename",
+   "query": "main entry point running the radar pipeline",
+   "correct": [
+    "src/main.py"
+   ]
+  },
+  {
+   "split": "heldout",
+   "repo": "radar",
+   "class": "test-stating",
+   "query": "test for credit offers surfacing in the feed",
+   "correct": [
+    "tests/test_credit_offers_surfacing.py"
+   ]
+  }
+ ],
+ "measured_wave_523": {
+  "method": "step 0, 4000-byte budget, shipped vibe-assembly orient surface, file-level precision/recall; tuning inspected per task, held-out aggregate only until the change froze",
+  "before_adr_608": {
+   "tuning": "precision 44/224 recall 44/52",
+   "heldout": "precision 23/142 recall 23/28",
+   "all": "precision 67/366 recall 67/80"
+  },
+  "after_adr_608": {
+   "tuning": "precision 45/145 recall 45/52",
+   "heldout": "precision 24/94 recall 24/28",
+   "all": "precision 69/239 recall 69/80"
+  },
+  "supersedes": "the ADR-489/543 19+12 task corpora, whose task lists were never committed and cannot be rerun verbatim; their recorded numbers stay in ADR-543"
+ }
+}

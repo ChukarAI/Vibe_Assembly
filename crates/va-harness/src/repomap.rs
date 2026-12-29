@@ -900,8 +900,18 @@ pub const ORIENT_FIRST_PASS_PER_FILE: usize = 2;
 /// the next expansion step, whose floor is recomputed over
 /// the then-unseen entries, so expansion still reaches
 /// every entry and graph-rank padding (strength 0) reveals
-/// only once no matched entry remains unseen. A
-/// task-mentioned entry is exempt: the task named it.
+/// only once no matched entry remains unseen. Only a
+/// strong task mention is exempt (ADR-608, wave 523): the
+/// 72-task corpus measured any-mention exemption admitting
+/// 45 false-positive files below the floor beside no true
+/// positive, because a generic word (`probe`, `model`)
+/// mentioned a symbol in files the task was not about.
+/// Test files (unless the query states a test token) and
+/// module re-export files also defer past the step even
+/// inside the band; expansion reaches every deferred
+/// entry once no strong-band source entry remains unseen,
+/// and the no-floor retry still reveals them when they
+/// are the only matches.
 pub const ORIENT_STEP_STRENGTH_FLOOR_RATIO: f64 = 0.4;
 /// Entries per file admitted in one orientation step
 /// (ADR-543, wave 458): the second selection pass filled
@@ -1182,6 +1192,9 @@ pub(crate) fn orient_is_test_file(display: &str) -> bool {
                 || stem.ends_with("_test")
                 || stem.ends_with("-test")
                 || stem.ends_with(".test")
+                || stem.ends_with("_tests")
+                || stem.ends_with("-tests")
+                || stem.ends_with(".tests")
                 || stem.ends_with(".spec")
             {
                 return true;
@@ -1189,6 +1202,24 @@ pub(crate) fn orient_is_test_file(display: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a display path is a module re-export file
+/// (`lib.*`, `mod.*`, `index.*`, `__init__.*`): it restates
+/// names defined elsewhere, so a step defers it behind the
+/// definition files (wave 523 corpus: module files were
+/// false-positive files in the first chunk, never the named
+/// file). `main.*` is not a re-export file: an entry point
+/// is a definition file a task can name.
+pub(crate) fn orient_is_module_file(display: &str) -> bool {
+    let stem = display
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .next()
+        .unwrap_or_default();
+    matches!(stem, "lib" | "mod" | "index" | "__init__")
 }
 
 /// Whether a task-mentioned symbol name is distinctive
@@ -1830,7 +1861,10 @@ impl RepoMap {
         // strong-band entry fits the remaining budget at
         // all, selection retries without the floor so a
         // tiny budget still reveals the best entry it can
-        // hold instead of nothing.
+        // hold instead of nothing. ADR-608: only a strong
+        // mention exempts an entry from the floor, and
+        // test/module files defer past the step (see
+        // ORIENT_STEP_STRENGTH_FLOOR_RATIO).
         let best_unseen_strength = ranked
             .iter()
             .filter(|item| {
@@ -1866,7 +1900,11 @@ impl RepoMap {
                     if !admit_graph_rank && !item.mentioned && !item.query_match {
                         continue;
                     }
-                    if apply_floor && !item.mentioned && item.entry.match_strength < strength_floor
+                    if apply_floor
+                        && !mentioned_strong(item)
+                        && (item.entry.match_strength < strength_floor
+                            || (item.test_file && !query_wants_tests)
+                            || orient_is_module_file(&item.entry.file))
                     {
                         continue;
                     }
@@ -6718,7 +6756,10 @@ mod edge_tests {
         // one common token and fall below the step floor,
         // revealing on expansion instead, while the
         // real-repo corpus precision rises 21/106 to 23/88
-        // and recall 21/24 to 23/24 (see ADR-543).
+        // and recall 21/24 to 23/24 (see ADR-543). ADR-608
+        // (strong-mention floor exemption, test/module
+        // deferral) leaves this fixture unchanged at
+        // precision 23/26 and recall 23/26.
         assert_eq!((tp, fp, fn_), (23, 3, 3));
     }
 
@@ -6913,6 +6954,93 @@ mod edge_tests {
                     .all(|file| file.starts_with("src/other_")),
             "expansion reaches the weaker band: {:?}",
             second.files_revealed
+        );
+    }
+
+    #[test]
+    fn orient_step_defers_weak_mentions_tests_and_module_files() {
+        // ADR-608, wave 523: on the committed 72-task
+        // real-repo corpus (eval/orient-corpus.json) any
+        // task mention exempted an entry from the
+        // strong-band floor, admitting 45 false-positive
+        // files below the floor beside no true positive,
+        // and test/module files filled the first chunk
+        // ahead of definition files. Only a strong mention
+        // exempts now, and test/module entries defer to
+        // expansion; every deferred entry stays reachable.
+        assert!(orient_is_test_file("src/transport_tests.rs"));
+        assert!(orient_is_test_file("src/catalog-tests.ts"));
+        assert!(!orient_is_test_file("src/latest.rs"));
+        assert!(orient_is_module_file("crates/x/src/lib.rs"));
+        assert!(orient_is_module_file("src/adapters/__init__.py"));
+        assert!(!orient_is_module_file("src/main.py"));
+        let mut map = RepoMap::new(Path::new("/ws"));
+        map.add_file(
+            Path::new("src/receipt.rs"),
+            "pub fn render_receipt() {}\npub fn receipt_cost_unknown() {}\n",
+        );
+        map.add_file(
+            Path::new("src/lib.rs"),
+            "pub fn receipt_rendered_cost_unknown() {}\n",
+        );
+        map.add_file(
+            Path::new("src/receipt_tests.rs"),
+            "pub fn receipt_rendered_cost_unknown() {}\n",
+        );
+        for index in 0..8 {
+            map.add_file(
+                Path::new(&format!("src/other_{index}.rs")),
+                "pub fn probe() {}\npub fn probe_step() {}\n",
+            );
+        }
+        let query = "receipt rendered cost unknown probe";
+        let first = map.orient(&orient_request(query, 20_000)).unwrap();
+        assert_eq!(
+            first.files_revealed,
+            vec!["src/receipt.rs".to_string()],
+            "step 0 reveals the named source file only: {:?}",
+            first.files_revealed
+        );
+        // Expansion reaches the deferred test/module files
+        // and the weak mentions; nothing is excluded.
+        let mut seen_ids = first.seen_ids.clone();
+        let mut spent = first.receipt.cumulative_bytes;
+        let mut revealed: Vec<String> = first.files_revealed.clone();
+        for step in 1..=6 {
+            let doc = map
+                .orient(&OrientRequest {
+                    step,
+                    spent_bytes: spent,
+                    seen_ids: seen_ids.clone(),
+                    ..orient_request(query, 20_000)
+                })
+                .unwrap();
+            revealed.extend(doc.files_revealed.iter().cloned());
+            seen_ids = doc.seen_ids.clone();
+            spent = doc.receipt.cumulative_bytes;
+            if doc.next_action != "expand" {
+                break;
+            }
+        }
+        for file in ["src/lib.rs", "src/receipt_tests.rs", "src/other_0.rs"] {
+            assert!(
+                revealed.contains(&file.to_string()),
+                "expansion reaches deferred {file}: {revealed:?}"
+            );
+        }
+        // A query stating tests admits the test file in
+        // the first step again.
+        let doc = map
+            .orient(&orient_request(
+                "receipt test rendered cost unknown",
+                20_000,
+            ))
+            .unwrap();
+        assert!(
+            doc.files_revealed
+                .contains(&"src/receipt_tests.rs".to_string()),
+            "test-stating query admits tests: {:?}",
+            doc.files_revealed
         );
     }
 

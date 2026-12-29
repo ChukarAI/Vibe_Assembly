@@ -106,3 +106,22 @@ without dropping pass rate.
   separately until a full-suite baseline exists. Every new seed
   was verified to fail its check and pass with a reference
   solution before landing.
+
+## Orient matcher corpus (ADR-608)
+
+`orient-corpus.json` holds 72 real-repo orientation tasks with known
+correct files over this repo and three sibling repos (Router, Local,
+Radar), split 44 tuning / 28 held out. The held-out tasks were
+authored and frozen before any tuning run; read them aggregate-only
+until a matcher change is frozen, and never tune on held-out
+per-task failures and then report the same set as held out. The
+runner measures file precision/recall at step 0 inside a 4000-byte
+budget through the shipped orient surface:
+
+```sh
+python3 eval/orient_corpus.py --binary target/debug/vibe-assembly --details
+```
+
+`--details` prints per-task tuning rows only; `--heldout-details`
+exists for after a change is frozen. Sibling repos are read-only
+inputs beside this repo (`--repos-root` overrides their parent).

@@ -32,7 +32,7 @@ success or a live task once doctor is green. Human surface:
 `vibe-assembly init .`, `vibe-assembly doctor`,
 `vibe-assembly status`, `vibe-assembly run --offline-mock`.
 
-**Current status:** 1783 tests in the workspace (1781 passing locally; the 2
+**Current status:** 1784 tests in the workspace (1782 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1392,10 +1392,12 @@ segment double, exact directory or symbol segment single,
 abbreviation filename segment double, abbreviation symbol segment
 half), so one rare token outweighs several common ones. A step
 reveals the strong band of the unseen matches (at least 40% of
-the strongest unseen strength; a task-mentioned entry is exempt);
-weaker matches stay ranked for the next expansion step, whose
-floor drops to their band, so expansion still reaches every
-entry. Every document states
+the strongest unseen strength; only a strong task mention is
+exempt, ADR-608); weaker matches, test files (unless the query
+states a test token), and module re-export files
+(`lib`/`mod`/`index`/`__init__`) stay ranked for the next
+expansion step, whose floor drops to their band, so expansion
+still reaches every entry. Every document states
 `match_confidence` (`high` | `low` | `none`) with its measured basis:
 high confidence (a narrow matched set through at least one rare token)
 reveals matched entries without graph-rank padding, while low/none
@@ -1431,9 +1433,25 @@ of 2, and file token coverage: precision 23/88 with recall
 hub.rs and proto.rs entries matching more query tokens). An
 expanded corpus of 12 further tasks over the same snapshots
 measured precision 9/71 and recall 9/12 before, and precision
-12/62 with recall 12/12 after. The corpora are local snapshots,
-not a public benchmark, and precision is file-level at step 0
-only; that limit is stated, not papered over.
+12/62 with recall 12/12 after. Those task lists were never
+committed, so ADR-608 supersedes them with a committed corpus
+(`eval/orient-corpus.json`, runner `eval/orient_corpus.py`):
+72 tasks over the same four repos (44 tuning, 28 held out,
+authored and frozen before tuning; held-out read aggregate-only
+until the change froze), 4000-byte step 0. Before ADR-608:
+tuning precision 44/224 with recall 44/52, held-out precision
+23/142 with recall 23/28. The measured losses were weak task
+mentions exempted from the step floor (45 false-positive files
+below the floor beside no true positive on tuning), test files
+filling the first chunk (the `_tests` suffix also escaped the
+test classifier), and module re-export files. After: tuning
+precision 45/145 with recall 45/52, held-out precision 24/94
+with recall 24/28; the fixture corpus is unchanged at
+precision 23/26 with recall 23/26, and the old transport.rs
+query now reveals both transport.rs and proto.rs (precision
+2/4 on that task). The corpora are local snapshots, not a
+public benchmark, and precision is file-level at step 0 only;
+that limit is stated, not papered over.
 
 ```bash
 vibe-assembly-agent orient --query "how does routing work" --budget-bytes 20000 --json
@@ -1647,7 +1665,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1783 tests (1781 passing locally; 2 pre-existing sandbox
+Current workspace: **1784 tests (1782 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
