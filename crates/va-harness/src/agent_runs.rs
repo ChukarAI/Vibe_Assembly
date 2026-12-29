@@ -4351,10 +4351,80 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                 .map(|count| u64::from(*count))
                 .sum::<u64>()
                     <= summary.events_seen as u64;
+                // ADR-602: the digest states the
+                // gate decision strings and
+                // stated-once lists its builder
+                // stamped, beside the counters
+                // ADR-601 bounds. The builder
+                // stamps the baseline as its
+                // source beside its stated
+                // detail, the selection as the
+                // selected count of the known
+                // total beside its reason, and
+                // each list once per file or
+                // test, the fixed names trimmed
+                // as the update events stated
+                // them. An absent string (the
+                // pre-field shape), a detail
+                // carrying its own colon, a zero
+                // selection, and a
+                // separator-variant touched
+                // spelling bind as before; the
+                // reason wording beyond stated
+                // is not re-derived here.
+                let decisions_bind = {
+                    let once_each = |list: &[String]| {
+                        list.iter()
+                            .enumerate()
+                            .all(|(index, entry)| !list[..index].contains(entry))
+                    };
+                    let baseline_bind = summary.gate_baseline.is_empty()
+                        || summary.gate_baseline.split_once(": ").is_some_and(
+                            |(source, detail)| {
+                                matches!(
+                                    source,
+                                    "captured" | "cache" | "config" | "off" | "skipped" | "resumed"
+                                ) && !detail.trim().is_empty()
+                            },
+                        );
+                    let selection_bind = summary.test_selection.is_empty()
+                        || summary
+                            .test_selection
+                            .strip_prefix("selected ")
+                            .and_then(|rest| rest.split_once(" of "))
+                            .and_then(|(selected, rest)| {
+                                rest.split_once(" tests first (")
+                                    .and_then(|(total, reason)| {
+                                        reason
+                                            .strip_suffix(')')
+                                            .map(|reason| (selected, total, reason))
+                                    })
+                            })
+                            .is_some_and(|(selected, total, reason)| {
+                                let canonical = |text: &str| {
+                                    text.parse::<usize>()
+                                        .is_ok_and(|count| count.to_string() == text)
+                                };
+                                canonical(selected)
+                                    && canonical(total)
+                                    && selected.parse::<usize>().unwrap_or(usize::MAX)
+                                        <= total.parse::<usize>().unwrap_or(0)
+                                    && !reason.trim().is_empty()
+                            });
+                    once_each(&summary.files_touched)
+                        && once_each(&summary.baseline_fixed_tests)
+                        && summary
+                            .baseline_fixed_tests
+                            .iter()
+                            .all(|name| !name.trim().is_empty() && name.trim() == name)
+                        && baseline_bind
+                        && selection_bind
+                };
                 trio_binds
                     && counts_bind
                     && usage_bind
                     && log_counters_bind
+                    && decisions_bind
                     && summary.status == *status
                     && summary.error == *error
                     && summary.error_kind == *error_kind
@@ -22127,6 +22197,140 @@ mod tests {
         append_event(&root, "run-summary-counters", &impossible[0]);
         append_event(&root, "run-summary-counters", &impossible[21]);
         let (events, skipped) = read_events(&root, "run-summary-counters").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn terminal_summary_must_state_decisions_its_builder_stamped() {
+        // ADR-602: the embedded digest states the
+        // gate decision strings and stated-once
+        // lists its builder stamped, beside the
+        // counters ADR-601 bounds. The boundary
+        // judged the digest's counts, usage, and
+        // counters, never its gate_baseline and
+        // test_selection strings or its touched
+        // and baseline-fixed lists beside
+        // themselves, so a crafted log stating a
+        // baseline from no source, a selection of
+        // more tests than known, a touched file
+        // twice, and a fixed test twice read
+        // clean, and the replay certified gate
+        // decisions no writer made. The one
+        // builder stamps the baseline as its
+        // source beside its stated detail, the
+        // selection as the selected count of the
+        // known total beside its reason, and
+        // each list once per file or test, the
+        // fixed names trimmed as the update
+        // events stated them. An absent string
+        // (the pre-field shape), a detail
+        // carrying its own colon, a zero
+        // selection, and a separator-variant
+        // touched spelling bind as before; the
+        // reason wording beyond stated is not
+        // re-derived here.
+        let root = temp_root("event-terminal-summary-decisions");
+        let mut record = RunRecord::new("run-summary-decisions", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.steps = 1;
+        record.patches = 1;
+        record.verifications = 1;
+        record.cost_micros = 100;
+        record.duration_ms = 50;
+        record.files_touched = vec!["src/lib.rs".to_string()];
+        record.error = Some("ended".to_string());
+        record.error_kind = Some("error".to_string());
+        record.stop_reason = Some(StopReason::Other);
+        record.failure_category = Some(FailureCategory::Unclassified);
+        record.finished_at_ms = Some(record.started_at_ms);
+        save_record(&root, &record).unwrap();
+        let base = summarize_run(&root, "run-summary-decisions").unwrap();
+        let detail = base.next_action_detail.clone();
+        let finished = |summary: RunSummary| {
+            AgentEvent::new(
+                "run-summary-decisions",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: "error".to_string(),
+                    steps: 1,
+                    patches: 1,
+                    verifications: 1,
+                    cost_micros: 100,
+                    duration_ms: 50,
+                    files_touched: vec!["src/lib.rs".to_string()],
+                    error: Some("ended".to_string()),
+                    error_kind: Some("error".to_string()),
+                    stop_reason: StopReason::Other,
+                    budget_kind: None,
+                    failure_category: Some(FailureCategory::Unclassified),
+                    next_action: NextAction::Inspect,
+                    next_action_detail: detail.clone(),
+                    summary: Some(Box::new(summary)),
+                },
+            )
+        };
+        let mut boundary = base.clone();
+        boundary.files_touched.push("src/main.rs".to_string());
+        boundary.baseline_fixed_tests = vec!["tests::old".to_string(), "tests::older".to_string()];
+        boundary.gate_baseline = "captured: ran the gate before the first patch".to_string();
+        boundary.test_selection = "selected 3 of 40 tests first (graph-connected to 2 \
+                                   changed file(s); full suite still runs before review)"
+            .to_string();
+        let mut stated_shapes = base.clone();
+        stated_shapes.gate_baseline = "skipped: chat mode: no gate runs".to_string();
+        stated_shapes.test_selection =
+            "selected 0 of 0 tests first (always_full opt-out; full suite alone)".to_string();
+        stated_shapes.files_touched.push("src\\main.rs".to_string());
+        let stated = [
+            finished(base.clone()),
+            finished(boundary),
+            finished(stated_shapes),
+        ];
+        let mutated = |change: &dyn Fn(&mut RunSummary)| {
+            let mut summary = base.clone();
+            change(&mut summary);
+            finished(summary)
+        };
+        let impossible = [
+            mutated(&|s| s.files_touched.push("src/lib.rs".to_string())),
+            mutated(&|s| s.baseline_fixed_tests = vec![" ".to_string()]),
+            mutated(&|s| s.baseline_fixed_tests = vec![" tests::old".to_string()]),
+            mutated(&|s| {
+                s.baseline_fixed_tests = vec!["tests::old".to_string(), "tests::old".to_string()]
+            }),
+            mutated(&|s| s.gate_baseline = "banana: ran the gate".to_string()),
+            mutated(&|s| s.gate_baseline = "captured: ".to_string()),
+            mutated(&|s| s.gate_baseline = "captured ran the gate".to_string()),
+            mutated(&|s| s.gate_baseline = ": ran the gate".to_string()),
+            mutated(&|s| s.test_selection = "selected 41 of 40 tests first (stated)".to_string()),
+            mutated(&|s| s.test_selection = "selected 03 of 40 tests first (stated)".to_string()),
+            mutated(&|s| s.test_selection = "selected 3 of 40 tests first ()".to_string()),
+            mutated(&|s| s.test_selection = "3 of 40 selected".to_string()),
+            mutated(&|s| s.test_selection = "selected 3 of 40 tests first (stated".to_string()),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-summary-decisions"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-summary-decisions").unwrap();
+        assert_eq!(events.len(), stated.len(), "only the stamped digests bind");
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the unstamped digests skip and count"
+        );
+        append_event(&root, "run-summary-decisions", &impossible[0]);
+        append_event(&root, "run-summary-decisions", &impossible[8]);
+        let (events, skipped) = read_events(&root, "run-summary-decisions").unwrap();
         assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
