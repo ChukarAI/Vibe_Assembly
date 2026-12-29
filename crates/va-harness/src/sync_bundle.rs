@@ -80,6 +80,31 @@
 //! the bundle does not advertise which secret files exist)
 //! and again on import (a crafted bundle naming a denied
 //! path is rejected whole, before any write).
+//!
+//! ADR-611 (sync safety): the bundle is plaintext and
+//! unauthenticated, and every report states that in exact
+//! words (`encryption: "none"` plus
+//! `SYNC_PLAINTEXT_WARNING`) because the checksums are
+//! unkeyed SHA-256 — they detect corruption, and an editor
+//! who reseals them produces a bundle that imports. No
+//! authenticated encryption is claimed: the tree holds no
+//! AEAD, HMAC, KDF, CSPRNG, or key store to build one
+//! from, and hand-rolling those primitives plus inventing
+//! phone/desktop key sharing and recovery in a launch
+//! wave would be inventing crypto. What landed instead:
+//! embedded file contents carrying a high-confidence
+//! secret shape (private-key block, known token prefixes)
+//! are omitted at export with the omission stated, chat
+//! and run payloads carrying one are named in the report
+//! warnings (never the value), inspect/import name
+//! secret-shaped material a bundle carries, and the
+//! bundle file, imported contents, and imported chat
+//! files land owner-only on Unix. The scanner is a narrow
+//! shape check, not a proof that no secret travels: a
+//! secret in an unlisted shape, or in a chat the user
+//! exports anyway after the warning, still travels in
+//! plaintext. Old schema-v1 bundles import unchanged; the
+//! warning fields live in reports, not in the file.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -107,6 +132,174 @@ pub const SYNC_BUNDLE_FORMAT: &str = "vibe-assembly-sync-bundle";
 pub const SYNC_SCHEMA_VERSION: u64 = 1;
 /// Suggested bundle file suffix (a plain JSONL file).
 pub const SYNC_BUNDLE_SUFFIX: &str = ".va-sync.jsonl";
+
+/// ADR-611: the exact plaintext warning every sync report
+/// (export, inspect, import; CLI human and `--json`, MCP)
+/// states. One constant so no surface can soften it.
+pub const SYNC_PLAINTEXT_WARNING: &str = "plaintext bundle: not encrypted and not authenticated; anyone who can read the file can read every conversation, run record, and included file content in it, and anyone who can edit it can reseal the checksums. Move and store it only by a channel you trust.";
+
+fn default_encryption() -> String {
+    "none".to_string()
+}
+
+fn default_plaintext_warning() -> String {
+    SYNC_PLAINTEXT_WARNING.to_string()
+}
+
+/// High-confidence secret shapes in raw bytes (ADR-611):
+/// a private-key block header and known token prefixes at
+/// real-token lengths. Deliberately narrow — generic
+/// `key = value` shapes false-positive all over ordinary
+/// code — and placeholder-shaped tokens (example /
+/// placeholder / changeme / your- / xxxx / redacted) do
+/// not count. Returns shape names only, never values, so
+/// a warning can name what was found without stating it.
+/// This is a shape check, not a proof of absence.
+pub fn secret_shaped_kinds(bytes: &[u8]) -> Vec<&'static str> {
+    fn placeholder(token: &[u8]) -> bool {
+        let lowered: Vec<u8> = token.iter().map(u8::to_ascii_lowercase).collect();
+        [
+            "example",
+            "placeholder",
+            "changeme",
+            "your-",
+            "your_",
+            "xxxx",
+            "redacted",
+        ]
+        .iter()
+        .any(|word| {
+            lowered
+                .windows(word.len())
+                .any(|window| window == word.as_bytes())
+        })
+    }
+    fn token_after<'a>(bytes: &'a [u8], prefix: &[u8], min_tail: usize) -> Vec<&'a [u8]> {
+        let mut found = Vec::new();
+        if bytes.len() < prefix.len() {
+            return found;
+        }
+        for start in 0..=bytes.len() - prefix.len() {
+            if &bytes[start..start + prefix.len()] != prefix {
+                continue;
+            }
+            let tail_start = start + prefix.len();
+            let mut end = tail_start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+            {
+                end += 1;
+            }
+            if end - tail_start >= min_tail {
+                found.push(&bytes[start..end]);
+            }
+        }
+        found
+    }
+    let mut kinds: Vec<&'static str> = Vec::new();
+    // Private-key block: header shape alone is definitive.
+    if bytes.windows(11).any(|w| w == b"PRIVATE KEY")
+        && bytes.windows(10).any(|w| w == b"-----BEGIN")
+    {
+        kinds.push("private-key block");
+    }
+    let checks: &[(&[u8], usize, &'static str)] = &[
+        (b"ghp_", 36, "GitHub token"),
+        (b"gho_", 36, "GitHub token"),
+        (b"ghu_", 36, "GitHub token"),
+        (b"ghs_", 36, "GitHub token"),
+        (b"ghr_", 36, "GitHub token"),
+        (b"github_pat_", 50, "GitHub token"),
+        (b"sk-", 32, "API key (sk-)"),
+        (b"AKIA", 16, "AWS access key id"),
+        (b"AIza", 35, "Google API key"),
+        (b"xoxb-", 10, "Slack token"),
+        (b"xoxp-", 10, "Slack token"),
+        (b"xoxa-", 10, "Slack token"),
+        (b"xoxr-", 10, "Slack token"),
+        (b"xoxs-", 10, "Slack token"),
+    ];
+    for (prefix, min_tail, kind) in checks {
+        if kinds.contains(kind) {
+            continue;
+        }
+        if token_after(bytes, prefix, *min_tail)
+            .iter()
+            .any(|token| !placeholder(token))
+        {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
+fn secret_shaped_warning(section: &str, id: &str, kinds: &[&str]) -> String {
+    format!(
+        "{section} {id} carries secret-shaped material ({}); it travels in plaintext in this bundle - remove it before sharing the bundle",
+        kinds.join(", ")
+    )
+}
+
+/// Write one bundle file owner-only (ADR-611), shared by
+/// CLI and MCP so the surfaces cannot drift. A symlink
+/// destination resolves to its target (the operator named
+/// it); the landed file never inherits a wider mode.
+pub fn write_bundle_file(path: &Path, text: &str) -> Result<(), SyncError> {
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => path
+            .canonicalize()
+            .map_err(|e| SyncError::new("io", format!("cannot write {}: {e}", path.display())))?,
+        Ok(_) => {
+            return Err(SyncError::new(
+                "io",
+                format!(
+                    "{} is not a regular file; refusing to write it",
+                    path.display()
+                ),
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+            let canonical_parent = match parent {
+                Some(parent) => parent.canonicalize().map_err(|e| {
+                    SyncError::new("io", format!("cannot write {}: {e}", path.display()))
+                })?,
+                None => std::env::current_dir()
+                    .and_then(|cwd| cwd.canonicalize())
+                    .map_err(|e| {
+                        SyncError::new("io", format!("cannot write {}: {e}", path.display()))
+                    })?,
+            };
+            let Some(name) = path.file_name() else {
+                return Err(SyncError::new(
+                    "io",
+                    format!(
+                        "{} does not name a file; refusing to write it",
+                        path.display()
+                    ),
+                ));
+            };
+            canonical_parent.join(name)
+        }
+        Err(e) => {
+            return Err(SyncError::new(
+                "io",
+                format!("cannot write {}: {e}", path.display()),
+            ))
+        }
+    };
+    if std::fs::metadata(&target).is_ok_and(|meta| !meta.is_file()) {
+        return Err(SyncError::new(
+            "io",
+            format!(
+                "{} is not a regular file; refusing to write it",
+                path.display()
+            ),
+        ));
+    }
+    va_core::runtime::AtomicStateSync::write_atomic_owner_only(&target, text.as_bytes())
+        .map_err(|e| SyncError::new("io", format!("cannot write {}: {e}", path.display())))
+}
 
 /// Bounds, fail-closed: a workspace beyond them refuses to
 /// export rather than silently truncating the manifest.
@@ -521,6 +714,16 @@ pub struct ExportReport {
     pub skipped_non_utf8_paths: usize,
     pub bundle_bytes: usize,
     pub bundle_checksum: String,
+    /// ADR-611: always `none` in schema v1; stated so no
+    /// consumer can read a stronger claim into the report.
+    #[serde(default = "default_encryption")]
+    pub encryption: String,
+    #[serde(default = "default_plaintext_warning")]
+    pub plaintext_warning: String,
+    /// Chat/run payloads carrying a high-confidence secret
+    /// shape, named by section and id, never by value.
+    #[serde(default)]
+    pub secret_shaped_warnings: Vec<String>,
 }
 
 /// What `inspect` verified about a bundle without importing.
@@ -539,7 +742,15 @@ pub struct InspectReport {
     pub entry_count: usize,
     pub bundle_checksum: String,
     /// Every entry checksum and the trailer checksum matched.
+    /// Unkeyed checksums detect corruption, not an editor
+    /// who reseals them; see `plaintext_warning`.
     pub checksums_verified: bool,
+    #[serde(default = "default_encryption")]
+    pub encryption: String,
+    #[serde(default = "default_plaintext_warning")]
+    pub plaintext_warning: String,
+    #[serde(default)]
+    pub secret_shaped_warnings: Vec<String>,
 }
 
 /// One stated merge conflict: the local side won, nothing
@@ -574,6 +785,12 @@ pub struct ImportReport {
     pub conflicts: Vec<SyncConflict>,
     pub notes: Vec<String>,
     pub changed: bool,
+    #[serde(default = "default_encryption")]
+    pub encryption: String,
+    #[serde(default = "default_plaintext_warning")]
+    pub plaintext_warning: String,
+    #[serde(default)]
+    pub secret_shaped_warnings: Vec<String>,
 }
 
 /// Export switches. Contents are opt-in; the timestamp is
@@ -858,11 +1075,6 @@ pub fn export_bundle(
                 );
                 content_omitted.push(format!("{rel_text}: {reason}"));
                 payload.insert("content_omitted".into(), Value::String(reason));
-            } else if content_bytes + size > MAX_CONTENT_TOTAL_BYTES {
-                let reason =
-                    format!("contents total would exceed the {MAX_CONTENT_TOTAL_BYTES}-byte cap");
-                content_omitted.push(format!("{rel_text}: {reason}"));
-                payload.insert("content_omitted".into(), Value::String(reason));
             } else {
                 let bytes = va_core::router::read_bounded_bytes(path, MAX_CONTENT_FILE_BYTES)
                     .map_err(|e| SyncError::new("io", format!("cannot read {rel_text}: {e}")))?;
@@ -875,12 +1087,35 @@ pub fn export_bundle(
                         ),
                     ));
                 }
-                content_files += 1;
-                content_bytes += size;
-                payload.insert(
-                    "content_base64".into(),
-                    Value::String(base64_encode(&bytes)),
-                );
+                // ADR-611: the denylist judges names; a
+                // secret inside an innocently named file
+                // (or a hardlink alias of a denied file)
+                // used to travel base64-encoded in a
+                // plaintext bundle. Secret-shaped contents
+                // are omitted, stated, and never embedded;
+                // the manifest entry (path/size/hash) stays.
+                let kinds = secret_shaped_kinds(&bytes);
+                if !kinds.is_empty() {
+                    let reason = format!(
+                        "contents carry secret-shaped material ({}); omitted so the secret does not travel in a plaintext bundle - remove it, or rename the file to a secret-denied path",
+                        kinds.join(", ")
+                    );
+                    content_omitted.push(format!("{rel_text}: {reason}"));
+                    payload.insert("content_omitted".into(), Value::String(reason));
+                } else if content_bytes + size > MAX_CONTENT_TOTAL_BYTES {
+                    let reason = format!(
+                        "contents total would exceed the {MAX_CONTENT_TOTAL_BYTES}-byte cap"
+                    );
+                    content_omitted.push(format!("{rel_text}: {reason}"));
+                    payload.insert("content_omitted".into(), Value::String(reason));
+                } else {
+                    content_files += 1;
+                    content_bytes += size;
+                    payload.insert(
+                        "content_base64".into(),
+                        Value::String(base64_encode(&bytes)),
+                    );
+                }
             }
         }
         manifest_entries.push(Value::Object(payload));
@@ -900,9 +1135,14 @@ pub fn export_bundle(
             "manifest_files": manifest_entries.len(),
         },
     });
+    let mut secret_shaped_warnings: Vec<String> = Vec::new();
     let mut lines: Vec<String> = vec![canonical_json(&header)];
     for conversation in &conversations {
         let payload = chat_payload(conversation)?;
+        let kinds = secret_shaped_kinds(canonical_json(&payload).as_bytes());
+        if !kinds.is_empty() {
+            secret_shaped_warnings.push(secret_shaped_warning("chat", &conversation.id, &kinds));
+        }
         lines.push(canonical_json(&serde_json::json!({
             "type": "chat",
             "id": conversation.id,
@@ -912,6 +1152,10 @@ pub fn export_bundle(
     }
     for record in &records {
         let payload = run_payload(record)?;
+        let kinds = secret_shaped_kinds(canonical_json(&payload).as_bytes());
+        if !kinds.is_empty() {
+            secret_shaped_warnings.push(secret_shaped_warning("run", &record.run_id, &kinds));
+        }
         lines.push(canonical_json(&serde_json::json!({
             "type": "run",
             "id": record.run_id,
@@ -961,6 +1205,9 @@ pub fn export_bundle(
         skipped_non_utf8_paths: walk.skipped_non_utf8_paths,
         bundle_bytes: body.len(),
         bundle_checksum,
+        encryption: default_encryption(),
+        plaintext_warning: default_plaintext_warning(),
+        secret_shaped_warnings,
     };
     Ok((body, report))
 }
@@ -993,6 +1240,9 @@ pub struct ParsedBundle {
     pub manifest: Vec<BundleManifestFile>,
     pub entry_count: usize,
     pub bundle_checksum: String,
+    /// ADR-611: secret-shaped material the bundle carries,
+    /// named by section and id, never by value.
+    pub secret_shaped_warnings: Vec<String>,
 }
 
 fn corrupt(message: impl Into<String>) -> SyncError {
@@ -1624,6 +1874,7 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
     let mut runs: Vec<RunRecord> = Vec::new();
     let mut manifest: Vec<BundleManifestFile> = Vec::new();
     let mut content_total: u64 = 0;
+    let mut secret_shaped_warnings: Vec<String> = Vec::new();
     let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
     for (index, line) in entry_lines.iter().enumerate() {
         let line_number = index + 2;
@@ -1654,15 +1905,35 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
                 "{context} duplicates {kind} {id}; a bundle carries each id once"
             )));
         }
+        // ADR-611: name secret-shaped material the bundle
+        // carries on the receiving side too. Chat/run
+        // payloads are scanned as stated; manifest contents
+        // are scanned after decoding below via the parsed
+        // entry, so base64 cannot hide the shape.
+        if kind == "chat" || kind == "run" {
+            let kinds = secret_shaped_kinds(canonical_json(&payload).as_bytes());
+            if !kinds.is_empty() {
+                secret_shaped_warnings.push(secret_shaped_warning(&kind, &id, &kinds));
+            }
+        }
         match kind.as_str() {
             "chat" => chats.push(parse_chat_payload(&id, &payload)?),
             "run" => runs.push(parse_run_payload(&id, &payload)?),
-            "manifest_file" => manifest.push(parse_manifest_payload(
-                &id,
-                &payload,
-                includes_contents,
-                &mut content_total,
-            )?),
+            "manifest_file" => {
+                let file =
+                    parse_manifest_payload(&id, &payload, includes_contents, &mut content_total)?;
+                if let Some(content) = &file.content {
+                    let kinds = secret_shaped_kinds(content);
+                    if !kinds.is_empty() {
+                        secret_shaped_warnings.push(secret_shaped_warning(
+                            "manifest file",
+                            &file.path,
+                            &kinds,
+                        ));
+                    }
+                }
+                manifest.push(file);
+            }
             other => {
                 return Err(corrupt(format!(
                     "{context} has unknown entry type `{other}`"
@@ -1743,6 +2014,7 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, SyncError> {
         manifest,
         entry_count,
         bundle_checksum,
+        secret_shaped_warnings,
     })
 }
 
@@ -1774,6 +2046,9 @@ pub fn inspect_bundle(text: &str) -> Result<InspectReport, SyncError> {
         entry_count: bundle.entry_count,
         bundle_checksum: bundle.bundle_checksum.clone(),
         checksums_verified: true,
+        encryption: default_encryption(),
+        plaintext_warning: default_plaintext_warning(),
+        secret_shaped_warnings: bundle.secret_shaped_warnings.clone(),
     })
 }
 
@@ -1984,6 +2259,9 @@ pub fn import_bundle(
         conflicts: Vec::new(),
         notes: Vec::new(),
         changed: false,
+        encryption: default_encryption(),
+        plaintext_warning: default_plaintext_warning(),
+        secret_shaped_warnings: bundle.secret_shaped_warnings.clone(),
     };
 
     // Chats: create new, append missing messages to existing.
@@ -2101,13 +2379,20 @@ pub fn import_bundle(
                             // create_new: a file that appeared
                             // since the state check is never
                             // overwritten either.
-                            let mut handle = std::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&target)
-                                .map_err(|e| {
-                                    io_error(&format!("cannot create {}", target.display()), &e)
-                                })?;
+                            let mut options = std::fs::OpenOptions::new();
+                            options.write(true).create_new(true);
+                            // ADR-611: imported contents land
+                            // owner-only on Unix; the bundle
+                            // was plaintext, the landed file
+                            // need not stay umask-readable.
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::OpenOptionsExt;
+                                options.mode(0o600);
+                            }
+                            let mut handle = options.open(&target).map_err(|e| {
+                                io_error(&format!("cannot create {}", target.display()), &e)
+                            })?;
                             use std::io::Write as _;
                             handle.write_all(content).map_err(|e| {
                                 io_error(&format!("cannot write {}", target.display()), &e)
@@ -3507,5 +3792,238 @@ mod tests {
         let error = parse_bundle(&bundle).unwrap_err();
         assert!(error.message.contains("run cap"), "error: {error}");
         assert!(inspect_bundle(&bundle).is_err());
+    }
+
+    #[test]
+    fn secret_shaped_contents_omitted_and_payloads_warned_without_stating_values() {
+        // ADR-611: the denylist judges names, so a secret
+        // inside an innocently named file, chat, or run used
+        // to travel silently in a plaintext bundle. Embedded
+        // contents carrying a high-confidence secret shape
+        // are now omitted (manifest-only, stated); chat/run
+        // payloads are named in the report warnings. The
+        // secret value itself is never stated anywhere.
+        let source = temp_root("secret_shape_src");
+        seed_workspace(&source);
+        let pem =
+            "-----BEGIN PRIVATE KEY-----\nZmFrZS1rZXktbWF0ZXJpYWw=\n-----END PRIVATE KEY-----\n";
+        std::fs::write(source.join("config.txt"), pem).unwrap();
+        let gh = format!("ghp_{}", "A1".repeat(18));
+        std::fs::write(source.join("notes.txt"), format!("token {gh}\n")).unwrap();
+        let placeholder = format!("sk-example{}", "x".repeat(28));
+        std::fs::write(
+            source.join("placeholder.txt"),
+            format!("key = {placeholder}\n"),
+        )
+        .unwrap();
+        let aws = format!("AKIA{}", "1234567890ABCDEF");
+        append_message(
+            &source,
+            "chat-alpha",
+            &message(ChatRole::User, &format!("my key is {aws}"), 1_400),
+        )
+        .unwrap();
+
+        let (bundle, report) = export_at(&source, true);
+        // Neither the plain secret nor its base64 travels.
+        assert!(!bundle.contains("PRIVATE KEY"), "PEM header travelled");
+        assert!(!bundle.contains(&base64_encode(pem.as_bytes())));
+        assert!(!bundle.contains(&gh), "github-shaped token travelled");
+        assert!(
+            !bundle.contains(&base64_encode(format!("token {gh}\n").as_bytes())),
+            "github-shaped token travelled base64-encoded"
+        );
+        // The placeholder shape is not a secret: it travels.
+        assert!(bundle.contains(&base64_encode(format!("key = {placeholder}\n").as_bytes())));
+        assert!(
+            report
+                .content_omitted
+                .iter()
+                .any(|line| line.starts_with("config.txt:") && line.contains("secret-shaped")),
+            "omissions: {:?}",
+            report.content_omitted
+        );
+        assert!(
+            report
+                .content_omitted
+                .iter()
+                .any(|line| line.starts_with("notes.txt:") && line.contains("secret-shaped")),
+            "omissions: {:?}",
+            report.content_omitted
+        );
+        let doc = serde_json::to_value(&report).unwrap();
+        let warnings = doc["secret_shaped_warnings"].to_string();
+        assert!(warnings.contains("chat-alpha"), "warnings: {warnings}");
+        assert!(!warnings.contains(&aws), "warning stated the secret value");
+        assert_eq!(doc["encryption"], "none");
+        assert!(
+            doc["plaintext_warning"]
+                .as_str()
+                .unwrap()
+                .contains("not encrypted and not authenticated"),
+            "warning: {doc}"
+        );
+        cleanup(&source);
+    }
+
+    #[test]
+    fn inspect_and_import_reports_state_plaintext_and_secret_shapes() {
+        // ADR-611: inspect/import inherit the same exact
+        // warning, and a bundle carrying secret-shaped chat
+        // material is named on the receiving side too. An
+        // old plaintext bundle (the pre-ADR-611 shape, no
+        // warning fields inside the file) still imports.
+        let source = temp_root("warn_src");
+        let target = temp_root("warn_dst");
+        seed_workspace(&source);
+        let aws = format!("AKIA{}", "1234567890ABCDEF");
+        append_message(
+            &source,
+            "chat-alpha",
+            &message(ChatRole::User, &format!("key {aws}"), 1_400),
+        )
+        .unwrap();
+        let (bundle, _) = export_at(&source, false);
+
+        let inspect = serde_json::to_value(inspect_bundle(&bundle).unwrap()).unwrap();
+        assert_eq!(inspect["encryption"], "none");
+        assert!(inspect["plaintext_warning"]
+            .as_str()
+            .unwrap()
+            .contains("not encrypted and not authenticated"));
+        assert!(inspect["secret_shaped_warnings"]
+            .to_string()
+            .contains("chat-alpha"));
+        assert!(!inspect.to_string().contains(&aws.replace("AKIA", "AKIA ")));
+
+        let import = serde_json::to_value(
+            import_bundle(&target, &bundle, &ImportOptions::default()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(import["encryption"], "none");
+        assert!(import["plaintext_warning"]
+            .as_str()
+            .unwrap()
+            .contains("reseal the checksums"));
+        assert!(import["secret_shaped_warnings"]
+            .to_string()
+            .contains("chat-alpha"));
+        cleanup(&source);
+        cleanup(&target);
+    }
+
+    #[test]
+    fn hostile_secret_shapes_never_enter_the_bundle() {
+        // ADR-611 proof: seeded secrets under hostile name
+        // shapes (nested, case-folded, compound, denied
+        // directory, symlink alias, hardlink alias) never
+        // enter the bundle plain or base64-encoded, with
+        // contents opted in.
+        let source = temp_root("hostile_secret_src");
+        seed_workspace(&source);
+        let marker = "seeded-secret-marker-526";
+        for rel in [
+            ".env",
+            ".ENV",
+            "sub/.env.local",
+            "prod-credentials.json",
+            "my-secrets.yaml",
+            ".ssh/id_ed25519",
+            "certs/server.pem",
+            "keys/api-key.txt",
+        ] {
+            let path = source.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{marker}\n")).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(source.join(".env"), source.join("innocent-link.txt"))
+                .unwrap();
+            // A hardlink alias has an innocent name and the
+            // secret's bytes; only the content scan stops it.
+            std::fs::write(
+                source.join(".env"),
+                "-----BEGIN PRIVATE KEY-----\nZmFrZQ==\n-----END PRIVATE KEY-----\n",
+            )
+            .unwrap();
+            std::fs::hard_link(source.join(".env"), source.join("innocent-hardlink.txt")).unwrap();
+        }
+        let (bundle, report) = export_at(&source, true);
+        assert!(!bundle.contains(marker), "seeded secret travelled");
+        assert!(
+            !bundle.contains(&base64_encode(format!("{marker}\n").as_bytes())),
+            "seeded secret travelled base64-encoded"
+        );
+        assert!(!bundle.contains("PRIVATE KEY"), "hardlinked PEM travelled");
+        for denied in [".env", ".ENV", "prod-credentials.json", "my-secrets.yaml"] {
+            assert!(
+                report.denied_paths.iter().any(|path| path == denied),
+                "{denied} not stated denied: {:?}",
+                report.denied_paths
+            );
+        }
+        cleanup(&source);
+    }
+
+    #[test]
+    fn resealed_tamper_and_old_replay_are_stated_not_authenticated() {
+        // ADR-611 honesty pin: checksums are unkeyed, so an
+        // editor who reseals entry + trailer checksums
+        // produces a bundle that imports; the report must
+        // state that instead of implying authentication.
+        // Replaying an older bundle after a newer one never
+        // regresses the merged thread.
+        let source = temp_root("replay_src");
+        let target = temp_root("replay_dst");
+        seed_workspace(&source);
+        let (old_bundle, _) = export_at(&source, false);
+        append_message(
+            &source,
+            "chat-alpha",
+            &message(ChatRole::User, "newer turn", 1_400),
+        )
+        .unwrap();
+        let (new_bundle, _) = export_at(&source, false);
+        import_bundle(&target, &new_bundle, &ImportOptions::default()).unwrap();
+        let replay = import_bundle(&target, &old_bundle, &ImportOptions::default()).unwrap();
+        assert!(!replay.changed, "old replay changed state: {replay:?}");
+        let chat = load_conversation(&target, "chat-alpha").unwrap();
+        assert_eq!(chat.messages.len(), 4);
+
+        // Resealed tamper: edited chat text with both
+        // checksums recomputed imports into a fresh target,
+        // and the import report states the reseal fact.
+        let fresh = temp_root("reseal_dst");
+        let mut lines: Vec<Value> = old_bundle
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let entry = lines
+            .iter_mut()
+            .find(|entry| entry["type"] == "chat")
+            .unwrap();
+        entry["payload"]["messages"][1]["text"] = Value::String("tampered".to_string());
+        entry["checksum"] = Value::String(entry_checksum(&entry["payload"]));
+        let body: String = lines[..lines.len() - 1]
+            .iter()
+            .map(|line| format!("{}\n", canonical_json(line)))
+            .collect();
+        let last = lines.len() - 1;
+        lines[last]["bundle_checksum"] =
+            Value::String(format!("sha256:{}", sha256_hex(body.as_bytes())));
+        let forged = format!("{body}{}\n", canonical_json(&lines[last]));
+        let report = import_bundle(&fresh, &forged, &ImportOptions::default()).unwrap();
+        let doc = serde_json::to_value(&report).unwrap();
+        assert!(
+            doc["plaintext_warning"]
+                .as_str()
+                .unwrap()
+                .contains("reseal the checksums"),
+            "warning: {doc}"
+        );
+        cleanup(&source);
+        cleanup(&target);
+        cleanup(&fresh);
     }
 }

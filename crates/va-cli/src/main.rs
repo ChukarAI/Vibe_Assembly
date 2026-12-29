@@ -39,8 +39,8 @@ use va_harness::engine::{Engine, EngineError, StagnationPolicy};
 use va_harness::live_planner::{LivePlannerConfig, LiveRouterPlanner};
 use va_harness::session::{ContextWindowConfig, NodeKind, Session};
 use va_harness::sync_bundle::{
-    export_bundle, import_bundle, inspect_bundle, read_bundle_text, ExportOptions, ImportOptions,
-    SyncError,
+    export_bundle, import_bundle, inspect_bundle, read_bundle_text, write_bundle_file,
+    ExportOptions, ImportOptions, SyncError,
 };
 
 use render::{queue_lines, role_icon, Palette};
@@ -219,7 +219,8 @@ enum ChatAction {
 /// channel; the phone counterpart (Vibe Chat) is pending.
 #[derive(Subcommand)]
 enum SyncAction {
-    /// Export this workspace to a sync bundle file (refuses
+    /// Export this workspace to a plaintext sync bundle
+    /// file (not encrypted, not authenticated; refuses
     /// to overwrite an existing file without --force, and
     /// refuses a destination inside .ai/ or at a secret
     /// path; a previous bundle at the destination is kept
@@ -239,7 +240,8 @@ enum SyncAction {
         #[arg(long)]
         json: bool,
     },
-    /// Import a sync bundle: append-only merge, conflicts
+    /// Import a plaintext sync bundle (not encrypted, not
+    /// authenticated): append-only merge, conflicts
     /// stated, never a silent overwrite; re-importing the
     /// same bundle changes nothing (a secret-looking bundle
     /// path refuses, symlink included)
@@ -257,8 +259,10 @@ enum SyncAction {
         #[arg(long)]
         json: bool,
     },
-    /// Verify a sync bundle (schema + every checksum) and
-    /// summarize it without importing anything; a stated
+    /// Verify a plaintext sync bundle (schema + every
+    /// checksum; checksums detect corruption, not an
+    /// editor who reseals them) and summarize it without
+    /// importing anything; a stated
     /// field no reader binds refuses instead of being dropped
     /// (a secret-looking bundle path refuses, symlink included)
     Inspect {
@@ -4524,14 +4528,8 @@ fn run_sync(
                 Ok(pair) => pair,
                 Err(error) => return sync_error_exit(&error, global_json || *json),
             };
-            if let Err(e) = va_core::router::write_operator_text(path, &bundle) {
-                return sync_error_exit(
-                    &SyncError {
-                        kind: "io".to_string(),
-                        message: format!("cannot write bundle {}: {e}", path.display()),
-                    },
-                    global_json || *json,
-                );
+            if let Err(error) = write_bundle_file(path, &bundle) {
+                return sync_error_exit(&error, global_json || *json);
             }
             if global_json || *json {
                 let mut value = serde_json::to_value(&report).unwrap_or_default();
@@ -4584,6 +4582,10 @@ fn run_sync(
                 );
             }
             println!("  checksum {}", report.bundle_checksum);
+            println!("  ⚠ {}", report.plaintext_warning);
+            for warning in &report.secret_shaped_warnings {
+                println!("  ⚠ {warning}");
+            }
             println!(
                 "  Move the file to the other device and run `sync import` there.                  Live transport (Vibe Grid) and the phone counterpart (Vibe Chat)                  are pending — this format is beta."
             );
@@ -4659,6 +4661,10 @@ fn run_sync(
             for note in &report.notes {
                 println!("  {note}");
             }
+            println!("  ⚠ {}", report.plaintext_warning);
+            for warning in &report.secret_shaped_warnings {
+                println!("  ⚠ {warning}");
+            }
             ExitCode::SUCCESS
         }
         SyncAction::Inspect { path, json } => {
@@ -4697,6 +4703,10 @@ fn run_sync(
                 "  {} entries, checksums verified, bundle {}",
                 report.entry_count, report.bundle_checksum
             );
+            println!("  ⚠ {}", report.plaintext_warning);
+            for warning in &report.secret_shaped_warnings {
+                println!("  ⚠ {warning}");
+            }
             ExitCode::SUCCESS
         }
     }

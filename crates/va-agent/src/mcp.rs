@@ -129,8 +129,8 @@ use va_harness::repomap::{OrientRequest, RepoMap};
 use va_harness::review::parse_unified_diff;
 use va_harness::session::{NodeKind, Session};
 use va_harness::sync_bundle::{
-    export_bundle, import_bundle, inspect_bundle, read_bundle_text, ExportOptions, ImportOptions,
-    SyncError,
+    export_bundle, import_bundle, inspect_bundle, read_bundle_text, write_bundle_file,
+    ExportOptions, ImportOptions, SyncError,
 };
 
 use crate::doctor::{
@@ -1001,7 +1001,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_sync_export",
-            "description": "Export a sync bundle (ADR-114, beta): the bundle is plaintext JSONL with no transport and no encryption, so move it only by a channel you trust; conversations, run records (metadata only), and a workspace manifest (paths/sizes/SHA-256) in one checksummed JSONL file at `path` (workspace-relative, confined to the workspace; secret-denied paths are never read or listed, and the bundle target itself may not be a secret path or inside .ai/). File contents travel only with include_contents: true (per-file/total caps stated in the report). Refuses to overwrite an existing bundle without force: true; a previous bundle at the destination is kept out of its own manifest and stated as excluded_destination. Returns the export report. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Export a sync bundle (ADR-114, beta): the bundle is plaintext JSONL with no transport and no encryption, so move it only by a channel you trust; conversations, run records (metadata only), and a workspace manifest (paths/sizes/SHA-256) in one checksummed JSONL file at `path` (workspace-relative, confined to the workspace; secret-denied paths are never read or listed, and the bundle target itself may not be a secret path or inside .ai/). File contents travel only with include_contents: true (per-file/total caps stated in the report; contents carrying a secret shape - private-key block or known token prefix - are omitted and stated, and chat/run payloads carrying one are named in secret_shaped_warnings, never by value). The report states encryption: none and the exact plaintext_warning; the bundle file lands owner-only on Unix. Refuses to overwrite an existing bundle without force: true; a previous bundle at the destination is kept out of its own manifest and stated as excluded_destination. Returns the export report. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1014,7 +1014,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_sync_inspect",
-            "description": "Verify a sync bundle (ADR-114, beta; plaintext, no transport, no encryption) without importing: schema version and every entry + trailer checksum are checked, and the report states origin, section counts, and whether contents are carried. Imports nothing. A corrupt, truncated, edited, or wrong-schema bundle fails closed with a structured error naming the line or entry. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Verify a sync bundle (ADR-114, beta; plaintext, no transport, no encryption) without importing: schema version and every entry + trailer checksum are checked, and the report states origin, section counts, whether contents are carried, encryption: none with the exact plaintext_warning (checksums are unkeyed: they detect corruption, not an editor who reseals them), and secret_shaped_warnings naming any secret-shaped material the bundle carries. Imports nothing. A corrupt, truncated, edited, or wrong-schema bundle fails closed with a structured error naming the line or entry. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1025,7 +1025,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_sync_import",
-            "description": "Import a sync bundle (ADR-114, beta; plaintext, no transport, no encryption) into this workspace: append-only merge — new chats/runs are added, existing chats gain only messages they lack, conflicts are stated with the local side kept, nothing is ever overwritten, and re-importing the same bundle is a stated no-change. Workspace files are written only when the bundle carries contents AND apply_contents: true, and then only to paths that do not exist yet. Secret-denied or escaping manifest paths reject the whole bundle before any write. REQUIRES confirm: true — without it the call is refused and nothing is read or written; inspect first with vibe_assembly_sync_inspect. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Import a sync bundle (ADR-114, beta; plaintext, no transport, no encryption) into this workspace: append-only merge — new chats/runs are added, existing chats gain only messages they lack, conflicts are stated with the local side kept, nothing is ever overwritten, and re-importing the same bundle is a stated no-change. Workspace files are written only when the bundle carries contents AND apply_contents: true, and then only to paths that do not exist yet. Secret-denied or escaping manifest paths reject the whole bundle before any write. The report states encryption: none, the exact plaintext_warning, and secret_shaped_warnings; imported contents and chat files land owner-only on Unix. REQUIRES confirm: true — without it the call is refused and nothing is read or written; inspect first with vibe_assembly_sync_inspect. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -5142,12 +5142,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 },
             )
             .map_err(|e| sync_error_json(&e))?;
-            AtomicStateSync::write_atomic(&path, bundle.as_bytes()).map_err(|e| {
-                sync_error_json(&SyncError {
-                    kind: "io".to_string(),
-                    message: format!("cannot write bundle {}: {e}", path.display()),
-                })
-            })?;
+            write_bundle_file(&path, &bundle).map_err(|e| sync_error_json(&e))?;
             let mut doc = serde_json::to_value(&report).unwrap_or(Value::Null);
             doc["bundle_path"] = json!(path.display().to_string());
             doc["beta"] = json!(true);

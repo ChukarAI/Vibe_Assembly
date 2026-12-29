@@ -32,7 +32,7 @@ success or a live task once doctor is green. Human surface:
 `vibe-assembly init .`, `vibe-assembly doctor`,
 `vibe-assembly status`, `vibe-assembly run --offline-mock`.
 
-**Current status:** 1785 tests in the workspace (1783 passing locally; the 2
+**Current status:** 1790 tests in the workspace (1788 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -338,7 +338,16 @@ JSONL bundle (`.va-sync.jsonl`, no transport and no encryption: move it
 only by a channel you trust) carrying your conversations, run metadata, and a
 workspace manifest (paths, sizes, SHA-256 hashes — no file contents unless
 you pass `--include-contents`; secret-denied paths like `.env` are never
-included and are named in the export report). The export destination
+included and are named in the export report). The bundle is not encrypted
+and not authenticated: anyone who can read it can read everything in it,
+and anyone who can edit it can reseal the unkeyed checksums, which detect
+corruption only. Every export/inspect/import report states that in exact
+words (`encryption: "none"` plus the plaintext warning), embedded file
+contents carrying a secret shape (a private-key block or a known token
+prefix) are omitted with the omission stated, chats/runs carrying one are
+named in `secret_shaped_warnings` (never by value), and the bundle file,
+imported contents, and imported chat files land owner-only on Unix. That
+scan is a narrow shape check, not a proof no secret travels. The export destination
 refuses inside `.ai/` or at a secret path, import and inspect refuse a
 secret-looking bundle path (a symlink alias included), and a previous
 bundle at the destination is kept out of its own manifest. Move the file to another
@@ -574,7 +583,7 @@ Chat / Architect remains a hard read-only boundary.
 | `incident-record` / `incident-list` | Incident knowledge base (ADR-427): record symptom/root cause/verified fix/regression guard once, searchable through prior-art; workspace-bound, outside a workspace they refuse and create no partial `.ai/` (ADR-486) |
 | `archive-baseline` | Archive-as-baseline (ADR-429): fingerprint archive + environment; a canary is owed only on drift (`--record` writes the baseline); workspace-bound, outside a workspace it refuses and creates nothing (ADR-486) |
 | `graph` | Dependency graph: import/call edges, cycles, dead-code candidates, symbol path (`graph --json path` names `next_action`: `fix_arguments` for an unknown endpoint, `inspect` for no path within the hop bound, `none` when found, ADR-479), `export-diagram` architecture spec from the workspace manifests (ADR-201, drift-guarded; a secret-looking or `.ai/` state `--check` file refuses with `fix_arguments`, symlink included, ADR-476); `--resolved` serves cached rust-analyzer edges only when every cached edge coheres with the current scan, else it recomputes or falls back to text edges (ADR-389) |
-| `sync export\|import\|inspect` | Local-first sync bundle (beta): conversations, run metadata, workspace manifest in one checksummed plaintext file; no transport, no encryption |
+| `sync export\|import\|inspect` | Local-first sync bundle (beta): conversations, run metadata, workspace manifest in one checksummed plaintext file; no transport, no encryption, not authenticated (checksums detect corruption, not an editor who reseals them); secret-shaped contents omitted and stated |
 | `diagnose` | Run compiler checks and pinpoint errors to block hashes; a failure that pins nothing, or pins only some of its errors, states the bounded command output and the unpinned error count instead of a bare verdict (ADR-444) |
 | `run` | Run the harness execution loop |
 | `prompt <text>` | Run one task in a chosen mode and print the result |
@@ -1687,7 +1696,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1785 tests (1783 passing locally; 2 pre-existing sandbox
+Current workspace: **1790 tests (1788 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

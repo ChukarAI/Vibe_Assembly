@@ -825,21 +825,27 @@ pub fn create_conversation(root: &Path, conversation: &Conversation) -> Result<P
     // create_new, not exists-then-write (ADR-182): two
     // creators racing the same id must not truncate the
     // winner's header and messages.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                format!(
-                    "conversation {} already exists at {}",
-                    conversation.id,
-                    path.display()
-                )
-            } else {
-                format!("cannot write {}: {e}", path.display())
-            }
-        })?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // ADR-611: a conversation file is private history (and
+    // an imported sync chat lands here); owner-only on
+    // Unix, never the umask default.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "conversation {} already exists at {}",
+                conversation.id,
+                path.display()
+            )
+        } else {
+            format!("cannot write {}: {e}", path.display())
+        }
+    })?;
     writeln!(file, "{line}").map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(path)
 }

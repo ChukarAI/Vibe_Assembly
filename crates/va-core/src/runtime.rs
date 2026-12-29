@@ -433,6 +433,27 @@ impl AtomicStateSync {
     /// brand-new target lands owner-only; every caller writes
     /// workspace/state files for the owner.
     pub fn write_atomic(target_path: &Path, content: &[u8]) -> std::io::Result<()> {
+        Self::write_atomic_mode(target_path, content, true)
+    }
+
+    /// Like `write_atomic`, but the landed file is
+    /// owner-only on Unix even when it replaces a
+    /// world-readable file (ADR-611): a plaintext sync
+    /// bundle must not inherit a previous file's wider
+    /// mode. The temp is created 0600 and never widened,
+    /// so there is no readable window. Non-Unix keeps the
+    /// rename-only behaviour; no ACL is claimed there.
+    pub fn write_atomic_owner_only(target_path: &Path, content: &[u8]) -> std::io::Result<()> {
+        Self::write_atomic_mode(target_path, content, false)
+    }
+
+    fn write_atomic_mode(
+        target_path: &Path,
+        content: &[u8],
+        preserve_mode: bool,
+    ) -> std::io::Result<()> {
+        #[cfg(not(unix))]
+        let _ = preserve_mode;
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
@@ -471,14 +492,21 @@ impl AtomicStateSync {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(target_path) {
-                let mode = meta.permissions().mode() & 0o777;
-                if let Err(e) =
-                    std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(mode))
-                {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(e);
+            if preserve_mode {
+                if let Ok(meta) = std::fs::metadata(target_path) {
+                    let mode = meta.permissions().mode() & 0o777;
+                    if let Err(e) =
+                        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(mode))
+                    {
+                        let _ = std::fs::remove_file(&temp_path);
+                        return Err(e);
+                    }
                 }
+            } else if let Err(e) =
+                std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(e);
             }
         }
 

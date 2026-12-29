@@ -351,3 +351,73 @@ fn sync_corrupt_bundle_fails_with_structured_error() {
     assert_eq!(error["error"]["kind"], "corrupt_bundle");
     let _ = std::fs::remove_dir_all(target.parent().unwrap());
 }
+
+#[test]
+fn sync_surfaces_state_plaintext_and_bundle_lands_owner_only() {
+    // ADR-611: every CLI sync surface states the exact
+    // plaintext warning (human and --json), and the bundle
+    // file lands owner-only even when --force overwrites a
+    // world-readable previous file; imported contents and
+    // chat files land owner-only too.
+    let source = temp_workspace("warn_src");
+    let target = temp_workspace("warn_dst");
+    seed(&source);
+    let bundle = source.parent().unwrap().join("warn.va-sync.jsonl");
+    let bundle_arg = bundle.to_str().unwrap();
+    std::fs::write(&bundle, "previous\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let (ok, stdout, stderr) = run_cli(
+        &source,
+        &[
+            "sync",
+            "export",
+            bundle_arg,
+            "--include-contents",
+            "--force",
+        ],
+    );
+    assert!(ok, "export failed: {stdout} {stderr}");
+    assert!(
+        stdout.contains("not encrypted and not authenticated"),
+        "export human output: {stdout}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&bundle).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "bundle file mode {mode:o}");
+    }
+    let (ok, stdout, stderr) = run_cli(&target, &["sync", "inspect", bundle_arg, "--json"]);
+    assert!(ok, "inspect failed: {stdout} {stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["encryption"], "none");
+    assert!(report["plaintext_warning"]
+        .as_str()
+        .unwrap()
+        .contains("reseal the checksums"));
+    let (ok, stdout, stderr) =
+        run_cli(&target, &["sync", "import", bundle_arg, "--apply-contents"]);
+    assert!(ok, "import failed: {stdout} {stderr}");
+    assert!(
+        stdout.contains("not encrypted and not authenticated"),
+        "import human output: {stdout}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for rel in ["note.txt", ".ai/chats/chat-cli.jsonl"] {
+            let mode = std::fs::metadata(target.join(rel))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{rel} mode {mode:o}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(source.parent().unwrap());
+    let _ = std::fs::remove_dir_all(target.parent().unwrap());
+}

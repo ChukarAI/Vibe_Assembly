@@ -46,8 +46,13 @@ and the MCP-first agent binary.
   without importing. Workspace files are written only with contents
   *and* `--apply-contents`, only to paths that do not exist yet.
   Truncated, edited, or wrong-schema bundles fail closed before anything
-  is written. Live transport (Vibe Grid) and the phone counterpart
-  (Vibe Chat) are pending — the bundle format is the contract both sides
+  is written. The bundle is plaintext and unauthenticated (ADR-611):
+  checksums are unkeyed and detect corruption, not an editor who reseals
+  them; every report states `encryption: "none"` with the exact plaintext
+  warning, secret-shaped embedded contents are omitted and stated,
+  secret-shaped chats/runs are named in `secret_shaped_warnings`, and the
+  bundle/imported files land owner-only on Unix. Live transport (Vibe
+  Grid) and the phone counterpart (Vibe Chat) are pending — the bundle format is the contract both sides
   will speak, which is why this is labelled beta.
 - **Dogfood-proven harness (ADR-109, ADR-110)** — the v2.9.0 known limit
   is closed. Diagnosis found the wall was unbounded reasoning (a 12 KB
