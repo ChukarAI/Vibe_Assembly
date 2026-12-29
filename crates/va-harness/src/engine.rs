@@ -2788,10 +2788,18 @@ impl Engine {
         // Reject traversal, absolute paths, Windows drive-relative
         // prefixes ("C:file" joins onto another drive's cwd), and
         // NTFS alternate data streams ("file.rs:stream").
+        // ADR-607: a rooted path ("/etc/passwd") refuses by its
+        // RootDir component too: on Windows it is rooted but not
+        // absolute, so is_absolute alone let it reach the
+        // canonical backstop instead of refusing here, and the
+        // stated-path judge (ADR-590) rests on this writer never
+        // stamping a leading-separator label.
         if path.components().any(|c| {
             matches!(
                 c,
-                std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
             )
         }) || path.is_absolute()
             || path.to_string_lossy().contains(':')

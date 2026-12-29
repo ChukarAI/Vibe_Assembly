@@ -5746,11 +5746,17 @@ impl LiveRouterPlanner {
                 ));
             };
             let path = normalize_plan_path(text);
+            // ADR-607: RootDir beside ParentDir/Prefix:
+            // "/etc/passwd" is rooted but not absolute
+            // on Windows, so is_absolute alone declared
+            // it a workspace-relative atomic file there.
             if path.is_absolute()
                 || path.components().any(|c| {
                     matches!(
                         c,
-                        std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
                     )
                 })
                 || text.contains(':')
@@ -15037,8 +15043,13 @@ fn inventory_tail_block(text: &str, cap: usize) -> Option<String> {
 /// secret-looking (the ADR-042 denylist). Applied to every tier,
 /// so a touched or task-named secret file is still never listed.
 fn inventory_path_allowed(relative: &Path) -> bool {
+    // ADR-607: RootDir beside is_absolute, as a rooted
+    // path is not absolute on Windows.
     !relative.as_os_str().is_empty()
         && !relative.is_absolute()
+        && !relative
+            .components()
+            .any(|c| matches!(c, std::path::Component::RootDir))
         && !relative.components().any(|component| {
             matches!(
                 component.as_os_str().to_string_lossy().as_ref(),

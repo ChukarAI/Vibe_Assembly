@@ -99,7 +99,14 @@ pub(crate) fn display_rel_path(path: &Path) -> String {
 /// A ./-prefixed, separator-variant, spaced, padded,
 /// or secret-named path binds: the secret denylist
 /// withholds the snapshot and the inline read, never
-/// the write the task stated.
+/// the write the task stated. The judge is
+/// string-based on purpose (ADR-607): Path
+/// absoluteness is platform-shaped, and on Windows a
+/// rooted "/etc/passwd" is not absolute, so a
+/// Path-based judge bound it as confined there while
+/// Unix refused it; a leading separator, a drive
+/// prefix, and a UNC prefix refuse here on every
+/// platform.
 pub(crate) fn stated_write_path_binds(path: &str) -> bool {
     let stated = path.trim();
     !stated.is_empty()
@@ -534,6 +541,49 @@ mod tests {
             "monkey",
         ] {
             assert!(!is_secret_path(Path::new(survivor)), "survivor: {survivor}");
+        }
+    }
+
+    #[test]
+    fn stated_write_path_refuses_rooted_drive_and_unc_shapes_on_every_platform() {
+        // ADR-607: the shapes the Windows CI jobs bound
+        // through the Path-based snapshot key judge, and
+        // their drive/UNC kin, refuse in the shared
+        // string judge every stated surface reads
+        // (PatchApplied, step and receipt labels,
+        // files_touched, terminal and embedded summary,
+        // declared/restored sets, plan files, session
+        // patch nodes, snapshot keys).
+        for escaped in [
+            "/etc/passwd",
+            "\\etc\\passwd",
+            "C:\\x",
+            "C:/x",
+            "C:x",
+            "\\\\server\\share\\x",
+            "//server/share/x",
+            "../a.txt",
+            "..\\a.txt",
+            "src/a.rs:stream",
+            "",
+            ".",
+            "./",
+        ] {
+            assert!(!stated_write_path_binds(escaped), "escaped: {escaped:?}");
+        }
+        // Stated shapes bind: ./-prefixed, separator
+        // variants inside the path, spaced, padded, and
+        // secret-named (ADR-590 residuals).
+        for stated in [
+            "src/a.rs",
+            "./src/a.rs",
+            "src\\a.rs",
+            "my file.rs",
+            " src/a.rs ",
+            ".env",
+            "src/.env",
+        ] {
+            assert!(stated_write_path_binds(stated), "stated: {stated:?}");
         }
     }
 

@@ -461,7 +461,17 @@ pub fn read_bounded_text(path: &Path, cap: u64) -> Result<String, String> {
 /// policy is the caller's layer (the harness denylist runs
 /// on both the requested and canonical relative paths).
 pub fn resolve_workspace_file(root: &Path, rel: &Path) -> Result<std::path::PathBuf, String> {
-    if rel.as_os_str().is_empty() || rel.is_absolute() {
+    // ADR-607: a rooted path ("/etc/passwd") is not
+    // workspace-relative on any platform: on Windows it
+    // is rooted but not absolute (no drive prefix), so
+    // is_absolute alone let it join onto the drive root
+    // and only the canonical check below refused it.
+    if rel.as_os_str().is_empty()
+        || rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::RootDir))
+    {
         return Err(format!(
             "{} is not a workspace-relative source path",
             rel.display()
@@ -511,7 +521,17 @@ pub fn read_workspace_bytes(root: &Path, rel: &Path, cap: u64) -> Result<Vec<u8>
 /// missing final component is allowed (creation inside a
 /// confined parent); a non-regular existing one refuses.
 pub fn workspace_write_target(root: &Path, rel: &Path) -> Result<std::path::PathBuf, String> {
-    if rel.as_os_str().is_empty() || rel.is_absolute() {
+    // ADR-607: a rooted path ("/etc/passwd") is not
+    // workspace-relative on any platform: on Windows it
+    // is rooted but not absolute (no drive prefix), so
+    // is_absolute alone let it join onto the drive root
+    // and only the canonical check below refused it.
+    if rel.as_os_str().is_empty()
+        || rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::RootDir))
+    {
         return Err(format!(
             "{} is not a workspace-relative source path",
             rel.display()

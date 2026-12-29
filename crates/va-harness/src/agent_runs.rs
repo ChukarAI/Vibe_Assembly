@@ -1667,15 +1667,20 @@ fn load_snapshot_store(root: &Path, path: &Path) -> (RunSnapshots, bool) {
         format!("run snapshot total cap ({SNAPSHOT_MAX_TOTAL_BYTES} bytes) reached");
     let entry_shape = |key: &str, entry: &SnapshotEntry| {
         let rel = Path::new(key);
-        let key_binds = !key.trim().is_empty()
-            && !key.contains(['\\', ':'])
-            && !rel.is_absolute()
-            && rel.components().all(|component| {
-                !matches!(
-                    component,
-                    std::path::Component::ParentDir | std::path::Component::Prefix(_)
-                )
-            });
+        // ADR-607: the key judge is string-based, never
+        // Path absoluteness: on Windows "/etc/passwd" is
+        // rooted but not absolute (no drive prefix), so
+        // the Path-based judge bound it as confined and
+        // both Windows CI jobs failed the seeded store
+        // from wave 485 on, while Unix refused it. The
+        // writer stamps display_rel_path, forward
+        // slashes only, so a backslash key still refuses
+        // beside the shared stated-write-path judge
+        // (ADR-590), which refuses a leading separator,
+        // a drive or UNC prefix, a colon stream, a
+        // parent component, and no file component on
+        // every platform.
+        let key_binds = !key.contains('\\') && crate::stated_write_path_binds(key);
         if !key_binds {
             return false;
         }
@@ -3364,7 +3369,16 @@ fn event_orientation_round_coherent(event: &AgentEvent) -> bool {
     // read path never refused bind as before.
     fn stated_read_path_binds(file: &str) -> bool {
         let stated = file.trim();
+        // ADR-607: a drive prefix ("C:/x", "C:\\x",
+        // "C:x") is an escaped read on every platform,
+        // as a leading separator already was; the read
+        // writer stamps the canonical relative label,
+        // never a drive spelling. An interior colon
+        // name ("src/a:b.rs") still binds.
+        let bytes = stated.as_bytes();
+        let drive_prefixed = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
         !stated.is_empty()
+            && !drive_prefixed
             && !stated.starts_with(['/', '\\'])
             && stated.split(['/', '\\']).all(|component| component != "..")
             && !crate::is_secret_path(std::path::Path::new(&stated.replace('\\', "/")))
@@ -14679,6 +14693,14 @@ mod tests {
             read_event("../outside.rs", false),
             read_event("/etc/passwd", false),
             read_event("..\\outside.rs", false),
+            // ADR-607: a drive prefix is an escaped read
+            // on every platform, as a leading separator
+            // already was; an interior colon name below
+            // still binds.
+            read_event("C:/outside.rs", false),
+            read_event("C:\\outside.rs", false),
+            read_event("C:outside.rs", false),
+            read_event("\\\\server\\share\\outside.rs", false),
             read_event(".env", false),
             read_event("src/.env", true),
             read_event("src\\.env", false),
@@ -20805,8 +20827,20 @@ mod tests {
             // the cap branch fires only past the total.
             serde_json::json!({"a.txt": {"unavailable": total_reason}}),
             // Keys the confined write path never states.
+            // ADR-607: the rooted, drive, and UNC shapes
+            // refuse on every platform, not only where
+            // Path::is_absolute happens to say so: on
+            // Windows "/etc/passwd" is rooted but not
+            // absolute, so the Path-based key judge bound
+            // it and both Windows CI jobs failed this
+            // seed from wave 485 on.
             serde_json::json!({"../a.txt": {"before": "x\n"}}),
             serde_json::json!({"/etc/passwd": {"before": "x\n"}}),
+            serde_json::json!({"\\etc\\passwd": {"before": "x\n"}}),
+            serde_json::json!({"C:\\x": {"before": "x\n"}}),
+            serde_json::json!({"C:/x": {"before": "x\n"}}),
+            serde_json::json!({"\\\\server\\share\\x": {"before": "x\n"}}),
+            serde_json::json!({"C:x": {"before": "x\n"}}),
             serde_json::json!({"": {"before": "x\n"}}),
             serde_json::json!({"src\\a.rs": {"before": "x\n"}}),
             serde_json::json!({"src/a.rs:stream": {"before": "x\n"}}),
