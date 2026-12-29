@@ -126,6 +126,14 @@ python3 eval/orient_corpus.py --binary target/debug/vibe-assembly --details
 exists for after a change is frozen. Sibling repos are read-only
 inputs beside this repo (`--repos-root` overrides their parent).
 
+Wave 523 measured (ADR-608), 4000-byte step 0: before, tuning
+precision 44/224 with recall 44/52 and held-out precision 23/142
+with recall 23/28; after, tuning precision 45/145 with recall
+45/52 and held-out precision 24/94 with recall 24/28. The
+fixture corpus is unchanged at precision 23/26 with recall
+23/26. Local snapshots, not a public benchmark; precision is
+file-level at step 0 only.
+
 ## Cold-agent cost (ADR-609)
 
 `cold_agent.py` measures what a cold agent pays to reach the

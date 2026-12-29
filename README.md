@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1792 tests in the workspace (1790 passing locally; the 2
+**Current status:** 1793 tests in the workspace (1791 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -226,7 +226,9 @@ core/harness/CLI/agent crates on headless Linux. The quickstart
 sequence above was rehearsed internally from a fresh checkout
 (ADR-614); that is an internal rehearsal, not external-user proof,
 and the Windows GUI and live Computer Use remain owner-trial items
-not rehearsed there.
+not rehearsed there. The exact stranger demo (offline path
+guaranteed, Router path optional and labelled) is
+[`docs/launch-demo.md`](docs/launch-demo.md).
 
 ## The problem
 
@@ -362,7 +364,8 @@ released yet; no owner ARM hardware test yet):
 Honest labels: the GPUI desktop (including Chat mode, beta) and the
 Win32 computer-use overlay are Windows x64-only today; Linux ships the
 headless CLI and agent binary (chat included via
-`chat list|show|handoff`); macOS has no signed/notarized assets yet, so
+`chat list|show|handoff`), and the Linux GUI is coming soon;
+macOS has no signed/notarized assets yet, so
 source build only. Every release carries a
 `vibe-assembly-v<version>-SHA256SUMS.txt` checksum file covering every
 asset. First run on any platform: `vibe-assembly-agent up --json`,
@@ -1550,6 +1553,15 @@ on the task next), `light_entry` (small workspace, below),
 `raise_budget` (the budget cannot hold even the smallest module
 row), or `inspect` (no indexed source).
 
+Measured cold-agent cost (ADR-609, `eval/cold_agent.py`, following
+the shipped guidance exactly: one explore round, then light-entry
+reads or orient expansions): small fixture seeds 51,402 prompt
+bytes over 24 tasks (24/24 reached, 0 forced guesses), medium
+303,531 over 34 tasks (31/34, 3 forced guesses), large 451,694
+over 38 tasks (32/38, 7 forced guesses). The remaining forced
+guesses are stated, not hidden; the corpora are local snapshots,
+not a public benchmark.
+
 **Small-workspace light entry (ADR-491).** The fixed entry
 overhead is not imposed on a tiny tree: a workspace at or below
 12 indexed files and 120 symbols is `workspace_scale: small` with
@@ -1888,7 +1900,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1792 tests (1790 passing locally; 2 pre-existing sandbox
+Current workspace: **1793 tests (1791 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

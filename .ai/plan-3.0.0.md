@@ -503,3 +503,57 @@ Linux x86_64 + aarch64) follows GUI timing and stays open.
    agent core or eval gate.
 5. **Version claim honesty:** 3.0.0 must not claim Linux/macOS desktop or
    live sync that isn't proven; labels above are the contract.
+
+## Final launch rehearsal (wave 530, ADR-615, 2026-12-29)
+
+Everything short of the owner's bump/tag/release approval is
+prepared; nothing below is published, bumped, or tagged.
+
+- Release dry run: `release.yml` is `workflow_dispatch`-rehearsable
+  (ADR-174); publishing is gated on a tag ref, the release job
+  needs all four platform/arch builds, and a dispatch uploads the
+  `release-dry-run` bundle (9 assets + SHA256SUMS) and publishes
+  nothing. Locally exercised: asset parity across workflow
+  staging/checksum/publish lists, README, and the 3.0.0 draft
+  notes; checksum file shape generated and verified with
+  `sha256sum -c`; staged Linux binaries answer `--version` with
+  the workspace version. The verify job still refuses the 3.0.0
+  notes while they carry the DRAFT marker, as designed.
+- Asset parity (9 + sums): Windows x64 desktop GUI + CLI + agent;
+  Windows ARM64 CLI + agent; Linux x86_64 CLI + agent; Linux
+  aarch64 CLI + agent; `vibe-assembly-v3.0.0-SHA256SUMS.txt`.
+  ARM64 is CI-built and `--version`-smoked on native ARM runners,
+  no owner ARM hardware test yet. GUI ARM64, Linux GUI, and macOS
+  are coming soon. Chat and sync are beta. Computer Use live
+  input sits behind an explicit per-session enable plus an app
+  allowlist, with the Windows live trial pending.
+- Numbers, one set across README, release notes, this plan,
+  current_state, and eval/README: suite 1793 tests (1791 passing locally,
+  2 sandbox UDP failures); matcher tuning precision
+  45/145 recall 45/52, held-out precision 24/94 recall 24/28
+  (ADR-608); cold-agent prompt bytes small 51,402 / medium
+  303,531 / large 451,694 (ADR-609); token A/B losing small
+  (108,730 B vs 46,495 B, 23 of 23) and medium single-crate
+  (86,715 B vs 85,594 B, 3 of 6), winning large (101,505 B vs
+  553,910 B) (ADR-610); sync bundle plaintext,
+  `encryption: "none"`, no transport (ADR-611); agent quickstart
+  first, naming only shipped v2.9.0 assets as shipped (ADR-612).
+- Demo: `docs/launch-demo.md`, exact commands with expected
+  output, offline path guaranteed, Router path optional and
+  labelled; run verbatim in the rehearsal.
+
+### Owner-only gates (waiting on owner, none done)
+
+1. Visual handover + Windows visual verdict (desktop GUI and
+   Chat mode beta label depend on it).
+2. Windows computer-use live trial on a real Windows host.
+3. Installer build approval (no installer files exist; none
+   were created in the rehearsal).
+4. Bump to 3.0.0 + remove the DRAFT marker + tag v3.0.0 +
+   release approval (3.0.0 is locked for 1 Jan 2027, not
+   approved to publish).
+5. External-user proof (rehearsals so far are internal only).
+6. Freestyle key rotation confirmation: not mentioned in this
+   repo's launch docs (searched README, plan, release notes,
+   current_state, eval/README); if it is still open it lives
+   outside this repo and remains the owner's to confirm.

@@ -614,3 +614,169 @@ fn agent_quickstart_is_first_and_names_only_shipped_assets_as_shipped() {
         );
     }
 }
+
+#[test]
+fn final_launch_rehearsal_numbers_labels_and_demo_agree() {
+    // ADR-615 (wave 530): the final rehearsal swept one set of
+    // numbers across README, the 3.0.0 draft notes, the plan, and
+    // eval/README, and audited the beta/coming-soon labels. Pin
+    // the shared figures and labels so a later wave cannot move
+    // one surface and strand the others, and pin the demo script
+    // shape (offline guaranteed, Router optional) and the
+    // owner-only gates list in the plan.
+    let readme = read("README.md");
+    let notes = read(".ai/release-notes-v3.0.0.md");
+    let plan = read(".ai/plan-3.0.0.md");
+    let eval = read("eval/README.md");
+    let demo = read("docs/launch-demo.md");
+
+    // One suite claim: the notes and plan state the same total
+    // and passing count the README states (twice, guarded above).
+    let total_at = readme.find(" tests in the workspace").unwrap();
+    let total: String = readme[..total_at]
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let passing_at = readme.find(" passing locally").unwrap();
+    let passing: String = readme[..passing_at]
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    for (surface, text) in [("release notes", &notes), ("plan", &plan)] {
+        assert!(
+            text.contains(&format!("{total} tests")),
+            "{surface} must state the README suite total {total}"
+        );
+        assert!(
+            text.contains(&format!("{passing} passing locally")),
+            "{surface} must state the README passing count {passing}"
+        );
+    }
+
+    // Measured numbers agree wherever they are stated; the
+    // losing token cases may not be edited out of any surface
+    // that states the win.
+    for figure in [
+        "45/145", "45/52", "24/94", "24/28", // matcher ADR-608
+        "51,402", "303,531", "451,694", // cold-agent ADR-609
+    ] {
+        for (surface, text) in [
+            ("README", &readme),
+            ("release notes", &notes),
+            ("plan", &plan),
+        ] {
+            assert!(
+                text.contains(figure),
+                "{surface} must state the measured figure {figure}"
+            );
+        }
+    }
+    for figure in ["45/145", "24/94"] {
+        assert!(eval.contains(figure), "eval/README must state {figure}");
+    }
+    for losing in [
+        "108,730", "46,495", "86,715", "85,594", "101,505", "553,910",
+    ] {
+        for (surface, text) in [
+            ("README", &readme),
+            ("release notes", &notes),
+            ("plan", &plan),
+        ] {
+            assert!(
+                text.contains(losing),
+                "{surface} must state the token A/B figure {losing}"
+            );
+        }
+    }
+    assert!(
+        readme.contains("Assembly loses on small tasks")
+            && notes.contains("loses on all 23 small")
+            && plan.contains("losing small"),
+        "the losing token case is stated on every claiming surface"
+    );
+
+    // Honest labels: chat/sync beta, sync plaintext, ARM64
+    // CI-built with no owner hardware test, GUI coming soon on
+    // ARM64/Linux/macOS, computer-use live behind explicit
+    // enable with the Windows trial pending.
+    for (surface, text) in [("README", &readme), ("release notes", &notes)] {
+        let lower = text.to_lowercase();
+        for label in [
+            "beta",
+            "plaintext",
+            "encryption: \"none\"",
+            "no owner arm hardware test",
+            "coming soon",
+            "explicit",
+            "windows",
+        ] {
+            assert!(
+                lower.contains(label),
+                "{surface} must carry the honest label {label:?}"
+            );
+        }
+    }
+    assert!(
+        readme.contains("Linux GUI is coming soon"),
+        "README must label the Linux GUI coming soon, not silent"
+    );
+    assert!(
+        notes.contains("CI-built")
+            && notes.contains("live trial on a Windows host is still pending"),
+        "notes must label ARM64 CI-built and the Windows computer-use trial pending"
+    );
+
+    // Demo script: offline guaranteed, Router optional, exact
+    // expected answers, beta/plaintext labels, no live enable.
+    for stated in [
+        "offline path is guaranteed",
+        "Router path at\nthe end is optional",
+        "--offline-mock",
+        "\"next_action\": \"init_workspace\"",
+        "\"next_action\": \"none_complete\"",
+        "\"encryption\": \"none\"",
+        "beta",
+        "never enables live input",
+    ] {
+        assert!(demo.contains(stated), "demo must state {stated:?}");
+    }
+    assert!(
+        readme.contains("docs/launch-demo.md"),
+        "README must link the launch demo"
+    );
+
+    // Owner-only gates are listed as waiting, never as done.
+    for gate in [
+        "Owner-only gates (waiting on owner, none done)",
+        "Windows visual verdict",
+        "Windows computer-use live trial",
+        "Installer build approval",
+        "Bump to 3.0.0",
+        "External-user proof",
+        "Freestyle key rotation confirmation",
+    ] {
+        assert!(
+            plan.contains(gate),
+            "plan must list the owner gate {gate:?}"
+        );
+    }
+
+    // Quickstart stays a first screen, not a wall: bounded size
+    // (ADR-612/614 measured ~10.3 KB; the bound leaves headroom
+    // without letting archaeology creep back in).
+    let quickstart_at = readme.find("## Agent quickstart").unwrap();
+    let problem_at = readme.find("## The problem").unwrap();
+    assert!(
+        problem_at - quickstart_at <= 12_000,
+        "agent quickstart is {} bytes, over the 12000 bound",
+        problem_at - quickstart_at
+    );
+}

@@ -693,13 +693,44 @@ and the MCP-first agent binary.
   it are proven by tests and target-fixture repeat-3 runs, not by
   a new full-suite number, and none is claimed here.
 
+## Launch proof (measured, losing cases stated)
+
+- **Orient matcher (ADR-608):** on a committed 72-task real-repo
+  corpus (44 tuning, 28 held out, frozen before tuning), 4000-byte
+  step 0: tuning precision 45/145 with recall 45/52, held-out
+  precision 24/94 with recall 24/28; the fixture corpus is
+  unchanged at precision 23/26 with recall 23/26. Local snapshots,
+  not a public benchmark; precision is file-level at step 0 only.
+- **Cold-agent cost (ADR-609):** following the shipped guidance
+  exactly (`eval/cold_agent.py`): small fixture seeds 51,402
+  prompt bytes over 24 tasks (24/24 reached, 0 forced guesses),
+  medium 303,531 over 34 tasks (31/34, 3 forced guesses), large
+  451,694 over 38 tasks (32/38, 7 forced guesses).
+- **Token A/B (ADR-610):** stated in full above with its losing
+  cases: Assembly loses all 23 small fixture tasks and 3 of 6
+  single-crate tasks; it wins the 54-file seed and the large
+  whole-repo tasks. Surface-measured; completion outcomes unknown.
+- **Sync safety (ADR-611):** secret-shaped contents are omitted
+  from the bundle, and every surface states the bundle is
+  plaintext, `encryption: "none"`, no transport, not
+  authenticated.
+- **First touch (ADR-612, ADR-614):** the README opens with an
+  agent quickstart naming only shipped v2.9.0 assets as shipped
+  (ARM64 first ships in 3.0.0), rehearsed internally from a fresh
+  checkout; that is an internal rehearsal, not external-user
+  proof. The exact stranger demo is `docs/launch-demo.md`
+  (offline path guaranteed, Router path optional and labelled).
+- **Suite:** 1793 tests in the workspace (1791 passing locally;
+  the 2 failures are the pre-existing sandbox UDP-discovery
+  tests), clippy clean with `-D warnings`.
+
 ## Known limits (honest labels)
 
 - **Desktop GUI is Windows x64-only in 3.0.0.** Linux ships the CLI and
   the agent binary (chat included, headless) for x86_64 and aarch64,
   and Windows ARM64 ships the CLI and agent binary; the Linux and
-  Windows ARM64 GUIs are *coming soon*. The ARM64 binaries build and
-  smoke-test on native ARM CI runners; no owner ARM hardware test yet.
+  Windows ARM64 GUIs are *coming soon*. The ARM64 binaries are CI-built and `--version`-smoked on
+  native ARM runners; no owner ARM hardware test yet.
   macOS has no signed/notarized assets yet — *coming soon*, build
   from source in the meantime.
 - **Chat mode and sync are beta.** Chat awaits its on-device visual
