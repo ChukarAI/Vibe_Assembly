@@ -63,7 +63,10 @@ URLs are `https://github.com/ChukarAI/Vibe_Assembly/releases/download/v2.9.0/<as
 plus the checksum file `vibe-assembly-v2.9.0-SHA256SUMS.txt` from the
 same release, e.g. `curl -LO <asset-url>` and `curl -LO
 https://github.com/ChukarAI/Vibe_Assembly/releases/download/v2.9.0/vibe-assembly-v2.9.0-SHA256SUMS.txt`.
-Verify before running anything:
+Verify before running anything. The examples name the agent asset;
+repeat the same check, `chmod +x` (Linux), and rename for every
+asset you downloaded, substituting its exact name (the CLI renames
+to `vibe-assembly`, the desktop to `vibe-assembly-desktop`):
 
 ```bash
 # Linux: check only the asset you downloaded, in its directory
@@ -81,9 +84,11 @@ Rename-Item .\vibe-assembly-agent-windows-x64.exe vibe-assembly-agent.exe
 ```
 
 Put the renamed binary in a directory already on `PATH` (Linux:
-`~/.local/bin` if it is on yours; Windows: any folder on your user
-`Path`), or substitute its full path in every command below. Check:
-`vibe-assembly-agent --version` prints `vibe-assembly-agent 2.9.0`.
+`~/.local/bin` if it is on yours: `echo "$PATH"` lists yours, and
+`command -v vibe-assembly-agent` must then print its path; Windows:
+any folder on your user `Path`), or substitute its full path in
+every command below. Check: `vibe-assembly-agent --version` prints
+`vibe-assembly-agent 2.9.0` (the CLI prints `vibe-assembly 2.9.0`).
 
 **2. MCP config.** A bare `vibe-assembly-agent` on piped stdio is the MCP
 server; typed in a terminal it refuses by name instead of
@@ -104,10 +109,17 @@ replace both absolute paths with yours:
 
 Where that JSON lives is your MCP client's own setting (Assembly
 cannot name it for every client); the shape above is the part Assembly
-owns. `--root` binds exactly that project tree; without it the workspace is
-discovered upward from the client's working directory. The `env` entry
-is optional (that address is already the default; see step 4). On
-Windows the command path ends in `vibe-assembly-agent.exe`.
+owns. `--root` binds exactly that project tree and must name an
+existing directory (a nonexistent root refuses at startup, exit 1,
+on stderr, before any JSON-RPC); it need not be a workspace yet:
+the doctor tool then states the init fix. Without `--root` the
+workspace is discovered upward from the client's working directory.
+The `env` entry is optional (that address is already the default;
+see step 4). On Windows the command path ends in
+`vibe-assembly-agent.exe`. A working config answers `initialize`
+with `protocolVersion` `2024-11-05` and `tools/list` with 31 tools
+(including `vibe_assembly_agent_doctor`); the minimal wire example
+is under "Assembly as an agent's tool" below.
 
 **3. First success, offline, in this order.** Every answer carries
 `next_action` + `next_action_detail` naming the exact next command;
@@ -116,21 +128,35 @@ follow it instead of guessing.
 ```bash
 cd /path/to/your/project        # or an empty directory for a new one
 vibe-assembly-agent up --json
-# no workspace yet: workspace_present:false, ready:false,
+# exit 0 even when not ready: switch on next_action, not the exit
+# code. No workspace yet: workspace_present:false, ready:false,
 # next_action:"init_workspace" with the exact init command. Then:
 vibe-assembly-agent init . --json   # in place; or: init <name> && cd <name>
-# expect: status:"ok", next_action:"doctor". Refuses if .ai/ exists.
+# exit 0; expect status:"ok", next_action:"doctor". If .ai/ already
+# exists it refuses (exit 1, next_action:"inspect"): run doctor in
+# that workspace instead of re-initialising.
 vibe-assembly-agent doctor --json
 # with no Router running this exits 1: router_reachable fails with its
 # exact fix, models/assignment warn, the rest pass. Expected offline,
 # not a broken install. The first success needs no Router at all:
 vibe-assembly-agent run --task "hello" --mode chat --offline-mock --json
-# expect: status:"ok", next_action:"none_complete", cost_micros:0,
-# and an answer stating no router call was made and no file written.
+# exit 0; expect status:"ok", next_action:"none_complete",
+# cost_micros:0, and an answer stating no router call was made and
+# no file written (in a fresh empty workspace its language=rust:
+# auto detection with no manifest or source signal resolves to
+# Rust, never a guessed language).
 ```
 
-Human surface, same order: `vibe-assembly init .`, `vibe-assembly
-doctor`, `vibe-assembly status`, `vibe-assembly run --offline-mock`.
+Human surface, same order in a fresh directory (in the workspace
+above, skip `init .`: it refuses where `.ai/` exists): `vibe-assembly
+init .`, `vibe-assembly doctor`, `vibe-assembly status`,
+`vibe-assembly run --offline-mock`. Two differences to expect, not
+guess: human `doctor` with no Router exits 0 with a warning and a
+next step (the agent `doctor --json` above exits 1), and the human
+dry-run is a plain `vibe-assembly run`, the plan preview, which
+executes nothing; there is no `--dry-run` flag on human `run` or
+`prompt` (the preview with a stated task is the agent shape in
+step 4, also reachable as `vibe-assembly agent run ...`).
 
 **4. Optional: a live Router.** Live runs need an OpenAI-compatible
 Router (Vibe Router or any gateway) — Assembly does not bundle one and
@@ -149,17 +175,30 @@ vibe-assembly-agent run --task "Add a health endpoint and its test." --mode code
 vibe-assembly-agent run --task "Add a health endpoint and its test." --mode code --json
 ```
 
-The dry-run is a preview only (`would_call_models:false`; with the
-Router down it states that refusal instead of running). The live
-result states `status`, `run_id`, `files_touched`, `cost_micros`
-(`null` when unknown, never invented), and the next action. A local
-model node (Vibe Local) is optional, offered, never silently added.
+The dry-run is a preview only (`would_call_models:false`): exit 0
+with `would_run:true` when the run would proceed, exit 3 with
+`would_run:false` and a `refusal` (`code:"router_unreachable"` when
+the Router is down) when it would not. The live result states
+`status`, `run_id`, `files_touched`, `cost_micros` (`null` when
+unknown, never invented), and the next action; with the Router down
+it refuses before any patch (`status:"router_unreachable"`, exit 1,
+`next_action:"inspect"`). The human live shapes refuse the same way
+instead of waiting silently: `vibe-assembly prompt "<task>"`,
+`vibe-assembly run --live`, and a `vibe-assembly chat` question with
+no Router answering each state `router_unreachable` with the fix at
+once (prompt/run exit 1; chat keeps the loop open, the question
+unsent and unsaved). A local model node (Vibe Local) is optional,
+offered, never silently added.
 
-**5. What it writes.** `init` seeds only `.ai/` (contract markdown,
-`model_knowledge.json`, `model_combo.txt`); it edits neither your files
-nor any `.gitignore`, and refuses if `.ai/` exists. Runs add
-`.ai/agent_runs/` records and `.ai/session.jsonl`. Commit the `.ai/*.md`
-contract; ignore machine-local runtime files (list below).
+**5. What it writes.** `init` seeds only `.ai/`, exactly these
+files: `active_task.md`, `changelog.md`, `current_state.md`,
+`known_bugs.md`, `progress.md`, `project_config.md`,
+`project_overview.md`, `session_context.md`, `ticket_contract.md`,
+`verification.md`, `model_knowledge.json`, and `model_combo.txt`.
+It edits neither your files nor any `.gitignore`, and refuses if
+`.ai/` exists. Runs add `.ai/agent_runs/` records and
+`.ai/session.jsonl`. Commit the `.ai/*.md` contract; ignore
+machine-local runtime files (list below).
 
 **6. Network and security boundaries.** No telemetry, no phone-home, no
 account. Network calls go only to the Router endpoint you configured
@@ -179,11 +218,15 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1791 tests in the workspace (1789 passing locally; the 2
+**Current status:** 1792 tests in the workspace (1790 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
-core/harness/CLI/agent crates on headless Linux.
+core/harness/CLI/agent crates on headless Linux. The quickstart
+sequence above was rehearsed internally from a fresh checkout
+(ADR-614); that is an internal rehearsal, not external-user proof,
+and the Windows GUI and live Computer Use remain owner-trial items
+not rehearsed there.
 
 ## The problem
 
@@ -329,10 +372,19 @@ including when no Router and no local node exist yet; a local model is
 optional and is offered, never silently added.
 
 **Build from source** (needed on ARM64/macOS today, or to run `main`
-ahead of v2.9.0). Requirements: Rust stable (edition 2021); on Windows
-the MSVC toolchain and Visual Studio Build Tools with the C++ workload.
-A local OpenAI-compatible router is needed only for live runs; offline
+ahead of v2.9.0). Requirements: Rust via rustup: the repo's
+`rust-toolchain.toml` pins the exact toolchain (1.101.0), which
+rustup fetches on the first cargo command in the clone, so an older
+stable alone is not the stated requirement; on Windows the MSVC
+toolchain and Visual Studio Build Tools with the C++ workload. A
+local OpenAI-compatible router is needed only for live runs; offline
 mock runs need no router. No Node.js, npm, Electron, or browser runtime.
+The built binaries land at `target/release/vibe-assembly` and
+`target/release/vibe-assembly-agent` (`.exe` on Windows; the desktop
+is `vibe-assembly-desktop`), already named as the commands, no
+rename step. A source build of `main` still prints version `2.9.0`
+(the workspace version until the 3.0.0 bump), so `--version` does
+not distinguish it from the release asset.
 
 ```bash
 git clone https://github.com/ChukarAI/Vibe_Assembly.git
@@ -344,12 +396,14 @@ cargo build --release -p va-cli -p va-agent
 # Windows (desktop GUI + CLI + agent)
 cargo build --release -p va-desktop -p va-cli -p va-agent
 
-# Put the built CLIs on PATH for this shell (every command below
-# assumes this step; without it, bare `vibe-assembly` is not found)
+# Put the built CLIs on PATH for this shell only (every command
+# below assumes this step; a new shell or a fresh agent command
+# loses it, so re-export or use the full target/release/ path)
 export PATH="$PWD/target/release:$PATH"          # Linux / macOS
 # $env:Path = "$PWD\target\release;$env:Path"    # Windows PowerShell
 
-# Or install both CLIs onto PATH permanently
+# Or install both CLIs permanently: cargo installs into
+# ~/.cargo/bin (check it is on your PATH: command -v vibe-assembly)
 cargo install --path crates/va-cli
 cargo install --path crates/va-agent
 ```
@@ -392,8 +446,10 @@ vibe-assembly profile         # hardware specs and adaptive storage mode
 vibe-assembly tui             # terminal dashboard with selectors (alias: top)
 
 # Execute one task in a chosen mode and language lens (live:
-# needs a running Router, see Router integration; without one,
-# start from `run --offline-mock` below)
+# needs a running Router, see Router integration; with none
+# answering it refuses at once by name, router_unreachable,
+# instead of waiting silently; start from
+# `run --offline-mock` below)
 vibe-assembly prompt "Add a health endpoint and its test" \
   --mode code --lang rust
 
@@ -756,7 +812,9 @@ the coerced effective level.
 
 `--lang auto|rust|c|python|ts|go` selects a language lens. `auto` resolves from
 manifests (`Cargo.toml`, `go.mod`, `pyproject.toml`, `package.json`,
-`CMakeLists.txt`) and a bounded extension census. Each lens supplies a
+`CMakeLists.txt`) and a bounded extension census; with no manifest
+and no counted source file (a fresh empty workspace) it resolves to
+Rust, and a census tie keeps that same precedence order. Each lens supplies a
 verification command and judge guardrails:
 
 | Lens | Verification example |
@@ -1126,7 +1184,8 @@ at one.
 **Committing `.ai/`.** `init` seeds `.ai/` and does not create or
 edit any `.gitignore`, so in a git repository the whole tree starts
 untracked. Commit the contract state (`.ai/*.md`,
-`.ai/model_knowledge.json`, `.ai/model_combo.example.txt`, and
+`.ai/model_knowledge.json`, `.ai/model_combo.example.txt` when one
+is present (`init` does not seed it) and
 `.ai/agent_roles.json` when you pin roles): that is the shared
 workspace state a clone needs. Ignore the machine-local runtime
 files instead of committing them:
@@ -1820,7 +1879,8 @@ must parse to decide its next move (ADR-450), and a stated argument the caller c
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release -p va-desktop -p va-cli -p va-agent
+cargo build --release -p va-cli -p va-agent   # Linux / macOS (headless)
+cargo build --release -p va-desktop -p va-cli -p va-agent   # Windows x64 (adds the GPUI desktop)
 ```
 
 GitHub Actions runs the full workspace on Windows (with unlimited Bash stack)
@@ -1828,7 +1888,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1791 tests (1789 passing locally; 2 pre-existing sandbox
+Current workspace: **1792 tests (1790 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
@@ -1851,7 +1911,9 @@ direct-endpoint wire formats, and the pixel-dissolve wave math).
 - **Router offline:** run `vibe-assembly up`, then check the `VIBE_ROUTER_*`
   variables. Offline work is available with `--offline-mock`.
 - **Workspace not found:** run from a directory containing `.ai/`, pass
-  `--root <path>`, or create a workspace with `vibe-assembly init`.
+  `--root <path>`, or create a workspace with `vibe-assembly init .`
+  (in place) or `vibe-assembly init <name>` (bare `init` refuses:
+  the name is a required argument).
 - **GPUI stack overflow on Windows:** build from Git Bash or WSL with
   `ulimit -s unlimited`; `RUST_MIN_STACK` is not sufficient.
 - **Unexpected patch rejection:** the block hash or whole-file hash changed.

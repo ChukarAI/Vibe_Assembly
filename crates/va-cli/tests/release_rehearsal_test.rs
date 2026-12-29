@@ -561,6 +561,25 @@ fn agent_quickstart_is_first_and_names_only_shipped_assets_as_shipped() {
             .unwrap_or_else(|| panic!("quickstart step {step} missing or out of order"));
         cursor += at + step.len();
     }
+    // ADR-614 (wave 529 cold stranger rehearsal): the exit
+    // codes, the human/agent doctor difference, the human
+    // dry-run shape, the MCP success shape, and the internal
+    // (not external-user) rehearsal label a stranger switches
+    // on are stated in the quickstart, never guessed.
+    for stated in [
+        "exit 0 even when not ready",
+        "human `doctor` with no Router exits 0",
+        "no `--dry-run` flag on human `run` or",
+        "tools/list` with 31 tools",
+        "would_run:false",
+        "internal rehearsal, not external-user proof",
+        "language=rust",
+    ] {
+        assert!(
+            quickstart.contains(stated),
+            "quickstart must state {stated}"
+        );
+    }
     // Install leads with release assets and separates shipped
     // from coming soon; the source build comes after.
     let install_at = readme.find("## Install").expect("README has Install");

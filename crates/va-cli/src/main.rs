@@ -21,7 +21,10 @@ use va_core::local_node::{
 use va_core::lock::check_task_lock;
 use va_core::modes::{ExecutionMode, LanguageLens, ReasoningEffort};
 use va_core::parser::{parse_active_task, validate_contract, verified_steps};
-use va_core::router_client::resolve_router_endpoint;
+use va_core::router_client::{
+    fetch_v1_models_detailed_with_auth, resolve_models_timeout_ms, resolve_router_endpoint,
+    RouterAuth,
+};
 use va_core::runtime::detect_system_specs;
 use va_core::state::Workspace;
 use va_harness::chat_store::{
@@ -554,6 +557,11 @@ enum Command {
         json: bool,
     },
     /// Run the harness execution loop with zero-config model roles
+    /// (plain `run` is the plan preview: the human dry-run, it
+    /// executes nothing and there is no `--dry-run` flag here;
+    /// `--live` executes against your Router, `--offline-mock`
+    /// is the offline smoke run; the agent preview is
+    /// `vibe-assembly agent run --task <text> --dry-run --json`)
     Run {
         /// Resolve roles from Vibe Router instead of the local combo (refused beside --offline-mock, which never calls the Router)
         #[arg(long)]
@@ -604,6 +612,10 @@ enum Command {
         effort: Option<String>,
     },
     /// Run one task in a chosen execution mode and print the result
+    /// (live: refuses fast by name when no Router answers,
+    /// instead of waiting silently; `--offline-mock` needs no
+    /// Router; there is no `--dry-run` flag here, the preview
+    /// is `vibe-assembly agent run --task <text> --dry-run --json`)
     Prompt {
         /// Task text
         text: String,
@@ -938,6 +950,28 @@ fn refuse_named(json: bool, code: u8, next_action: &str, message: &str) -> ExitC
         eprintln!("❌ {message}");
     }
     ExitCode::from(code)
+}
+
+/// ADR-614 (cold stranger rehearsal, wave 529): the human live
+/// surfaces pre-flight the Router exactly as the agent run
+/// does (one `GET /v1/models` inside the models-fetch timeout,
+/// same structured error codes), instead of entering the
+/// planner, where a refused local endpoint waits silently
+/// inside the 180 s transport-retry budget and a stranger who
+/// followed the README Quick start with no Router running
+/// cannot tell a hang from slow work. A Router that answers
+/// the catalogue proceeds exactly as before; the wait inside
+/// a run whose Router dies mid-flight is unchanged.
+fn live_router_preflight(root: &Path) -> Result<(), va_core::agent_errors::AgentError> {
+    if let Err(e) = resolve_router_endpoint() {
+        return Err(va_core::agent_errors::invalid_router_endpoint(&e));
+    }
+    let timeout_ms = resolve_models_timeout_ms(None)
+        .map_err(|e| va_core::agent_errors::invalid_models_timeout(&e))?;
+    let auth = RouterAuth::discover(Some(root));
+    fetch_v1_models_detailed_with_auth(&auth, timeout_ms)
+        .map(|_| ())
+        .map_err(|e| va_core::agent_errors::router_unreachable(&e))
 }
 
 /// ADR-466: a stated conversation id that cannot bind is
@@ -3537,6 +3571,31 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
     use va_core::knowledge::{auto_combo as plan, score_model};
     use va_core::router_client::{fetch_default, RouterAssignment};
 
+    // ADR-614: a live run refuses fast by name when no Router
+    // answers, before the auto-combo fallback warning or the
+    // LIVE RUN banner can imply work started. The preview and
+    // the offline mock never pre-flight: they call no model.
+    if live && !offline_mock {
+        if let Err(e) = live_router_preflight(root) {
+            if stream_jsonl {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "error",
+                        "status": "error",
+                        "executed": false,
+                        "message": e.to_string(),
+                        "next_action": e.next_action(),
+                        "next_action_detail": e.fix,
+                    })
+                );
+            } else {
+                eprintln!("❌ {e}");
+            }
+            return ExitCode::from(1);
+        }
+    }
+
     // ADR-462: only --auto-combo reads the Router pool
     // here, and never beside the offline mock (refused at
     // dispatch, judged again here so no caller shape can
@@ -4068,6 +4127,22 @@ fn run_prompt(
     effort: ReasoningEffort,
     json: bool,
 ) -> ExitCode {
+    // ADR-614: refuse fast by name when no Router answers,
+    // before the banner or any session write implies a run
+    // started. The offline mock never pre-flights.
+    if !offline_mock {
+        if let Err(e) = live_router_preflight(root) {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&e.to_json()).unwrap_or_default()
+                );
+            } else {
+                eprintln!("❌ {e}");
+            }
+            return ExitCode::from(1);
+        }
+    }
     let p = Palette::detect();
     let accent = accent_ansi(mode);
     let mut planner = build_planner(
@@ -5006,6 +5081,21 @@ fn run_chat(
         }
         if let Some(refusal) = unknown_chat_command_refusal(question) {
             println!(" {}{}{}", p.red, refusal, p.reset);
+            continue;
+        }
+
+        // ADR-614: a question refuses fast by name when no
+        // Router answers, before it is persisted, instead of
+        // waiting silently inside the transport-retry budget.
+        // Local commands above never pre-flight, and the loop
+        // stays open so starting the Router and asking again
+        // works without relaunching.
+        if let Err(e) = live_router_preflight(root) {
+            println!(" {}✗ {}{}", p.red, e, p.reset);
+            println!(
+                " {}The question was not sent or saved. Start your Router and ask again, or /exit.{}\n",
+                p.dim, p.reset
+            );
             continue;
         }
 

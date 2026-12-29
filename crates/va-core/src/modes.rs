@@ -338,12 +338,19 @@ impl LanguageLens {
         }
 
         let (counts, _examined) = Self::extension_census(root, CENSUS_ENTRY_CAP);
-        let best = counts
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, count)| **count)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        // ADR-614: `max_by_key` returns the LAST maximum, so an
+        // all-zero census (a fresh empty workspace) resolved to
+        // Go and the first offline-mock answer stated
+        // `language=go` for no reason a stranger could see. The
+        // census winner is the first maximum in manifest
+        // precedence order, and no signal at all is Rust, the
+        // `_` arm below.
+        let mut best = 0usize;
+        for (i, count) in counts.iter().enumerate() {
+            if *count > counts[best] {
+                best = i;
+            }
+        }
         match best {
             1 => LanguageLens::C,
             2 => LanguageLens::Python,
@@ -1598,6 +1605,18 @@ mod tests {
 
     #[test]
     fn language_detects_python_ts_go_c_by_manifest_and_extension() {
+        // ADR-614: no manifest and no counted source file (the
+        // fresh empty workspace a stranger inits) resolves to
+        // Rust, never Go by census tie-break; a one-each tie
+        // keeps manifest precedence order (Rust before Go).
+        let dir = std::env::temp_dir().join(format!("va_lens_empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(LanguageLens::Auto.resolve(&dir), LanguageLens::Rust);
+        std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("main.go"), "package main\n").unwrap();
+        assert_eq!(LanguageLens::Auto.resolve(&dir), LanguageLens::Rust);
+        let _ = std::fs::remove_dir_all(&dir);
         let cases = [
             ("pyproject.toml", "x = 1", LanguageLens::Python),
             ("package.json", "{}", LanguageLens::TypeScript),

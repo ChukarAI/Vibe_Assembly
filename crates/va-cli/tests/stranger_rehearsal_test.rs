@@ -149,3 +149,121 @@ fn stranger_follows_readme_next_actions_without_guessing() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn human_live_surfaces_refuse_fast_when_no_router_answers() {
+    // ADR-614 (wave 529 cold stranger rehearsal): following the
+    // README Quick start with no Router running, the human live
+    // surfaces entered the planner and waited silently inside
+    // the 180 s transport-retry budget (measured: prompt, run
+    // --live, and chat all still silent past 12-60 s), while the
+    // agent run refused at once by name. The human surfaces now
+    // pre-flight the same way: a named refusal in well under
+    // the retry budget, exit 1, nothing executed or persisted,
+    // and the offline mock beside them still succeeds.
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let base = std::env::temp_dir().join(format!("va-stranger-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let dead = |args: &[&str]| {
+        let started = Instant::now();
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(args)
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+            .output()
+            .expect("run vibe-assembly");
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+            started.elapsed(),
+        )
+    };
+
+    let (code, out, err, _) = dead(&["init", "."]);
+    assert_eq!(code, Some(0), "init failed: {out} {err}");
+
+    for args in [
+        vec!["prompt", "hello", "--mode", "chat"],
+        vec!["prompt", "Add a health endpoint", "--mode", "code"],
+        vec!["run", "--live"],
+        vec!["run", "--live", "--auto-combo", "--tournament"],
+    ] {
+        let (code, out, err, elapsed) = dead(&args);
+        assert_eq!(code, Some(1), "{args:?} must refuse: {out} {err}");
+        assert!(
+            elapsed.as_secs() < 10,
+            "{args:?} waited {elapsed:?} instead of refusing fast"
+        );
+        let combined = format!("{out}{err}");
+        assert!(
+            combined.contains("router_unreachable")
+                && combined.contains("--offline-mock")
+                && !combined.contains("LIVE RUN"),
+            "{args:?} refusal must name the cause and the offline path: {combined}"
+        );
+    }
+
+    // The JSON shape carries the switchable next_action.
+    let (code, out, err, elapsed) = dead(&["prompt", "hello", "--mode", "chat", "--json"]);
+    assert_eq!(code, Some(1), "prompt --json must refuse: {out} {err}");
+    assert!(elapsed.as_secs() < 10, "prompt --json waited {elapsed:?}");
+    let doc = json_of(&out);
+    assert_eq!(doc["error"]["code"], "router_unreachable", "{out}");
+    assert_eq!(doc["next_action"], "start_router_or_offline_mock", "{out}");
+
+    // The stream shape is one error event, executed:false.
+    let (code, out, err, _) = dead(&["run", "--live", "--stream-jsonl"]);
+    assert_eq!(code, Some(1), "run --live --stream-jsonl: {out} {err}");
+    let doc = json_of(out.trim());
+    assert_eq!(doc["event"], "error", "{out}");
+    assert_eq!(doc["executed"], false, "{out}");
+    assert_eq!(doc["next_action"], "start_router_or_offline_mock", "{out}");
+
+    // Chat refuses the question by name, persists nothing, and
+    // the loop stays open for /exit.
+    let started = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(["chat", "--lang", "rust"])
+        .current_dir(&base)
+        .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn chat");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"hello\n/exit\n")
+        .unwrap();
+    let output = child.wait_with_output().expect("chat exits");
+    assert!(started.elapsed().as_secs() < 10, "chat waited silently");
+    assert!(output.status.success(), "chat /exit after refusal");
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        out.contains("router_unreachable") && out.contains("not sent or saved"),
+        "chat refusal must name the cause: {out}"
+    );
+    let chats = base.join(".ai/chats");
+    assert!(
+        !chats.exists()
+            || std::fs::read_dir(&chats)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false),
+        "a refused chat question persists no conversation"
+    );
+
+    // The offline first success beside the refusals still works,
+    // and its auto language in a fresh empty workspace is Rust,
+    // never Go by census tie-break (ADR-614).
+    let (code, out, err, _) = dead(&["prompt", "hello", "--mode", "chat", "--offline-mock"]);
+    assert_eq!(code, Some(0), "offline mock: {out} {err}");
+    assert!(out.contains("language=rust"), "{out}");
+    let _ = std::fs::remove_dir_all(&base);
+}
