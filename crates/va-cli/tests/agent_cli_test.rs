@@ -876,6 +876,90 @@ fn explore_cli_and_agent_share_one_budgeted_document() {
 }
 
 #[test]
+fn stated_root_binds_the_nested_tree_on_any_tree_surfaces() {
+    // Wave 524 cold-agent measurement: explore/orient stated
+    // with --root at a small tree nested inside a workspace
+    // silently ascended to the ancestor workspace and
+    // answered for the wrong repo (24 small fixture trees,
+    // 0/24 reaching their files, 53 forced guesses). A stated
+    // --root binds exactly that tree on the read-only
+    // any-tree surfaces; only an unstated root discovers
+    // upward from the cwd.
+    let (base, root) = fresh_workspace("stated-root-nested");
+    let nested = root.join("nested");
+    std::fs::create_dir_all(nested.join("src")).unwrap();
+    std::fs::write(
+        nested.join("src/lib.rs"),
+        "pub fn greet_nested() -> &'static str { \"hi\" }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn workspace_only() {}\n").unwrap();
+
+    let nested_arg = nested.to_string_lossy().to_string();
+    let (ok, out, err) = run_cli(
+        &root,
+        &[
+            "explore",
+            "--root",
+            &nested_arg,
+            "--budget-bytes",
+            "2000",
+            "--json",
+        ],
+    );
+    assert!(ok, "nested explore failed: {out} {err}");
+    let doc = json_of(&out);
+    assert_eq!(doc["total_files"], 1, "stated root is the tree: {out}");
+    assert_eq!(doc["workspace_scale"], "small", "{out}");
+    assert_eq!(doc["next_action"], "light_entry", "{out}");
+
+    let (ok, out, err) = run_cli(
+        &root,
+        &[
+            "orient",
+            "--root",
+            &nested_arg,
+            "--query",
+            "greet nested",
+            "--budget-bytes",
+            "4000",
+            "--json",
+        ],
+    );
+    assert!(ok, "nested orient failed: {out} {err}");
+    let doc = json_of(&out);
+    assert_eq!(doc["total_files"], 1, "stated root is the tree: {out}");
+    assert!(
+        doc["files_revealed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file == "src/lib.rs"),
+        "{out}"
+    );
+    assert!(!out.contains("workspace_only"), "{out}");
+
+    let (ok, out, err) = run_cli(&root, &["graph", "--root", &nested_arg, "--json"]);
+    assert!(ok, "nested graph failed: {out} {err}");
+    let doc = json_of(&out);
+    let nodes = doc["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "stated root is the tree: {out}");
+    assert_eq!(nodes[0]["id"], "src/lib.rs", "{out}");
+
+    // Unstated root from inside the workspace still discovers
+    // the workspace, nested tree included.
+    let (ok, out, err) = run_cli(&root, &["explore", "--budget-bytes", "2000", "--json"]);
+    assert!(ok, "workspace explore failed: {out} {err}");
+    let doc = json_of(&out);
+    assert!(
+        doc["total_files"].as_u64().unwrap() > 1,
+        "unstated root discovers the workspace: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn json_usage_error_is_a_json_document_not_prose() {
     // ADR-448 (wave 363): a caller that stated --json was promised a
     // document, but a clap usage error (typo'd subcommand or flag,

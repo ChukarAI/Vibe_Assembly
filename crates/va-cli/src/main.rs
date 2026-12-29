@@ -384,7 +384,10 @@ enum Command {
     /// map plus hub symbols, without reading file contents,
     /// before orienting on a task. Read-only; like repomap
     /// and orient, this works in any source tree; the MCP
-    /// and agent surfaces are workspace-bound. Switch on
+    /// and agent surfaces are workspace-bound. A stated
+    /// --root binds exactly that tree, even nested inside a
+    /// workspace; only an unstated root discovers upward.
+    /// Switch on
     /// next_action: orient | light_entry | raise_budget | inspect.
     Explore {
         /// Explicit byte budget for the summary rows
@@ -407,7 +410,9 @@ enum Command {
     /// higher. Switch on next_action:
     /// expand | cut_slice | budget_exhausted. Like repomap and
     /// graph, this works in any source tree; the MCP and agent
-    /// surfaces are workspace-bound.
+    /// surfaces are workspace-bound. A stated --root binds
+    /// exactly that tree, even nested inside a workspace;
+    /// only an unstated root discovers upward.
     Orient {
         /// Task or question to orient on (non-empty, at most
         /// 4096 bytes; naming a symbol seeds its ranking)
@@ -1264,6 +1269,23 @@ fn archive_workspace_root(start: &Path, json: bool) -> Result<PathBuf, ExitCode>
     }
 }
 
+/// The tree a read-only any-tree surface (repomap, explore,
+/// orient, graph) scans: a stated `--root` binds exactly
+/// (ADR-346), so a small tree nested inside a workspace is
+/// measured as itself instead of silently ascending to the
+/// ancestor workspace and answering for the wrong repo
+/// (wave 524 cold-agent measurement: 24 small fixture trees
+/// stated by `--root` all answered as this 290-file repo,
+/// 0/24 tasks reaching their files). Only an unstated root
+/// discovers upward from the cwd, so running inside a
+/// workspace subdirectory still finds the workspace.
+fn any_tree_root(stated_root: Option<&Path>, start: &Path) -> PathBuf {
+    match stated_root {
+        Some(root) => root.to_path_buf(),
+        None => Workspace::discover(start).unwrap_or_else(|| start.to_path_buf()),
+    }
+}
+
 fn real_main() -> ExitCode {
     let cli = parse_cli();
     if let Some(code) = global_flag_refusal(&cli) {
@@ -1343,11 +1365,11 @@ fn real_main() -> ExitCode {
             priority,
             json,
         }) => {
-            let root = Workspace::discover(&start).unwrap_or(start);
+            let root = any_tree_root(cli.root.as_deref(), &start);
             return run_repomap(&root, *max_tokens, priority, cli.json || *json);
         }
         Some(Command::Explore { budget_bytes, json }) => {
-            let root = Workspace::discover(&start).unwrap_or(start);
+            let root = any_tree_root(cli.root.as_deref(), &start);
             return run_explore(&root, *budget_bytes, cli.json || *json);
         }
         Some(Command::Orient {
@@ -1360,7 +1382,7 @@ fn real_main() -> ExitCode {
             seen_files,
             json,
         }) => {
-            let root = Workspace::discover(&start).unwrap_or(start);
+            let root = any_tree_root(cli.root.as_deref(), &start);
             let request = va_harness::repomap::OrientRequest {
                 query: query.clone(),
                 budget_bytes: *budget_bytes,
@@ -1462,7 +1484,7 @@ fn real_main() -> ExitCode {
             resolved,
             action,
         }) => {
-            let root = Workspace::discover(&start).unwrap_or(start);
+            let root = any_tree_root(cli.root.as_deref(), &start);
             return run_graph(
                 &root,
                 cli.root.as_deref(),

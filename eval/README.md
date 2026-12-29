@@ -125,3 +125,41 @@ python3 eval/orient_corpus.py --binary target/debug/vibe-assembly --details
 `--details` prints per-task tuning rows only; `--heldout-details`
 exists for after a change is frozen. Sibling repos are read-only
 inputs beside this repo (`--repos-root` overrides their parent).
+
+## Cold-agent cost (ADR-609)
+
+`cold_agent.py` measures what a cold agent pays to reach the
+needed files, following the shipped guidance exactly: one
+`explore --budget-bytes 2000` round, then `light_entry` direct
+reads or `orient --budget-bytes 4000` expansion rounds carrying
+`seen_ids`/`spent_bytes` verbatim until every correct file is
+revealed or the surface stops. Prompt bytes are the actual JSON
+document bytes received, not the receipt basis inside them; a
+forced guess is a correct file still unrevealed when the surface
+stops. Tasks are the 72 corpus tasks (Assembly/Local large,
+Router/Radar medium; held-out aggregate-only) plus the 24 fixture
+seeds (small, stated by `--root` inside this repo):
+
+```sh
+python3 eval/cold_agent.py --binary target/debug/vibe-assembly --details
+```
+
+Wave 524 measured, before -> after the stated-root fix (ADR-609):
+
+| class | tasks | success | rounds | prompt bytes | forced guesses |
+|---|---|---|---|---|---|
+| small | 24 | 0/24 -> 24/24 | 59 -> 48 | 334171 -> 51402 | 53 -> 0 |
+| medium | 34 | 31/34 -> 31/34 | 68 -> 68 | 303531 -> 303531 | 3 -> 3 |
+| large | 38 | 32/38 -> 32/38 | 81 -> 81 | 451694 -> 451694 | 7 -> 7 |
+
+Before the fix a stated `--root` at a small tree nested inside a
+workspace silently ascended to the ancestor workspace, so every
+small task answered as this 290-file repo and never reached its
+files; 23 of the 24 seeds are light-entry once measured as
+themselves, and the one standard seed (54 files) orients to its
+hub file. The light-entry bounds (12 files / 120 symbols) stay:
+the measured seeds leave the 13..53-file band unmeasured, so no
+threshold move is supported. Residuals, measured: 10 forced
+guesses remain on medium/large (Kotlin files the repomap does not
+index are 5 of the tuning misses), and the explore round is
+270508 of 806627 prompt bytes after the fix.

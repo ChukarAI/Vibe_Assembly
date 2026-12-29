@@ -32,7 +32,7 @@ success or a live task once doctor is green. Human surface:
 `vibe-assembly init .`, `vibe-assembly doctor`,
 `vibe-assembly status`, `vibe-assembly run --offline-mock`.
 
-**Current status:** 1784 tests in the workspace (1782 passing locally; the 2
+**Current status:** 1785 tests in the workspace (1783 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1315,7 +1315,10 @@ fails), and `local_models_resolvable` (when a local node is in play) — each ch
 agent can learn the shape of a repo for a stated price:
 `vibe_assembly_explore` (MCP, workspace-bound),
 `vibe-assembly-agent explore`, and `vibe-assembly explore` (the
-human CLI form works in any source tree, like `repomap`/`graph`)
+human CLI form works in any source tree, like `repomap`/`graph`;
+on those any-tree surfaces a stated `--root` binds exactly that
+tree, even nested inside a workspace, and only an unstated root
+discovers upward from the cwd, ADR-609)
 return a module map (directory, file and symbol counts) plus hub
 symbols ranked by exact/resolved edge degree, inside an explicit
 byte budget the caller states (`budget_bytes` / `--budget-bytes`,
@@ -1665,7 +1668,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1784 tests (1782 passing locally; 2 pre-existing sandbox
+Current workspace: **1785 tests (1783 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
