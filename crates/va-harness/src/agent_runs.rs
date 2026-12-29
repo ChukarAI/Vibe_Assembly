@@ -4420,11 +4420,118 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                         && baseline_bind
                         && selection_bind
                 };
+                // ADR-603: the digest states an
+                // ending its builder derived, beside
+                // the decisions ADR-602 judges. The
+                // boundary judged the digest beside
+                // the event's ending, never the
+                // digest's own stop, budget kind,
+                // failure category, and next action
+                // beside its status and resumable
+                // flag, so a crafted log stating an
+                // error digest under a complete
+                // stop, a budget kind beside no
+                // budget stop, a transport category
+                // beside the other stop, an ok
+                // digest carrying a failure
+                // category, and a raise-the-budget
+                // action for a run that cannot
+                // resume read clean. The one
+                // builder derives the stop and
+                // budget kind from the record's
+                // terminal state, the category as
+                // the exact label or the coarse
+                // label its stop proves, and the
+                // next action by the typed
+                // derivation over that stop, kind,
+                // and honest resumability
+                // (ADR-061/072/157). An absent
+                // category (the pre-ADR-157 shape),
+                // a budget stop stating no kind,
+                // and an inspect action under no
+                // detail (the pre-ADR-072 shape)
+                // bind as before; the detail
+                // wording stays stated.
+                let ending_bind = {
+                    use FailureCategory as Category;
+                    let stop = summary.stop_reason;
+                    let category = summary.failure_category;
+                    let pair_binds = match summary.status.as_str() {
+                        "ok" => {
+                            matches!(stop, StopReason::Complete | StopReason::Other)
+                                && category.is_none()
+                        }
+                        "stagnation" => match stop {
+                            StopReason::VerificationFailed => matches!(
+                                category,
+                                None | Some(
+                                    Category::GateFailure
+                                        | Category::StagnationIdentical
+                                        | Category::GatePressure
+                                )
+                            ),
+                            StopReason::Other => matches!(
+                                category,
+                                None | Some(Category::StagnationIdentical | Category::GatePressure)
+                            ),
+                            _ => false,
+                        },
+                        "router_unreachable" => match stop {
+                            StopReason::UpstreamUnavailable => {
+                                matches!(category, None | Some(Category::Transport))
+                            }
+                            StopReason::Other => category.is_none(),
+                            _ => false,
+                        },
+                        "refused" => match stop {
+                            StopReason::Other => {
+                                matches!(category, None | Some(Category::Unclassified))
+                            }
+                            StopReason::UpstreamUnavailable => {
+                                matches!(category, None | Some(Category::Transport))
+                            }
+                            _ => false,
+                        },
+                        "error" => {
+                            stop != StopReason::Complete
+                                && match category {
+                                    None => true,
+                                    Some(Category::SliceCoverage) => false,
+                                    Some(category) => match stop {
+                                        StopReason::VerificationFailed => {
+                                            category == Category::GateFailure
+                                        }
+                                        StopReason::ReviewRejected => matches!(
+                                            category,
+                                            Category::ReviewReject | Category::CriterionUnmet
+                                        ),
+                                        StopReason::Other => category == Category::Unclassified,
+                                        stop => {
+                                            FailureCategory::from_stop_reason(stop)
+                                                == Some(category)
+                                        }
+                                    },
+                                }
+                        }
+                        _ => false,
+                    };
+                    pair_binds
+                        && (summary.budget_kind.is_none() || stop == StopReason::BudgetExhausted)
+                        && (summary.next_action_detail.is_empty()
+                            || summary.next_action
+                                == NextAction::derive(
+                                    stop,
+                                    summary.budget_kind,
+                                    summary.resumable,
+                                    true,
+                                ))
+                };
                 trio_binds
                     && counts_bind
                     && usage_bind
                     && log_counters_bind
                     && decisions_bind
+                    && ending_bind
                     && summary.status == *status
                     && summary.error == *error
                     && summary.error_kind == *error_kind
@@ -22331,6 +22438,307 @@ mod tests {
         append_event(&root, "run-summary-decisions", &impossible[0]);
         append_event(&root, "run-summary-decisions", &impossible[8]);
         let (events, skipped) = read_events(&root, "run-summary-decisions").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_summary_must_state_an_ending_its_builder_derived() {
+        // ADR-603: the embedded digest states an
+        // ending its builder derived, beside the
+        // decisions ADR-602 judges. The terminal
+        // boundary judged the digest beside the
+        // event's ending, never the digest's own
+        // stop, budget kind, failure category, and
+        // next action beside its status and
+        // resumable flag: a crafted log stating an
+        // error digest under a complete stop, a
+        // budget kind beside no budget stop, a
+        // transport category beside the other
+        // stop, an ok digest carrying a failure
+        // category, and a raise-the-budget action
+        // for a run that cannot resume read clean,
+        // and the replay certified an ending and a
+        // next move no writer derived. The one
+        // builder derives the stop and budget kind
+        // from the record's terminal state, the
+        // category as the exact label or the coarse
+        // label its stop proves, and the next
+        // action by the typed derivation over that
+        // stop, kind, and honest resumability
+        // (ADR-061/072/157). An absent category
+        // (the pre-ADR-157 shape), a budget stop
+        // stating no kind, and an inspect action
+        // under no detail (the pre-ADR-072 shape)
+        // bind as before; the detail wording stays
+        // stated.
+        let root = temp_root("event-terminal-summary-ending");
+        let mut record = RunRecord::new("run-summary-ending", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.steps = 1;
+        record.patches = 1;
+        record.verifications = 1;
+        record.cost_micros = 100;
+        record.duration_ms = 50;
+        record.files_touched = vec!["src/lib.rs".to_string()];
+        record.error = Some("ended".to_string());
+        record.error_kind = Some("error".to_string());
+        record.stop_reason = Some(StopReason::Other);
+        record.failure_category = Some(FailureCategory::Unclassified);
+        record.finished_at_ms = Some(record.started_at_ms);
+        save_record(&root, &record).unwrap();
+        let base = summarize_run(&root, "run-summary-ending").unwrap();
+        let case = |change: &dyn Fn(&mut RunSummary),
+                    event_stop: StopReason,
+                    event_budget: Option<BudgetKind>,
+                    event_category: Option<FailureCategory>| {
+            let mut summary = base.clone();
+            change(&mut summary);
+            AgentEvent::new(
+                "run-summary-ending",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: summary.status.clone(),
+                    steps: 1,
+                    patches: 1,
+                    verifications: 1,
+                    cost_micros: 100,
+                    duration_ms: 50,
+                    files_touched: vec!["src/lib.rs".to_string()],
+                    error: summary.error.clone(),
+                    error_kind: summary.error_kind.clone(),
+                    stop_reason: event_stop,
+                    budget_kind: event_budget,
+                    failure_category: event_category,
+                    next_action: summary.next_action,
+                    next_action_detail: summary.next_action_detail.clone(),
+                    summary: Some(Box::new(summary)),
+                },
+            )
+        };
+        let plain = |change: &dyn Fn(&mut RunSummary)| case(change, StopReason::Other, None, None);
+        let ok = |s: &mut RunSummary| {
+            s.status = "ok".to_string();
+            s.error = None;
+            s.error_kind = None;
+            s.open_items.clear();
+            s.next_action = NextAction::NoneComplete;
+        };
+        let stated = [
+            plain(&|_| {}),
+            case(
+                &|s| {
+                    s.stop_reason = StopReason::BudgetExhausted;
+                    s.budget_kind = Some(BudgetKind::Cost);
+                    s.failure_category = Some(FailureCategory::Budget);
+                    s.error_kind = Some("cost_cap_exceeded".to_string());
+                    s.resumable = true;
+                    s.next_action = NextAction::RaiseBudgetThenResume;
+                },
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                Some(FailureCategory::Budget),
+            ),
+            plain(&|s| {
+                s.stop_reason = StopReason::BudgetExhausted;
+                s.failure_category = Some(FailureCategory::Budget);
+                s.error_kind = None;
+                s.resumable = true;
+            }),
+            case(
+                &|s| {
+                    ok(s);
+                    s.stop_reason = StopReason::Complete;
+                    s.failure_category = None;
+                },
+                StopReason::Complete,
+                None,
+                None,
+            ),
+            plain(&|s| {
+                ok(s);
+                s.next_action = NextAction::Inspect;
+                s.next_action_detail.clear();
+                s.failure_category = None;
+            }),
+            case(
+                &|s| {
+                    s.status = "stagnation".to_string();
+                    s.error_kind = None;
+                    s.stop_reason = StopReason::VerificationFailed;
+                    s.failure_category = Some(FailureCategory::GateFailure);
+                },
+                StopReason::VerificationFailed,
+                None,
+                None,
+            ),
+            plain(&|s| {
+                s.status = "stagnation".to_string();
+                s.error_kind = None;
+                s.failure_category = Some(FailureCategory::StagnationIdentical);
+            }),
+            case(
+                &|s| {
+                    s.status = "router_unreachable".to_string();
+                    s.error_kind = Some("router_unreachable".to_string());
+                    s.stop_reason = StopReason::UpstreamUnavailable;
+                    s.failure_category = Some(FailureCategory::Transport);
+                },
+                StopReason::UpstreamUnavailable,
+                None,
+                Some(FailureCategory::Transport),
+            ),
+            case(
+                &|s| {
+                    s.status = "refused".to_string();
+                    s.error_kind = None;
+                    s.stop_reason = StopReason::UpstreamUnavailable;
+                    s.failure_category = Some(FailureCategory::Transport);
+                },
+                StopReason::UpstreamUnavailable,
+                None,
+                Some(FailureCategory::Transport),
+            ),
+            plain(&|s| {
+                s.status = "refused".to_string();
+                s.error_kind = None;
+            }),
+            plain(&|s| s.failure_category = None),
+            case(
+                &|s| {
+                    s.error_kind = None;
+                    s.stop_reason = StopReason::Cancelled;
+                    s.failure_category = Some(FailureCategory::Cancelled);
+                },
+                StopReason::Cancelled,
+                None,
+                None,
+            ),
+        ];
+        let impossible = [
+            plain(&|s| {
+                s.stop_reason = StopReason::Complete;
+                s.failure_category = None;
+            }),
+            plain(&|s| s.budget_kind = Some(BudgetKind::Cost)),
+            plain(&|s| s.failure_category = Some(FailureCategory::Transport)),
+            plain(&|s| s.failure_category = Some(FailureCategory::SliceCoverage)),
+            plain(&|s| s.failure_category = Some(FailureCategory::Cancelled)),
+            plain(&|s| {
+                ok(s);
+                s.stop_reason = StopReason::Complete;
+                s.failure_category = Some(FailureCategory::Transport);
+            }),
+            plain(&|s| {
+                ok(s);
+                s.stop_reason = StopReason::BudgetExhausted;
+                s.budget_kind = Some(BudgetKind::Cost);
+                s.failure_category = None;
+            }),
+            plain(&|s| {
+                s.status = "stagnation".to_string();
+                s.error_kind = None;
+                s.stop_reason = StopReason::BudgetExhausted;
+                s.budget_kind = Some(BudgetKind::Cost);
+                s.failure_category = Some(FailureCategory::StagnationIdentical);
+            }),
+            plain(&|s| {
+                s.status = "router_unreachable".to_string();
+                s.error_kind = None;
+                s.failure_category = Some(FailureCategory::Transport);
+            }),
+            plain(&|s| {
+                s.status = "refused".to_string();
+                s.error_kind = None;
+                s.stop_reason = StopReason::UpstreamUnavailable;
+            }),
+            case(
+                &|s| {
+                    s.stop_reason = StopReason::BudgetExhausted;
+                    s.budget_kind = Some(BudgetKind::Cost);
+                    s.failure_category = Some(FailureCategory::Budget);
+                    s.error_kind = Some("cost_cap_exceeded".to_string());
+                    s.next_action = NextAction::RaiseBudgetThenResume;
+                },
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                Some(FailureCategory::Budget),
+            ),
+            case(
+                &|s| {
+                    s.stop_reason = StopReason::BudgetExhausted;
+                    s.budget_kind = Some(BudgetKind::Cost);
+                    s.failure_category = Some(FailureCategory::Budget);
+                    s.error_kind = Some("cost_cap_exceeded".to_string());
+                    s.resumable = true;
+                },
+                StopReason::BudgetExhausted,
+                Some(BudgetKind::Cost),
+                Some(FailureCategory::Budget),
+            ),
+            case(
+                &|s| {
+                    s.error_kind = None;
+                    s.stop_reason = StopReason::UpstreamUnavailable;
+                    s.failure_category = Some(FailureCategory::Transport);
+                    s.resumable = true;
+                },
+                StopReason::UpstreamUnavailable,
+                None,
+                Some(FailureCategory::Transport),
+            ),
+            plain(&|s| {
+                ok(s);
+                s.failure_category = None;
+            }),
+            plain(&|s| {
+                s.status = "stagnation".to_string();
+                s.error_kind = None;
+                s.failure_category = Some(FailureCategory::GateFailure);
+            }),
+            case(
+                &|s| {
+                    s.stop_reason = StopReason::VerificationFailed;
+                    s.failure_category = Some(FailureCategory::StagnationIdentical);
+                },
+                StopReason::VerificationFailed,
+                None,
+                None,
+            ),
+            case(
+                &|s| {
+                    s.error_kind = None;
+                    s.stop_reason = StopReason::Cancelled;
+                    s.failure_category = Some(FailureCategory::Transport);
+                },
+                StopReason::Cancelled,
+                None,
+                None,
+            ),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-summary-ending"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-summary-ending").unwrap();
+        assert_eq!(events.len(), stated.len(), "only the derived endings bind");
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the underived endings skip and count"
+        );
+        append_event(&root, "run-summary-ending", &impossible[0]);
+        append_event(&root, "run-summary-ending", &impossible[10]);
+        let (events, skipped) = read_events(&root, "run-summary-ending").unwrap();
         assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
