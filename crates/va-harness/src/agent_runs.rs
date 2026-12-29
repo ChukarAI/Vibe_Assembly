@@ -4526,12 +4526,40 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                                     true,
                                 ))
                 };
+                // ADR-604: the digest states steps
+                // its segments ran, beside the
+                // ending ADR-603 derives. The
+                // boundary judged the counters its
+                // log counted (ADR-601), never the
+                // step count beside the resume
+                // count and events seen the same
+                // digest states, so a crafted log
+                // stating 99999 steps beside no
+                // resume and one event seen read
+                // clean. The one builder floors
+                // the count at the record's steps
+                // (at most 1000 plus one per
+                // resume, ADR-594), the
+                // StepFinished events its log
+                // counted (at most the events
+                // seen), and a prior terminal
+                // statement's cumulative count
+                // under the same segment bound, so
+                // the stated count never passes
+                // the larger bound. The resume
+                // count itself stays stated, and
+                // a terminal event stating no
+                // digest keeps its logical step
+                // stated beside no resume count.
+                let steps_bind = u64::from(summary.steps)
+                    <= (1000 + u64::from(summary.resumes)).max(summary.events_seen as u64);
                 trio_binds
                     && counts_bind
                     && usage_bind
                     && log_counters_bind
                     && decisions_bind
                     && ending_bind
+                    && steps_bind
                     && summary.status == *status
                     && summary.error == *error
                     && summary.error_kind == *error_kind
@@ -22739,6 +22767,121 @@ mod tests {
         append_event(&root, "run-summary-ending", &impossible[0]);
         append_event(&root, "run-summary-ending", &impossible[10]);
         let (events, skipped) = read_events(&root, "run-summary-ending").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_summary_must_state_steps_its_segments_ran() {
+        // ADR-604: the embedded digest states steps
+        // its segments ran, beside the ending
+        // ADR-603 derives. The terminal boundary
+        // judged the digest counters its log
+        // counted (ADR-601), never the step count
+        // beside the resume count and events seen
+        // the same digest states: a crafted log
+        // stating 99999 steps beside no resume and
+        // one event seen read clean, and the
+        // replay certified a run no segments ran,
+        // the digest twin of the record shape
+        // ADR-594 refuses. The one builder floors
+        // the count at the record's steps (at most
+        // 1000 plus one per resume, ADR-594), the
+        // StepFinished events its log counted (at
+        // most the events seen), and a prior
+        // terminal statement's cumulative count
+        // (the same segment bound), so the stated
+        // count never passes the larger of those
+        // bounds. The resume count itself stays
+        // stated, and a terminal or cancelled
+        // event stating no digest keeps its
+        // logical step stated, since it states no
+        // resume count beside it.
+        let root = temp_root("event-terminal-summary-steps");
+        let mut record = RunRecord::new("run-summary-steps", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.steps = 1;
+        record.patches = 1;
+        record.verifications = 1;
+        record.cost_micros = 100;
+        record.duration_ms = 50;
+        record.files_touched = vec!["src/lib.rs".to_string()];
+        record.error = Some("ended".to_string());
+        record.error_kind = Some("error".to_string());
+        record.stop_reason = Some(StopReason::Other);
+        record.failure_category = Some(FailureCategory::Unclassified);
+        record.finished_at_ms = Some(record.started_at_ms);
+        save_record(&root, &record).unwrap();
+        let base = summarize_run(&root, "run-summary-steps").unwrap();
+        let detail = base.next_action_detail.clone();
+        let finished = |summary: RunSummary| {
+            AgentEvent::new(
+                "run-summary-steps",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: "error".to_string(),
+                    steps: 1,
+                    patches: 1,
+                    verifications: 1,
+                    cost_micros: 100,
+                    duration_ms: 50,
+                    files_touched: vec!["src/lib.rs".to_string()],
+                    error: Some("ended".to_string()),
+                    error_kind: Some("error".to_string()),
+                    stop_reason: StopReason::Other,
+                    budget_kind: None,
+                    failure_category: Some(FailureCategory::Unclassified),
+                    next_action: NextAction::Inspect,
+                    next_action_detail: detail.clone(),
+                    summary: Some(Box::new(summary)),
+                },
+            )
+        };
+        let case = |steps: u32, resumes: u32, events_seen: usize| {
+            let mut summary = base.clone();
+            summary.steps = steps;
+            summary.resumes = resumes;
+            summary.events_seen = events_seen;
+            finished(summary)
+        };
+        let stated = [
+            finished(base.clone()),
+            case(1000, 0, 1),
+            case(1001, 1, 1),
+            case(1500, 0, 1500),
+            case(2000, 1000, 1),
+            case(1, 0, 0),
+        ];
+        let impossible = [
+            case(1001, 0, 1),
+            case(99999, 0, 1),
+            case(1500, 0, 1499),
+            case(2000, 999, 1),
+            case(1002, 1, 1001),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-summary-steps"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-summary-steps").unwrap();
+        assert_eq!(events.len(), stated.len(), "only the segment steps bind");
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the unsegmented steps skip and count"
+        );
+        append_event(&root, "run-summary-steps", &impossible[0]);
+        append_event(&root, "run-summary-steps", &impossible[1]);
+        let (events, skipped) = read_events(&root, "run-summary-steps").unwrap();
         assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
