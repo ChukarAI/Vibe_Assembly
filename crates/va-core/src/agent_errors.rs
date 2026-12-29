@@ -175,13 +175,74 @@ pub fn unknown_model(input: &str, advertised: &[&str]) -> AgentError {
     err
 }
 
-/// The Router did not answer `GET /v1/models`.
+/// The Router catalogue pre-flight failed. ADR-616 (wave 531):
+/// the detail strings the models fetch itself stamps separate
+/// "nothing answered" (`connect:` / `read:` transport failures)
+/// from "something answered and refused" (an HTTP status, a
+/// non-JSON body, an empty catalogue). The answered shapes must
+/// not say the Router did not answer or prescribe starting a
+/// Router that is already running; each names the fix that can
+/// actually bind. The stable code stays `router_unreachable`
+/// for every shape, so callers switching on it (and on the
+/// derived `start_router_or_offline_mock` next_action) are
+/// unaffected; only the message and fix tell the truth.
 pub fn router_unreachable(detail: &str) -> AgentError {
-    AgentError::new(
-        "router_unreachable",
-        format!("Vibe Router did not answer GET /v1/models: {detail}"),
-        "start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a `vibe-router` binary installed beside Assembly when one is present, it cannot start a Router you do not have); use --offline-mock for a run that must not touch the Router",
-    )
+    let offline = "use --offline-mock for a run that must not touch the Router";
+    let (message, fix) = if let Some(status) = models_http_status(detail) {
+        if status == 401 || status == 403 {
+            (
+                format!(
+                    "Vibe Router answered GET /v1/models with HTTP {status} (authentication refused): {detail}"
+                ),
+                format!(
+                    "the Router is running but refused the credential: set VIBE_ROUTER_TOKEN or VIBE_ROUTER_API_KEY to the token your Router expects (or unset a stale one), or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a Router that accepts it; {offline}"
+                ),
+            )
+        } else {
+            (
+                format!("Vibe Router answered GET /v1/models with HTTP {status}: {detail}"),
+                format!(
+                    "the Router is running but its catalogue request failed: check the Router logs for that status, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a healthy Router; {offline}"
+                ),
+            )
+        }
+    } else if detail.starts_with("invalid JSON in /v1/models") {
+        (
+            format!(
+                "something answered GET /v1/models but not with a model catalogue: {detail}"
+            ),
+            format!(
+                "that address is probably another service, not a Vibe Router: point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at your Router (default http://127.0.0.1:20128); {offline}"
+            ),
+        )
+    } else if detail.starts_with("no models found in /v1/models") {
+        (
+            format!("Vibe Router answered GET /v1/models with an empty catalogue: {detail}"),
+            format!(
+                "the Router is running but its catalogue is empty (empty catalogue): enable or add a model in your Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a Router with models; {offline}"
+            ),
+        )
+    } else {
+        (
+            format!("Vibe Router did not answer GET /v1/models: {detail}"),
+            format!(
+                "start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a `vibe-router` binary installed beside Assembly when one is present, it cannot start a Router you do not have); {offline}"
+            ),
+        )
+    };
+    AgentError::new("router_unreachable", message, fix)
+}
+
+/// The HTTP status in a models-fetch detail of the writer's own
+/// shape (`<models_path> returned HTTP <status>`, stamped by
+/// the catalogue fetch), never a guess from arbitrary prose:
+/// the marker must be present and the tail a bare status.
+fn models_http_status(detail: &str) -> Option<u16> {
+    let tail = detail.rsplit(" returned HTTP ").next()?;
+    if tail.len() == detail.len() {
+        return None;
+    }
+    tail.trim().parse::<u16>().ok()
 }
 
 /// A Router endpoint override (`VIBE_ROUTER_URL` / `VIBE_ROUTER_HOST`
@@ -241,6 +302,82 @@ mod tests {
         assert!(err.fix.contains("only probes"), "{}", err.fix);
         assert!(err.fix.contains("--offline-mock"), "{}", err.fix);
         assert!(err.fix.contains("VIBE_ROUTER_URL"), "{}", err.fix);
+    }
+
+    #[test]
+    fn router_that_answered_but_refused_names_its_own_fix() {
+        // ADR-616 (wave 531): the pre-flight detail strings the
+        // models fetch itself stamps distinguish "nothing
+        // answered" from "something answered and refused". The
+        // refusal must not tell a stranger whose Router is
+        // running to start it: each answered shape names the
+        // fix that can actually bind, while the stable code
+        // and next_action stay `router_unreachable` /
+        // `start_router_or_offline_mock` for every shape.
+        let auth = router_unreachable("/v1/models returned HTTP 401");
+        assert_eq!(auth.code, "router_unreachable");
+        assert_eq!(auth.next_action(), "start_router_or_offline_mock");
+        assert!(
+            auth.message.contains("answered") && !auth.message.contains("did not answer"),
+            "{}",
+            auth.message
+        );
+        assert!(
+            auth.fix.contains("VIBE_ROUTER_TOKEN")
+                && auth.fix.contains("VIBE_ROUTER_API_KEY")
+                && !auth.fix.contains("start your Vibe Router"),
+            "{}",
+            auth.fix
+        );
+
+        let forbidden = router_unreachable("/v1/models returned HTTP 403");
+        assert!(
+            forbidden.fix.contains("VIBE_ROUTER_TOKEN"),
+            "{}",
+            forbidden.fix
+        );
+
+        let boom = router_unreachable("/v1/models returned HTTP 500");
+        assert!(
+            boom.message.contains("answered") && boom.fix.contains("Router logs"),
+            "{} / {}",
+            boom.message,
+            boom.fix
+        );
+
+        let garbage = router_unreachable("invalid JSON in /v1/models: expected value");
+        assert!(
+            garbage.message.contains("answered") && garbage.fix.contains("another service"),
+            "{} / {}",
+            garbage.message,
+            garbage.fix
+        );
+
+        let empty = router_unreachable("no models found in /v1/models response");
+        assert!(
+            empty.message.contains("answered") && empty.fix.contains("empty catalogue"),
+            "{} / {}",
+            empty.message,
+            empty.fix
+        );
+
+        // Nothing answered: the original wording and fix bind.
+        for detail in [
+            "connect: Connection refused (os error 111)",
+            "read: timed out (Resource temporarily unavailable (os error 11))",
+        ] {
+            let silent = router_unreachable(detail);
+            assert!(
+                silent.message.contains("did not answer"),
+                "{}",
+                silent.message
+            );
+            assert!(
+                silent.fix.contains("start your Vibe Router"),
+                "{}",
+                silent.fix
+            );
+        }
     }
 
     #[test]

@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use va_core::agent_errors::{
-    invalid_models_timeout, invalid_router_endpoint, unknown_role as unknown_role_error, AgentError,
+    invalid_models_timeout, invalid_router_endpoint, router_unreachable,
+    unknown_role as unknown_role_error, AgentError,
 };
 use va_core::agent_roles::{
     check_depth, is_free_model, load_agent_roles, local_role_targets, validate_against_router,
@@ -2277,10 +2278,15 @@ pub fn preview_agent_run(
                 }
             }
             Err(e) => {
+                // ADR-616: one constructor classifies the
+                // detail, so an answered-but-refused Router
+                // names its own fix here exactly as on the
+                // human and MCP surfaces.
+                let err = router_unreachable(&e);
                 refusal = Some(PreviewRefusal {
-                    code: "router_unreachable".to_string(),
-                    message: format!("Vibe Router did not answer GET /v1/models: {e}"),
-                    fix: "start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a `vibe-router` binary installed beside Assembly when one is present, it cannot start a Router you do not have); use --offline-mock for a run that must not touch the Router".to_string(),
+                    code: err.code.to_string(),
+                    message: err.message,
+                    fix: err.fix,
                 });
             }
         }
@@ -2682,16 +2688,25 @@ fn execute_run(
                     duration_ms: base.duration_ms + started.elapsed().as_millis() as u64,
                     files_touched: base.files_touched.clone(),
                     answer: None,
-                    error: Some(format!(
-                        "Vibe Router did not answer GET /v1/models: {e} (is the Router running? set VIBE_ROUTER_URL or VIBE_ROUTER_HOST/VIBE_ROUTER_PORT; for a slow or non-local Router raise VIBE_ROUTER_MODELS_TIMEOUT_MS, 100..=30000, default 900; or run with offline_mock)"
-                    )),
+                    // ADR-616: the shared constructor states
+                    // whether anything answered and the fix
+                    // that binds; the timeout hint stays for
+                    // the slow-Router shape.
+                    error: Some({
+                        let err = router_unreachable(&e);
+                        format!(
+                            "{} ({}; for a slow or non-local Router raise VIBE_ROUTER_MODELS_TIMEOUT_MS, 100..=30000, default 900)",
+                            err.message, err.fix
+                        )
+                    }),
                     error_kind: Some("router_unreachable".to_string()),
                     stop_reason: StopReason::UpstreamUnavailable,
                     budget_kind: None,
                     failure_category: None,
                     resumable: false,
                     next_action: NextAction::Inspect,
-                    next_action_detail: "inspect the error, fix the cause, then start a fresh run".to_string(),
+                    next_action_detail: "inspect the error, fix the cause, then start a fresh run"
+                        .to_string(),
                     estimated_cost_micros: None,
                     cost_estimate_basis: None,
                     escalate_tournament: false,

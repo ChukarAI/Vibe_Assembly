@@ -267,3 +267,83 @@ fn human_live_surfaces_refuse_fast_when_no_router_answers() {
     assert!(out.contains("language=rust"), "{out}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn answered_but_refused_router_names_its_own_fix() {
+    // ADR-616 (wave 531 adjacent hunt on the ADR-614
+    // pre-flight): a Router that is running but refuses the
+    // catalogue (401) or advertises no model was reported as
+    // "did not answer" with the fix "start your Vibe Router",
+    // a forced guess for a stranger whose Router is already
+    // up. The refusal now states that something answered and
+    // names the fix that can bind, on the human surface.
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let base = std::env::temp_dir().join(format!("va-stranger-answered-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (ok, out, err) = run_cli(&base, &["init", "."]);
+    assert!(ok, "init failed: {out} {err}");
+
+    let stub = |response: &'static str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        port
+    };
+    let prompt_against = |port: u16| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(["prompt", "hello", "--mode", "chat"])
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", format!("http://127.0.0.1:{port}"))
+            .output()
+            .expect("run vibe-assembly");
+        (
+            output.status.code(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    };
+
+    let port =
+        stub("HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    let (code, combined) = prompt_against(port);
+    assert_eq!(code, Some(1), "{combined}");
+    assert!(
+        combined.contains("answered GET /v1/models with HTTP 401")
+            && combined.contains("VIBE_ROUTER_TOKEN")
+            && !combined.contains("did not answer")
+            && !combined.contains("start your Vibe Router"),
+        "401 refusal must name the credential fix: {combined}"
+    );
+
+    let body = "{\"object\":\"list\",\"data\":[]}";
+    let response: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_boxed_str(),
+    );
+    let port = stub(response);
+    let (code, combined) = prompt_against(port);
+    assert_eq!(code, Some(1), "{combined}");
+    assert!(
+        combined.contains("empty catalogue")
+            && !combined.contains("did not answer")
+            && !combined.contains("start your Vibe Router"),
+        "empty-catalogue refusal must name the catalogue fix: {combined}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
