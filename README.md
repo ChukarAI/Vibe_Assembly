@@ -9,35 +9,181 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-3B82F6?style=flat-square)](LICENSE)
 
 
-**v2.9.0 is the current release — the harness release: model-aware task sizing by coder strength tier, a live dependency graph that makes deterministic decisions (blast radius, test selection, ranked repomap), atomic multi-file steps, and a fixed-fixture eval with prompt-byte accounting. On `main`, unreleased, the 3.0.0 surface work is landing for the 1 Jan 2027 launch: desktop Chat mode (beta) beside Agent mode, an optional Vibe Local endpoint that is offered, never silently added (Assembly works fully without it, free APIs first), and a local-first sync bundle (beta) for moving conversations between devices — on top of a harness now dogfood-proven on real tasks. The agent binary (`vibe-assembly-agent`, MCP-first) ships alongside the human desktop GUI and CLI under one shared version. Pure Rust, zero new dependencies. Computer Use is dry-run by default; live OS input (ADR-200) runs only behind an explicit per-session enable plus an app allowlist, with the focused window proven before anything is injected (Windows driver compile-checked, live Windows trial pending; Linux X11 trial-verified on Xvfb; macOS/Wayland fail closed). Draft notes: [`.ai/release-notes-v3.0.0.md`](.ai/release-notes-v3.0.0.md).**
+**v2.9.0 is the current release.** `main` is ahead of it: the 3.0.0
+surface work (desktop Chat mode beta, sync bundle beta, ARM64 assets)
+is unreleased, so a downloaded v2.9.0 binary will not have everything
+this README describes on `main`; where that matters below, it is said
+plainly. Draft notes: [`.ai/release-notes-v3.0.0.md`](.ai/release-notes-v3.0.0.md).
 
-Vibe Assembly lets small, focused agents build and maintain large software
-projects without exhausting a single chat context. Roles communicate through a
-regulated `.ai/` contract, and every edit passes through a deterministic,
-hash-anchored execution harness.
+Vibe Assembly lets a strong agent (the Boss) direct cheap or free coder
+models through a deterministic, hash-anchored harness, so large projects
+do not exhaust one chat context. Roles communicate through a regulated
+`.ai/` contract in your repository. Pure Rust, no Node/browser runtime,
+no telemetry. Measured honestly: it loses on small tasks, is about
+break-even to losing on single-crate medium tasks, and wins on large
+whole-repo tasks (table under "The solution").
 
-**Which binary.** Agents drive `vibe-assembly-agent` (the MCP server +
-agent commands, `--json` everywhere); humans drive `vibe-assembly`
-(the CLI, plus the desktop GUI on Windows). The human CLI also
-exposes the agent surface as `vibe-assembly agent ...`. Same-named
-commands differ by surface: agent `doctor` is the structured
-pre-flight (pass/warn/fail checks, probe), human `doctor` is the
-workspace health check; agent `status <run-id>` reports one run,
-human `status` reports the workspace ticket queue. One canonical
-first-touch order, agent surface: `vibe-assembly-agent up --json`,
-then `vibe-assembly-agent init .` (or `init <name>` + `cd <name>`)
-when `up` answers `next_action: init_workspace`, then
-`vibe-assembly-agent doctor --json`, then the offline-mock first
-success or a live task once doctor is green. Human surface:
-`vibe-assembly init .`, `vibe-assembly doctor`,
-`vibe-assembly status`, `vibe-assembly run --offline-mock`.
+**Which binary.** Agents drive `vibe-assembly-agent` (MCP server + agent
+commands, `--json` everywhere); humans drive `vibe-assembly` (CLI, plus
+the desktop GUI on Windows x64). The human CLI also exposes the agent
+surface as `vibe-assembly agent ...`. Same-named commands differ:
+agent `doctor` is the structured pre-flight, human `doctor` is the
+workspace health check; agent `status <run-id>` reports one run, human
+`status` reports the ticket queue.
 
-**Current status:** 1790 tests in the workspace (1788 passing locally; the 2
+## Agent quickstart
+
+Copy-paste prompt for your agent:
+
+```text
+Install Vibe Assembly v2.9.0 (github.com/ChukarAI/Vibe_Assembly) on
+this machine following the Agent quickstart in its README exactly:
+exact asset for this OS/arch, verify SHA256SUMS, put it on PATH, then
+up/init/doctor/offline-mock in order, following each next_action.
+Do not guess asset names, config fields, or commands.
+```
+
+**1. Download the exact asset (v2.9.0, shipped).** Agents need only the
+agent binary; add the CLI if a human will also drive it (rename it to
+`vibe-assembly`; desktop to `vibe-assembly-desktop`), desktop only on
+Windows x64. Unsure of arch: Linux `uname -m` (`x86_64` vs `aarch64`);
+Windows Settings > System > About > System type.
+
+| Your machine | Agent (MCP) | Human CLI | Desktop GUI |
+|---|---|---|---|
+| Windows x64 | `vibe-assembly-agent-windows-x64.exe` | `vibe-assembly-cli-windows-x64.exe` | `vibe-assembly-windows-x64.exe` |
+| Linux x86_64 | `vibe-assembly-agent-linux-x64` | `vibe-assembly-cli-linux-x64` | not shipped |
+| Windows ARM64, Linux aarch64, macOS | not in v2.9.0 | not in v2.9.0 | not in v2.9.0 |
+
+ARM64 CLI/agent assets first ship in the next release (3.0.0, not
+released yet); macOS has no signed/notarized assets. On those machines
+today, build from source (Install, below). Download from
+<https://github.com/ChukarAI/Vibe_Assembly/releases/tag/v2.9.0> — asset
+URLs are `https://github.com/ChukarAI/Vibe_Assembly/releases/download/v2.9.0/<asset-name>`,
+plus the checksum file `vibe-assembly-v2.9.0-SHA256SUMS.txt` from the
+same release, e.g. `curl -LO <asset-url>` and `curl -LO
+https://github.com/ChukarAI/Vibe_Assembly/releases/download/v2.9.0/vibe-assembly-v2.9.0-SHA256SUMS.txt`.
+Verify before running anything:
+
+```bash
+# Linux: check only the asset you downloaded, in its directory
+grep ' vibe-assembly-agent-linux-x64$' vibe-assembly-v2.9.0-SHA256SUMS.txt | sha256sum -c -
+# expect: vibe-assembly-agent-linux-x64: OK
+chmod +x vibe-assembly-agent-linux-x64
+mv vibe-assembly-agent-linux-x64 vibe-assembly-agent   # rename to the command name
+```
+
+```powershell
+# Windows PowerShell: compare the two hashes; they must be identical
+Get-FileHash .\vibe-assembly-agent-windows-x64.exe -Algorithm SHA256
+Select-String 'vibe-assembly-agent-windows-x64.exe' .\vibe-assembly-v2.9.0-SHA256SUMS.txt
+Rename-Item .\vibe-assembly-agent-windows-x64.exe vibe-assembly-agent.exe
+```
+
+Put the renamed binary in a directory already on `PATH` (Linux:
+`~/.local/bin` if it is on yours; Windows: any folder on your user
+`Path`), or substitute its full path in every command below. Check:
+`vibe-assembly-agent --version` prints `vibe-assembly-agent 2.9.0`.
+
+**2. MCP config.** A bare `vibe-assembly-agent` on piped stdio is the MCP
+server; typed in a terminal it refuses by name instead of
+waiting silently. For an MCP client using the common `mcpServers` shape,
+replace both absolute paths with yours:
+
+```json
+{
+  "mcpServers": {
+    "vibe-assembly": {
+      "command": "/absolute/path/to/vibe-assembly-agent",
+      "args": ["--root", "/absolute/path/to/your/project"],
+      "env": { "VIBE_ROUTER_URL": "http://127.0.0.1:20128" }
+    }
+  }
+}
+```
+
+Where that JSON lives is your MCP client's own setting (Assembly
+cannot name it for every client); the shape above is the part Assembly
+owns. `--root` binds exactly that project tree; without it the workspace is
+discovered upward from the client's working directory. The `env` entry
+is optional (that address is already the default; see step 4). On
+Windows the command path ends in `vibe-assembly-agent.exe`.
+
+**3. First success, offline, in this order.** Every answer carries
+`next_action` + `next_action_detail` naming the exact next command;
+follow it instead of guessing.
+
+```bash
+cd /path/to/your/project        # or an empty directory for a new one
+vibe-assembly-agent up --json
+# no workspace yet: workspace_present:false, ready:false,
+# next_action:"init_workspace" with the exact init command. Then:
+vibe-assembly-agent init . --json   # in place; or: init <name> && cd <name>
+# expect: status:"ok", next_action:"doctor". Refuses if .ai/ exists.
+vibe-assembly-agent doctor --json
+# with no Router running this exits 1: router_reachable fails with its
+# exact fix, models/assignment warn, the rest pass. Expected offline,
+# not a broken install. The first success needs no Router at all:
+vibe-assembly-agent run --task "hello" --mode chat --offline-mock --json
+# expect: status:"ok", next_action:"none_complete", cost_micros:0,
+# and an answer stating no router call was made and no file written.
+```
+
+Human surface, same order: `vibe-assembly init .`, `vibe-assembly
+doctor`, `vibe-assembly status`, `vibe-assembly run --offline-mock`.
+
+**4. Optional: a live Router.** Live runs need an OpenAI-compatible
+Router (Vibe Router or any gateway) — Assembly does not bundle one and
+`up` only probes (it spawns a `vibe-router` binary installed beside it,
+nothing else). Default address `127.0.0.1:20128`; point elsewhere with
+`VIBE_ROUTER_URL=http://127.0.0.1:<port>` (`http` only, no TLS; use a
+local router or a TLS-terminating proxy). Obtaining and starting a
+Router is outside this repo; any gateway answering at that address is
+enough to probe. Then prove it, in order:
+`vibe-assembly-agent up --json` (`live_ready:true` only when the
+assignment endpoint answers), `vibe-assembly-agent doctor --probe --json`
+(one tiny completion per assigned model), then one real task:
+
+```bash
+vibe-assembly-agent run --task "Add a health endpoint and its test." --mode code --dry-run --json
+vibe-assembly-agent run --task "Add a health endpoint and its test." --mode code --json
+```
+
+The dry-run is a preview only (`would_call_models:false`; with the
+Router down it states that refusal instead of running). The live
+result states `status`, `run_id`, `files_touched`, `cost_micros`
+(`null` when unknown, never invented), and the next action. A local
+model node (Vibe Local) is optional, offered, never silently added.
+
+**5. What it writes.** `init` seeds only `.ai/` (contract markdown,
+`model_knowledge.json`, `model_combo.txt`); it edits neither your files
+nor any `.gitignore`, and refuses if `.ai/` exists. Runs add
+`.ai/agent_runs/` records and `.ai/session.jsonl`. Commit the `.ai/*.md`
+contract; ignore machine-local runtime files (list below).
+
+**6. Network and security boundaries.** No telemetry, no phone-home, no
+account. Network calls go only to the Router endpoint you configured
+(and probes of the optional local node); `--offline-mock` makes no
+network call at all. Errors fail closed with a named reason and next
+action. Secret-looking files (`.env`, keys) are refused as task input
+and never included in a sync bundle; the sync bundle itself is beta,
+plaintext JSONL with `encryption: "none"` and no transport — move it
+only by a channel you trust. Computer Use is dry-run by default; live
+OS input needs an explicit per-session enable plus an app allowlist
+(Windows driver compile-checked and unverified live; Linux X11
+trial-verified on Xvfb; macOS/Wayland fail closed).
+
+**7. Update / uninstall.** There is no self-updater and no daemon or
+service is installed. Update: download the newer release asset, verify
+its checksum the same way, replace the binary. Uninstall: delete the
+binary (and the project's `.ai/` if you want the state gone; the
+Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
+
+**Current status:** 1791 tests in the workspace (1789 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
-core/harness/CLI/agent crates on headless Linux. There is no browser runtime,
-webview, or Node/npm toolchain.
+core/harness/CLI/agent crates on headless Linux.
 
 ## The problem
 
@@ -62,8 +208,8 @@ savings meter whose saved figure is an *estimate* under a named
 baseline method (context-transfer proxy: direct-Boss baseline estimated
 as measured Boss bytes + measured coder bytes; tokens at bytes/4),
 never presented as measured usage; runs without recorded usage are
-excluded and counted. A run record whose cost fields state two stories at once (measured beside unpriced calls, a partial cost with no measured floor, an unknown cost carrying a measured sum) refuses on load and save naming the state, as an incoherent slice receipt already does (ADR-513). A run record whose times state no single history (started before created, terminal with no finish, finished before started) refuses the same way naming the field (ADR-514). A run record stating per-role usage bytes with no calls behind them, or a slowest attempt slower than every attempt summed, refuses naming the role (ADR-515). A run record whose per-role spend sums past its stated total refuses naming cost_by_role (ADR-516). A run record stating per-role spend, usage, a model, or a sticky fallback under a blank or padded role name, or no model for a stated role, refuses naming the map (ADR-519). A ModelCall or Completion event stating its bytes or spend under a blank or padded role name, or naming no model, is skipped and counted as malformed instead of aggregated into the digest (ADR-520). A ModelCall event stating a failed attempt that delivered completion bytes, or an attempt sent under no system prompt, is skipped and counted the same way instead of certified as usage measured, and a run record or chat call stating usage under no system prompt refuses the same way (ADR-577). A run record stating a non-canonical mode (unknown, an argument alias like `coder`, padded, or upper-case) or a blank task refuses on load and save naming the field, as a plan step's mode already does (ADR-521). A FallbackUsed or BudgetDowngrade event stating its sticky switch under a blank or padded role name, or naming no model on either side of the switch, is skipped and counted as malformed instead of certified in the digest (ADR-522). A Completion event whose stated cost exceeds its role total, or whose role total exceeds its run total, is skipped and counted the same way instead of summed as measured spend beside totals stating less (ADR-523). A FallbackUsed or BudgetDowngrade event stating the same model on both sides of the switch is skipped and counted the same way instead of certified as a switch that never moved (ADR-524). A run record stating mode `chat` beside write counters (patches, verifications, judge rejections) or touched files refuses on load and save naming the counter, since a chat run is a read-only ask that writes nothing (ADR-525). A BudgetDowngrade event stating a trigger that could never fire (a role other than code/debug, zero spend or cap, spend below 80% of the cap or at/past it, or a basis other than `pricing`/`chain_order`) is skipped and counted the same way instead of certified as a budget switch or persisted as a sticky fallback (ADR-526). A run record stating mode `chat` beside more than one step, a resume count, or a recorded gate baseline refuses the same way naming the field, since a chat run is one ask that never resumes and runs no gate (ADR-527). A run record stating mode `chat` beside checkpoints, a current step, or a current action refuses the same way naming the field, since a chat run runs no engine loop and records no checkpoint history (ADR-528). A run record stating limits outside the hard bounds, an owner of pid zero or an owner start naming no owner, or a priced estimate or a basis its estimator never stamps refuses on load and save naming the field, as a run-opening event already does (ADR-563). A run record stating checkpoints past its steps or out of order, a current step past its steps, a blank current action, blank or repeated touched files, or a failed ending naming no error refuses the same way naming the field, as a step or terminal event already does (ADR-564). A CostExceeded event stating a trigger that could never fire (a zero cap, spend below the cap, a scope other than `run`/`role`, or a stated blank or padded role) is skipped and counted the same way instead of certified as a cost-cap trip (ADR-529). A one-shot repair event (JsonRepair, TruncationRecovery, EmptyAction, AbortReprompt, or MalformedRead) stating an attempt other than the one, or a blank or padded role, is skipped and counted the same way instead of certified as a recovery the harness never runs (ADR-530). A MeterShown event stating a surface other than `boss_replan`, `escalation`, or `coder_permission` is skipped and counted the same way instead of counted as a coder-permission line no prompt ever carried (ADR-531). A MeterShown event stating a Boss replan before any wire call, a coder-permission line under no budget bound, bytes beside no calls or calls beside no prompt bytes, or a deadline remaining past any run timeout is skipped and counted the same way instead of floored into the digest as calls, bytes, and spend no prompt was ever shown (ADR-578). A remaining repair-family event stating a shape no writer leaves (a FormatBudgetExhausted streak below the cap of three or a blank or padded role, an InputRepair blank or padded role or field or an unstamped coercion, or a JsonExtraction or EnvelopeRejected blank or padded role) is skipped and counted the same way instead of certified as a repair no writer made (ADR-532). A StepStarted event stating a blank or padded role, or a CostExceeded event stating no role, is skipped and counted the same way instead of certified as a step owned by nobody or a cap trip refusing a completion nobody placed (ADR-533). A TransportRetryBudgetExhausted event stating a trigger that could never fire (a zero budget, a measured wait below the budget, or a blank or padded role) is skipped and counted the same way instead of certified as a structured stop the harness never takes (ADR-534). A ContextBudgetExceeded event stating a trigger that could never fire (an estimated prompt plus output cap fitting inside the stated window, a zero window, or a blank or padded role or blank model), or a ContextWindowUnknown event naming no role or model, is skipped and counted the same way instead of certified as a completion refused before sending that the assertion would have sent (ADR-535). A ProtocolTermination event stating a shape no writer stamps (a shape other than `empty_content`, `reasoning_only`, `no_envelope`, `empty_plan`, or `empty_action`, a zeroth attempt, or a blank or padded role) is skipped and counted the same way instead of counted as a protocol surrender no reply ever made (ADR-536). A StagnationBreak event stating a round no writer takes (an invented action, a strategy-change round at an attempt other than the second identical failure, a model-escalation round at an attempt other than the third, a gate-pressure or deterministic-rejection round below a streak of two, or a blank signature) is skipped and counted the same way instead of matched as a recovery round the harness never takes (ADR-537). A PatchApplied event stating a tier no writer stamps (a tier other than `exact_hash`, `exact_anchor`, `exact_signature`, `typographic`, `trailing_whitespace`, `rewrite`, or `hashline`, or a blank path) is skipped and counted the same way instead of counted as a write to a file no writer ever wrote (ADR-538). An orientation event stating a round no writer spends (a CodeRead round outside 1..=7 or a blank or padded role or blank file, or a GraphQuery round outside 1..=14, a kind other than `callers`, `callees`, `depends_on`, `used_by`, `neighbors`, or `path`, a depth outside 1..=2 or, for `path`, 1..=6, or a blank or padded role or blank target) is skipped and counted the same way instead of counted as an orientation round the budget never spends (ADR-539). A gate-decision event stating a decision no writer made (a GateBaseline source other than `captured`, `cache`, `config`, `off`, `resumed`, or `skipped`, a blank detail, an off/skipped baseline excluding failures or carrying a fingerprint or capture cost, a config baseline carrying capture fingerprints, signatures, a fingerprint, or a capture cost, a cache/resumed baseline stating a capture cost, a GateBaselineUpdate naming no fixed test or a blank detail, a TestSelection selecting more tests than are known or stating no reason, or a failed Verification excluding baseline failures) is skipped and counted the same way instead of certified as a baseline, selection, or verdict no writer made (ADR-540). A plan event stating a step no writer ran (a PlanStarted step count outside 1..=50, a blank or padded step id, a role other than `boss`, `code`, `debug`, `judge`, `agent`, or `chat`, a needs-caller step stating no task, a step finished in a status other than `done` or `failed` or under a blank, invalid, or plan-own run id, an outcome in a status other than `ok` or `failed` or with a blank stated summary, a plan finished in a status other than `done` or `failed`, done with no or over fifty steps done, failed with fifty steps done, or listing a blank or repeated file, or a cancellation stating no reason) is skipped and counted the same way instead of certified as a plan step taken, and a stated step finish reads back under `step_run_id`, the flat-line key that no longer duplicates the envelope `run_id` (ADR-541). A run-opening event stating an opening no writer made (a RunStarted blank task, a mode other than `code`, `web`, `chat`, or `debug`, a non-canonical role or blank or padded model in it, `max_steps` outside 1..=1000, or `run_timeout_ms` outside 1000..=3600000, a RunResumed stating no reason, a StaleRunRecovered stating no detail or a previous owner pid of zero, or a CostEstimate stating a priced figure, a zero on an unknown or invented basis, or an unknown on a zero or invented basis) is skipped and counted the same way instead of certified as an opening taken (ADR-542). A run-terminal event stating an ending no writer made (a RunFinished status other than `ok`, `error`, `stagnation`, `router_unreachable`, or `refused`, an ok ending beside an error, kind, or failure category, a failed ending missing or blanking its error or blanking its stated kind, a budget kind stated exactly when the stop reason is not budget-exhausted or omitted when it is, a blank or repeated touched file, or a blank next-action detail, or a RunCancelled ending under a stop reason other than cancelled, a failure category other than cancelled, a next action other than inspect, or a blank detail) is skipped and counted the same way instead of certified as an ending taken, while the old-log shapes with an omitted detail or category still bind (ADR-546). If a coder seat runs the exact Boss model,
-doctor and the summary warn that saving is minimal for that seat.
+excluded and counted. If a coder seat runs the exact Boss model,
+doctor and the summary warn that saving is minimal for that seat. The refusal-by-refusal history behind this paragraph is in [`docs/changelog/readme-history.md`](docs/changelog/readme-history.md).
 Measured token A/B (ADR-610, replacing the ADR-437 synthetic
 shapes; task set `eval/token-ab-tasks.json`, runner
 `python3 eval/token_ab.py`). Surface-measured, not run-measured:
@@ -144,14 +290,49 @@ Observe -> Think (Boss) -> Patch (Code) -> Verify
         -> Debug on failure -> Judge -> Commit
 ```
 
-## Requirements
-
-- Rust stable (edition 2021).
-- Windows: the MSVC toolchain and Visual Studio Build Tools with the C++ workload.
-- A local OpenAI-compatible router for live runs. Offline mock runs need no router.
-- No Node.js, npm, Electron, or browser runtime.
-
 ## Install
+
+Release assets first: no Rust toolchain needed. The Agent quickstart
+above is the shortest path; this section is the full platform picture.
+
+**Shipped in v2.9.0** (current release; one shared version, download
+from the [releases page](https://github.com/ChukarAI/Vibe_Assembly/releases),
+verify against `vibe-assembly-v2.9.0-SHA256SUMS.txt` as in the
+quickstart, rename to `vibe-assembly-agent` / `vibe-assembly` /
+`vibe-assembly-desktop`, put on `PATH`):
+
+| Platform | Desktop GUI | CLI | Agent (MCP) |
+|---|---|---|---|
+| Windows x64 | `vibe-assembly-windows-x64.exe` | `vibe-assembly-cli-windows-x64.exe` | `vibe-assembly-agent-windows-x64.exe` |
+| Linux x86_64 | not shipped | `vibe-assembly-cli-linux-x64` | `vibe-assembly-agent-linux-x64` |
+
+**Coming soon, not in v2.9.0** (built by the release workflow on native
+ARM runners, first shipping in the next release, 3.0.0, which is not
+released yet; no owner ARM hardware test yet):
+
+| Platform | Desktop GUI | CLI | Agent (MCP) |
+|---|---|---|---|
+| Windows ARM64 | coming soon | `vibe-assembly-cli-windows-arm64.exe` | `vibe-assembly-agent-windows-arm64.exe` |
+| Linux aarch64 | coming soon | `vibe-assembly-cli-linux-arm64` | `vibe-assembly-agent-linux-arm64` |
+| macOS | coming soon | coming soon | coming soon |
+
+Honest labels: the GPUI desktop (including Chat mode, beta) and the
+Win32 computer-use overlay are Windows x64-only today; Linux ships the
+headless CLI and agent binary (chat included via
+`chat list|show|handoff`); macOS has no signed/notarized assets yet, so
+source build only. Every release carries a
+`vibe-assembly-v<version>-SHA256SUMS.txt` checksum file covering every
+asset. First run on any platform: `vibe-assembly-agent up --json`,
+`init <name>` (or `init .` inside an existing project), `doctor --json`
+— doctor states the next step for every check that is not green,
+including when no Router and no local node exist yet; a local model is
+optional and is offered, never silently added.
+
+**Build from source** (needed on ARM64/macOS today, or to run `main`
+ahead of v2.9.0). Requirements: Rust stable (edition 2021); on Windows
+the MSVC toolchain and Visual Studio Build Tools with the C++ workload.
+A local OpenAI-compatible router is needed only for live runs; offline
+mock runs need no router. No Node.js, npm, Electron, or browser runtime.
 
 ```bash
 git clone https://github.com/ChukarAI/Vibe_Assembly.git
@@ -179,33 +360,6 @@ desktop crate and its dependency graph — name it explicitly with
 `-p va-desktop` when you want it (ADR-154). CI still checks, tests,
 and builds every package by name.
 
-Release assets per platform (one shared version; download from the
-[releases page](https://github.com/ChukarAI/Vibe_Assembly/releases) or
-build from source as above):
-
-| Platform | Desktop GUI | CLI | Agent (MCP) |
-|---|---|---|---|
-| Windows x64 | `vibe-assembly-windows-x64.exe` | `vibe-assembly-cli-windows-x64.exe` | `vibe-assembly-agent-windows-x64.exe` |
-| Windows ARM64 | coming soon | `vibe-assembly-cli-windows-arm64.exe` | `vibe-assembly-agent-windows-arm64.exe` |
-| Linux x86_64 | coming soon | `vibe-assembly-cli-linux-x64` | `vibe-assembly-agent-linux-x64` |
-| Linux aarch64 | coming soon | `vibe-assembly-cli-linux-arm64` | `vibe-assembly-agent-linux-arm64` |
-| macOS | coming soon | coming soon | coming soon |
-
-Honest labels: the GPUI desktop (including Chat mode, beta) and the Win32
-computer-use overlay are Windows x64-only today (the ARM64 desktop is
-coming soon, not shipped); the CLI and agent binary ship for Windows
-x64 + ARM64 and Linux x86_64 + aarch64, the ARM64 builds compiled and
-smoke-tested on native ARM CI runners (no owner ARM hardware test yet);
-Linux ships the headless CLI
-and agent binary (chat included via `chat list|show|handoff`); macOS has
-no signed/notarized assets yet, so source build only. Every release also
-carries a `vibe-assembly-v<version>-SHA256SUMS.txt` checksum file
-covering every asset. First run on any platform:
-`vibe-assembly-agent up --json`, `init <name>` (or `init .` inside an existing project), `doctor --json` — doctor
-states the next step for every check that is not green, including when
-no Router and no local node exist yet; a local model is optional and is
-offered, never silently added.
-
 A bare `vibe-assembly-agent` (or either binary's `mcp` subcommand) starts
 the MCP server on piped stdio, the way MCP clients launch it; typed in a
 terminal it refuses by name instead of waiting silently for JSON-RPC
@@ -213,34 +367,12 @@ frames a human cannot type, and names `up --json` and `--help` as the
 first-touch probes (ADR-453).
 
 Both CLIs support `--version` and `--help` without starting an interactive
-runtime; beside a stated `--json` they answer a JSON document instead
-(`kind: help` carrying the rendered text whole, or `kind: version` with
-`name` and `version` fields, ADR-451), so a machine caller's first-touch
-probe parses like every other stated-`--json` answer, in either flag
-order on both binaries and the delegated `agent` group
-(`vibe-assembly-agent --json --help` and `--help --json` answer the
-same document, ADR-456); a `--json` stated before a real agent
-subcommand refuses by name stating where it binds instead of running
-in prose. A command name stated on the wrong surface names its home
-instead of a similar tip (`vibe-assembly roles --json` names
-`vibe-assembly agent roles`, `agent up --json` names
-`vibe-assembly up`, and `version` names the `--version` flag,
-ADR-457). A stated argument
-after `--help` or `--version` refuses by name instead of dropping behind
-the display at exit 0 (`--help roles` is not the roles help; state
-`roles --help` or `help roles`), on the desktop launch parser too
-(ADR-455). A leaf `--json` on a command with no JSON shape refuses by
-name stating the shape that binds (`run --json` names `run
---stream-jsonl`, `mcp --json` names the JSON-RPC stdio shape, `tui
---json` and `chat handoff <id> --json` name drop --json, ADR-459).
-The `--summary` wave report refuses beside a subcommand, and that
-refusal honours a `--json` stated on the leaf (`--summary status
---json` answers the JSON error document, never prose, ADR-460). A `--root` stated twice, in any placements, refuses by name instead of silently keeping the last (`--root a status --root b` states one root too many, ADR-461).
-Desktop also supports `-V` / `-h`, rejects unknown options, and lists
-all launch and design-preview flags in its help output. A desktop
-launch whose window cannot open (no display on a headless first
-touch) exits 1 naming the window and the platform reason instead
-of panicking (ADR-463).
+runtime; beside a stated `--json` they answer a JSON document instead.
+Malformed first-touch shapes (a stated argument after `--help`, a leaf
+`--json` on a command with no JSON shape, a `--root` stated twice) refuse
+by name stating the shape that binds, never silently. The ADR-by-ADR
+history of those refusals is in
+[`docs/changelog/readme-history.md`](docs/changelog/readme-history.md).
 
 ## Quick start
 
@@ -1696,7 +1828,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1790 tests (1788 passing locally; 2 pre-existing sandbox
+Current workspace: **1791 tests (1789 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

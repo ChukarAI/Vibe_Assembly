@@ -493,3 +493,105 @@ fn readme_test_counts_state_one_suite() {
         "passing must be the total minus the 2 named sandbox failures: {claims:?}"
     );
 }
+
+#[test]
+fn agent_quickstart_is_first_and_names_only_shipped_assets_as_shipped() {
+    // ADR-612 (wave 527): a cold external agent's first screen is
+    // the quickstart, not ADR archaeology. It must sit before the
+    // problem/solution prose, name the exact v2.9.0 assets and
+    // checksum file the release actually carries (x64 only; the
+    // ARM64 assets first ship in the unreleased 3.0.0), carry a
+    // copyable MCP config, and state the canonical
+    // up/init/doctor/offline-mock order with its expected
+    // next_action values, so no step is a forced guess. The moved
+    // history must stay reachable in docs/changelog, verbatim
+    // enough that nothing load-bearing was lost in the move.
+    let readme = read("README.md");
+    let quickstart_at = readme
+        .find("## Agent quickstart")
+        .expect("README has an Agent quickstart");
+    let problem_at = readme
+        .find("## The problem")
+        .expect("README has a problem section");
+    assert!(
+        quickstart_at < problem_at,
+        "the agent quickstart is the first screen, before the prose"
+    );
+    let quickstart = &readme[quickstart_at..problem_at];
+    for shipped in [
+        "vibe-assembly-agent-windows-x64.exe",
+        "vibe-assembly-cli-windows-x64.exe",
+        "vibe-assembly-windows-x64.exe",
+        "vibe-assembly-agent-linux-x64",
+        "vibe-assembly-cli-linux-x64",
+        "vibe-assembly-v2.9.0-SHA256SUMS.txt",
+        "https://github.com/ChukarAI/Vibe_Assembly/releases/download/v2.9.0/",
+        "\"mcpServers\"",
+        "3.0.0, not",
+        "not in v2.9.0",
+        "encryption: \"none\"",
+        "No telemetry",
+    ] {
+        assert!(
+            quickstart.contains(shipped),
+            "quickstart must state {shipped}"
+        );
+    }
+    // ARM64 asset names may not be presented as downloadable in
+    // the quickstart: they are not in the v2.9.0 release.
+    for unshipped in ARM_ASSETS {
+        assert!(
+            !quickstart.contains(unshipped),
+            "quickstart must not name unshipped asset {unshipped} as available"
+        );
+    }
+    // Canonical first-touch order, in order, with the expected
+    // structured answers a stranger switches on.
+    let mut cursor = 0;
+    for step in [
+        "vibe-assembly-agent up --json",
+        "next_action:\"init_workspace\"",
+        "vibe-assembly-agent init . --json",
+        "vibe-assembly-agent doctor --json",
+        "run --task \"hello\" --mode chat --offline-mock --json",
+        "next_action:\"none_complete\"",
+    ] {
+        let at = quickstart[cursor..]
+            .find(step)
+            .unwrap_or_else(|| panic!("quickstart step {step} missing or out of order"));
+        cursor += at + step.len();
+    }
+    // Install leads with release assets and separates shipped
+    // from coming soon; the source build comes after.
+    let install_at = readme.find("## Install").expect("README has Install");
+    let install = &readme[install_at..];
+    let shipped_at = install
+        .find("**Shipped in v2.9.0**")
+        .expect("Install separates shipped assets");
+    let coming_at = install
+        .find("**Coming soon, not in v2.9.0**")
+        .expect("Install separates coming-soon assets");
+    let source_at = install
+        .find("**Build from source**")
+        .expect("Install keeps the source build");
+    assert!(
+        shipped_at < coming_at && coming_at < source_at,
+        "Install order: shipped, coming soon, then source"
+    );
+    // The moved ADR history stays reachable and linked, and the
+    // measured token table stays in the README.
+    assert!(
+        readme.contains("docs/changelog/readme-history.md"),
+        "README links the moved history"
+    );
+    let history = read("docs/changelog/readme-history.md");
+    for kept in ["ADR-513", "ADR-451", "ADR-463"] {
+        assert!(history.contains(kept), "moved history keeps {kept}");
+    }
+    for table in ["108,730 B", "553,910 B", "Assembly loses on small tasks"] {
+        assert!(
+            readme.contains(table),
+            "measured token claim stays in README: {table}"
+        );
+    }
+}
