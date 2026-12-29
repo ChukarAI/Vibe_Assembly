@@ -4578,6 +4578,31 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                 // cap) and a Done step's many
                 // configured verification commands
                 // bind as before.
+                // ADR-606: the digest states slice
+                // receipts its segments minted, beside
+                // the work ADR-605 bounds. The boundary
+                // judged each embedded receipt's shape
+                // and the calls they lag, never how
+                // many receipts the digest states
+                // beside its steps, resumes, and events
+                // seen, so a crafted log stating nine
+                // receipts beside one step and no
+                // resume read clean. The sink mints one
+                // receipt per finished step and at most
+                // one terminal flush per segment, and
+                // the builder embeds only receipts its
+                // log counted, so the stated count
+                // never passes the steps plus one per
+                // segment or the events seen. A receipt
+                // step stated past the steps (the
+                // terminal flush of a slice the run
+                // died inside) and a shorter receipt
+                // list (the pre-receipt shape) bind as
+                // before; the receipt order and step
+                // identity stay stated.
+                let receipts_bind = summary.slice_receipts.len() as u64
+                    <= u64::from(summary.steps) + u64::from(summary.resumes) + 1
+                    && summary.slice_receipts.len() <= summary.events_seen;
                 let work_bind = summary.patches <= summary.steps
                     && summary.judge_rejections <= summary.steps
                     && (summary.steps > 0 || summary.verifications == 0)
@@ -4590,6 +4615,7 @@ fn event_run_terminal_coherent(event: &AgentEvent) -> bool {
                     && ending_bind
                     && steps_bind
                     && work_bind
+                    && receipts_bind
                     && summary.status == *status
                     && summary.error == *error
                     && summary.error_kind == *error_kind
@@ -21993,6 +22019,9 @@ mod tests {
             }
         };
         let mut full = base.clone();
+        // ADR-606: the embedded receipt states
+        // the event it was counted from.
+        full.events_seen = 1;
         full.cost_by_role = BTreeMap::from([("boss".to_string(), 40), ("code".to_string(), 60)]);
         full.models_used = BTreeMap::from([
             ("boss".to_string(), "model-a".to_string()),
@@ -23058,6 +23087,154 @@ mod tests {
         append_event(&root, "run-summary-work", &impossible[0]);
         append_event(&root, "run-summary-work", &impossible[4]);
         let (events, skipped) = read_events(&root, "run-summary-work").unwrap();
+        assert_eq!(events.len(), stated.len());
+        assert_eq!(skipped, impossible.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn terminal_summary_must_state_receipts_its_segments_minted() {
+        // ADR-606: the embedded digest states slice
+        // receipts its segments minted, beside the
+        // work ADR-605 bounds. The terminal boundary
+        // judged each embedded receipt's shape and
+        // the calls they lag, never how many
+        // receipts the digest states beside its
+        // steps, resumes, and events seen, so a
+        // crafted log stating nine receipts beside
+        // one step, no resume, and nine events seen
+        // read clean, and the replay certified
+        // slices no segment minted. The sink mints
+        // one receipt per finished step and at most
+        // one terminal flush per segment, and the
+        // builder embeds only receipts its log
+        // counted, so the stated count never passes
+        // the steps plus one per segment or the
+        // events seen. A receipt step stated past
+        // the steps (the terminal flush of a slice
+        // the run died inside) and a shorter receipt
+        // list (the pre-receipt shape) bind as
+        // before; the receipt order and step
+        // identity stay stated.
+        let root = temp_root("event-terminal-summary-receipts");
+        let mut record = RunRecord::new("run-summary-receipts", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.steps = 1;
+        record.patches = 1;
+        record.verifications = 1;
+        record.cost_micros = 100;
+        record.duration_ms = 50;
+        record.files_touched = vec!["src/lib.rs".to_string()];
+        record.error = Some("ended".to_string());
+        record.error_kind = Some("error".to_string());
+        record.stop_reason = Some(StopReason::Other);
+        record.failure_category = Some(FailureCategory::Unclassified);
+        record.finished_at_ms = Some(record.started_at_ms);
+        save_record(&root, &record).unwrap();
+        let base = summarize_run(&root, "run-summary-receipts").unwrap();
+        let detail = base.next_action_detail.clone();
+        let finished = |summary: RunSummary| {
+            AgentEvent::new(
+                "run-summary-receipts",
+                1,
+                11,
+                AgentEventKind::RunFinished {
+                    status: "error".to_string(),
+                    steps: 1,
+                    patches: 1,
+                    verifications: 1,
+                    cost_micros: 100,
+                    duration_ms: 50,
+                    files_touched: vec!["src/lib.rs".to_string()],
+                    error: Some("ended".to_string()),
+                    error_kind: Some("error".to_string()),
+                    stop_reason: StopReason::Other,
+                    budget_kind: None,
+                    failure_category: Some(FailureCategory::Unclassified),
+                    next_action: NextAction::Inspect,
+                    next_action_detail: detail.clone(),
+                    summary: Some(Box::new(summary)),
+                },
+            )
+        };
+        let receipt = |step: u32| SliceReceipt {
+            step,
+            action: "patch src/lib.rs".to_string(),
+            outcome: "applied".to_string(),
+            models: vec!["coder:free".to_string()],
+            calls: 1,
+            failed_calls: 0,
+            prompt_bytes: 1_000,
+            completion_bytes: 50,
+            boss_calls: 0,
+            boss_prompt_bytes: 0,
+            boss_completion_bytes: 0,
+            coder_calls: 1,
+            coder_prompt_bytes: 1_000,
+            coder_completion_bytes: 50,
+            latency_ms_total: 900,
+            latency_ms_max: 900,
+            patches: 1,
+            gate_command: None,
+            gate_passed: None,
+            gate_tree: None,
+            cost_state: CostState::Measured,
+            measured_cost_micros: Some(100),
+            priced_calls: 1,
+            unknown_cost_calls: 0,
+            quota_signals: Vec::new(),
+            detail: String::new(),
+        };
+        let case = |steps: u32, resumes: u32, events_seen: usize, receipts: u32| {
+            let mut summary = base.clone();
+            summary.steps = steps;
+            summary.resumes = resumes;
+            summary.events_seen = events_seen;
+            summary.slice_receipts = (1..=receipts).map(receipt).collect();
+            summary.model_calls = Some(u64::from(receipts));
+            summary.prompt_bytes = Some(1_000 * u64::from(receipts));
+            summary.completion_bytes = Some(50 * u64::from(receipts));
+            finished(summary)
+        };
+        let stated = [
+            finished(base.clone()),
+            case(1, 0, 2, 2),
+            case(1, 1, 3, 3),
+            case(3, 0, 4, 4),
+            case(1, 0, 1, 1),
+            case(2, 2, 9, 5),
+        ];
+        let impossible = [
+            case(1, 0, 9, 3),
+            case(1, 0, 9, 9),
+            case(1, 1, 9, 4),
+            case(3, 0, 9, 5),
+            case(1, 0, 0, 1),
+            case(2, 2, 9, 6),
+            case(1, 0, 1, 2),
+            case(3, 0, 2, 3),
+            case(1, 5, 2, 3),
+        ];
+        std::fs::create_dir_all(runs_dir(&root)).unwrap();
+        let lines: Vec<String> = impossible
+            .iter()
+            .chain(stated.iter())
+            .map(|event| event.to_json_line())
+            .collect();
+        std::fs::write(
+            events_path(&root, "run-summary-receipts"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (events, skipped) = read_events(&root, "run-summary-receipts").unwrap();
+        assert_eq!(events.len(), stated.len(), "only the minted receipts bind");
+        assert_eq!(
+            skipped,
+            impossible.len(),
+            "the unminted receipts skip and count"
+        );
+        append_event(&root, "run-summary-receipts", &impossible[0]);
+        append_event(&root, "run-summary-receipts", &impossible[6]);
+        let (events, skipped) = read_events(&root, "run-summary-receipts").unwrap();
         assert_eq!(events.len(), stated.len());
         assert_eq!(skipped, impossible.len());
         let _ = std::fs::remove_dir_all(&root);
