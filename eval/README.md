@@ -163,3 +163,26 @@ threshold move is supported. Residuals, measured: 10 forced
 guesses remain on medium/large (Kotlin files the repomap does not
 index are 5 of the tuning misses), and the explore round is
 270508 of 806627 prompt bytes after the fix.
+
+## Token A/B (ADR-610)
+
+`token-ab-tasks.json` holds 36 real tasks: the 24 committed
+fixtures above, six authored single-crate tasks on this repo
+(medium), and six authored whole-repo tasks (large).
+`token_ab.py` runs the harness measurement test and prints
+per-class aggregates. Surface-measured, not run-measured: no
+model is called, so completion bytes and pass/fail outcomes are
+not measured and stay unknown (each task's `outcome` field states
+that). The Assembly arm is the exact first Boss planning round;
+the direct arm is the expensive seat in one turn with a source
+listing plus the needed files in full (oracle selection, no
+search rounds charged). Fixture aggregates are pinned in the
+test; repo aggregates move with the repo and are stated dated in
+the README. Wave 525 measured: small fixtures Boss 108730 B vs
+direct 46495 B (Assembly loses 23 of 23), 54-file seed 14166 B vs
+35219 B, single-crate repo tasks 86715 B vs 85594 B (loses 3 of
+6), whole-repo tasks 101505 B vs 553910 B.
+
+```sh
+python3 eval/token_ab.py --details
+```

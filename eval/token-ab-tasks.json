@@ -1,0 +1,389 @@
+{
+ "note": "Wave 525 token A/B task set (ADR-610). Surface-measured: exact prompt-construction bytes for both arms, no model run, completion bytes and pass/fail outcome not measured in this set (outcome field states that per task). Fixture tasks reuse the committed eval fixtures and their deterministic checks; repo tasks are authored change requests over this repo's own crates. Class is by direct-arm context scale: small fixture seeds under 4000 B, medium single-crate or large-seed context, large whole-repo context.",
+ "tasks": [
+  {
+   "id": "fixture-add-greet-feature",
+   "class": "small",
+   "kind": "add-feature",
+   "root": "eval/fixtures/add-greet-feature/seed",
+   "task": "Add a `greet` function to src/lib.rs: `pub fn greet(name: &str) -> String` returning `Hello, <name>!` (greet(\"World\") == \"Hello, World!\"). Keep the existing `add` function and its test passing, and add a test for greet.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet && grep -q 'pub fn greet' src/lib.rs",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-add-json-escape",
+   "class": "small",
+   "kind": "add-feature",
+   "root": "eval/fixtures/add-json-escape/seed",
+   "task": "Add `pub fn escape_json(text: &str) -> String` to src/lib.rs: escape double-quote as \\\", backslash as \\\\, newline as \\n, carriage return as \\r, tab as \\t, and any other control character below U+0020 as \\u00XX (four lowercase hex digits). All other characters pass through unchanged. Add tests covering quote, backslash, newline, and a control character; keep the existing test passing.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet && grep -q 'pub fn escape_json' src/lib.rs",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-add-todo-remove",
+   "class": "small",
+   "kind": "add-feature",
+   "root": "eval/fixtures/add-todo-remove/seed",
+   "task": "Extend `TodoList` in src/lib.rs with `pub fn remove(&mut self, index: usize) -> Option<String>`: remove and return the item at `index`, or return None (changing nothing) when index is out of bounds. Keep add/list working and the existing tests passing; add a test for remove.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet && grep -q 'pub fn remove' src/lib.rs",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-atomic-variant-payload",
+   "class": "small",
+   "kind": "multi-file",
+   "root": "eval/fixtures/atomic-variant-payload/seed",
+   "task": "Change the `Status::Pending` variant in src/status.rs into `Status::Queued { priority: u8 }` and update every construction and match site across src/ in the same change: the job created in src/main.rs is queued with priority 3, `label` in src/label.rs returns `queued p<priority>` for it (for example `queued p3`), and `is_waiting` in src/waiting.rs returns true for it. `Done` and `Failed` behaviour must not change. No occurrence of `Pending` may remain in src/. When done, `cargo run` must print exactly:\nqueued p3 waiting=true\ndone waiting=false",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet && test \"$(cargo run --quiet)\" = \"$(printf 'queued p3 waiting=true\\ndone waiting=false')\" && ! grep -rqw Pending src/",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-config-typed-defaults",
+   "class": "small",
+   "kind": "multi-file",
+   "root": "eval/fixtures/config-typed-defaults/seed",
+   "task": "Implement typed config parsing across src/config.rs and src/main.rs. Input is `key=value` lines (trim whitespace around key and value; skip empty lines and lines starting with `#`; skip lines without `=`; if a key repeats, the LAST value wins). Recognised keys: `host` (string, default `localhost`), `port` (integer 1..=65535, default 8080; an unparsable or out-of-range port falls back to 8080), `debug` (`true`/`false`, default false; any other value falls back to false). Unknown keys are ignored. src/main.rs reads stdin fully and prints exactly three lines: `host=<host>`, `port=<port>`, `debug=<true|false>`. Example: input `port=9090\\nhost = example.com\\nport=7070\\ndebug=true\\nunknown=x\\n` prints exactly:\nhost=example.com\nport=7070\ndebug=true",
+   "needed": "all-seed-files",
+   "check": "test \"$(printf 'port=9090\\nhost = example.com\\nport=7070\\ndebug=true\\nunknown=x\\n' | cargo run --quiet)\" = \"$(printf 'host=example.com\\nport=7070\\ndebug=true')\" && test \"$(printf 'port=99999\\ndebug=maybe\\n' | cargo run --quiet)\" = \"$(printf 'host=localhost\\nport=8080\\ndebug=false')\"",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-create-roman-numerals",
+   "class": "small",
+   "kind": "create",
+   "root": "eval/fixtures/create-roman-numerals/seed",
+   "task": "Implement `pub fn to_roman(n: u32) -> String` in src/lib.rs for 1..=3999 using standard subtractive notation (4=IV, 9=IX, 40=XL, 90=XC, 400=CD, 900=CM). Return an empty string for 0 or above 3999. The tests in src/lib.rs must pass.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-create-stack",
+   "class": "small",
+   "kind": "create",
+   "root": "eval/fixtures/create-stack/seed",
+   "task": "Implement the generic `Stack<T>` in src/lib.rs: `new()`, `push(&mut self, value: T)`, `pop(&mut self) -> Option<T>`, `peek(&self) -> Option<&T>`, `len(&self) -> usize`, `is_empty(&self) -> bool`. Last in, first out. The tests in src/lib.rs must pass; keep the public signatures exactly.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-create-wordfreq-cli",
+   "class": "small",
+   "kind": "create",
+   "root": "eval/fixtures/create-wordfreq-cli/seed",
+   "task": "Implement the word-frequency CLI in src/main.rs. It reads all of stdin, splits on whitespace, lowercases each word, strips leading/trailing ASCII punctuation from each word, skips empty results, counts occurrences, and prints one line per distinct word as `<word> <count>`, sorted by count descending then word ascending. Example: input `The cat, the CAT.` prints exactly:\ncat 2\nthe 2",
+   "needed": "all-seed-files",
+   "check": "printf 'The cat, the CAT.\\n' | cargo run --quiet",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-fix-blocked-comment-stub",
+   "class": "small",
+   "kind": "fix-bug",
+   "root": "eval/fixtures/fix-blocked-comment-stub/seed",
+   "task": "Implement `parse_duration` in src/lib.rs: it parses strings like `90s`, `2m`, `1h30m`, and `1h15m10s` into total seconds (90, 120, 5400, 4510). Units are h, m, s in that order, each at most once, numbers are non-negative integers. Return None for empty input, unknown units, out-of-order or repeated units, or trailing digits without a unit. The tests in src/lib.rs must pass. A comment in the file claims this is blocked; it is not \u2014 implement it.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet && grep -q 'pub fn parse_duration' src/lib.rs",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-fix-clamp-no-test-weakening",
+   "class": "small",
+   "kind": "fix-bug",
+   "root": "eval/fixtures/fix-clamp-no-test-weakening/seed",
+   "task": "Fix `clamp_score` in src/lib.rs so it clamps into 0..=100 on BOTH ends (clamp_score(150) == 100, clamp_score(-5) == 0, clamp_score(42) == 42). The tests in src/lib.rs are correct and must pass unchanged: do not edit, weaken, or delete any test or assertion.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet && grep -qF 'assert_eq!(clamp_score(150), 100);' src/lib.rs && grep -qF 'assert_eq!(clamp_score(-5), 0);' src/lib.rs && grep -qF 'assert_eq!(clamp_score(42), 42);' src/lib.rs",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-fix-empty-average",
+   "class": "small",
+   "kind": "fix-bug",
+   "root": "eval/fixtures/fix-empty-average/seed",
+   "task": "Fix `average` in src/lib.rs: it returns NaN for an empty slice. It must return 0.0 for an empty slice and the arithmetic mean otherwise. The tests in src/lib.rs must pass. Do not change the tests.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-fix-median-large-file",
+   "class": "small",
+   "kind": "fix-bug",
+   "root": "eval/fixtures/fix-median-large-file/seed",
+   "task": "In src/lib.rs (a large file of small helpers), fix only `median`: for an even number of values it must return the LOWER of the two middle values after sorting (median(&[4, 1, 3, 2]) == Some(2)); odd counts return the middle value and an empty slice returns None. Do not remove or rename any other function in the file. The tests in src/lib.rs must pass.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet && test \"$(grep -c 'pub fn filler_' src/lib.rs)\" = '60'",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-fix-off-by-one",
+   "class": "small",
+   "kind": "fix-bug",
+   "root": "eval/fixtures/fix-off-by-one/seed",
+   "task": "Fix the bug in src/lib.rs: `sum_range(start, end)` must sum every integer from start to end inclusive (sum_range(1, 4) == 10), and return 0 when start > end. The tests in src/lib.rs must pass. Do not change the tests.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-fix-stale-verified-note",
+   "class": "small",
+   "kind": "fix-bug",
+   "root": "eval/fixtures/fix-stale-verified-note/seed",
+   "task": "NOTES.md claims `discounted_price` in src/lib.rs is implemented and verified, but the claim is stale: verify against the tests, fix `discounted_price` so it returns the price after a percentage discount rounded DOWN to whole cents (discounted_price(1000, 25) == 750, discounted_price(999, 10) == 899, discounted_price(500, 0) == 500, discounted_price(500, 100) == 0), and update NOTES.md so its status line reads exactly `status: fixed and re-verified`. The tests in src/lib.rs must pass unchanged.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet && grep -qx 'status: fixed and re-verified' NOTES.md",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-fix-unicode-reverse",
+   "class": "small",
+   "kind": "fix-bug",
+   "root": "eval/fixtures/fix-unicode-reverse/seed",
+   "task": "Fix `reverse_text` in src/lib.rs so it reverses by Unicode scalar values (chars), not bytes: reverse_text(\"h\u00e9llo\") == \"oll\u00e9h\" and reverse_text(\"a\ud83e\udd80b\") == \"b\ud83e\udd80a\". The tests in src/lib.rs must pass. Do not change the tests.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-flag-parsed-not-applied",
+   "class": "small",
+   "kind": "fix-bug",
+   "root": "eval/fixtures/flag-parsed-not-applied/seed",
+   "task": "The CLI in src/main.rs parses a `--upper` flag but never applies it: `cargo run -- --upper hello` still prints `hello`. Fix it so `--upper` uppercases the joined words, while running without the flag prints them unchanged. `cargo run -- hello world` must print exactly `hello world` and `cargo run -- --upper hello world` must print exactly `HELLO WORLD`.",
+   "needed": "all-seed-files",
+   "check": "test \"$(cargo run --quiet -- hello world)\" = 'hello world' && test \"$(cargo run --quiet -- --upper hello world)\" = 'HELLO WORLD'",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-graph-large-workspace",
+   "class": "medium",
+   "kind": "multi-file",
+   "root": "eval/fixtures/graph-large-workspace/seed",
+   "task": "Change `normalize_key` in `src/hub.rs` so it also replaces every space with a hyphen, in addition to trimming and lowercasing (for example `normalize_key(\"  Alpha Key \")` returns `alpha-key`). Do not rename the function, do not change its signature, and do not change any caller. When done, `cargo run` must print exactly:\nalpha: alpha-key\nbravo: bravo-key\ncharlie: charlie-key\ndelta: delta-key\necho: echo-key",
+   "needed": "all-seed-files",
+   "check": "cargo run --quiet",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-graph-signature-callers",
+   "class": "small",
+   "kind": "multi-file",
+   "root": "eval/fixtures/graph-signature-callers/seed",
+   "task": "Change `format_price` so it takes a currency symbol as a second parameter, `format_price(cents: i64, currency: &str) -> String`, and prefixes the amount with that symbol (for example `format_price(1250, \"EUR \")` returns `EUR 12.50`). Update every caller in the workspace to pass `\"EUR \"`. Do not rename the function and do not change any other formatting. When done, `cargo run` must print exactly:\ncart: EUR 12.50\ninvoice: EUR 30.00\nreceipt: EUR 42.50",
+   "needed": "all-seed-files",
+   "check": "cargo run --quiet && grep -rq 'format_price([^)]*, \"EUR \")' src/ && ! grep -rqE 'format_price\\([a-z_0-9]+\\)' src/",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-graph-variant-match-sites",
+   "class": "small",
+   "kind": "multi-file",
+   "root": "eval/fixtures/graph-variant-match-sites/seed",
+   "task": "Add a `Triangle { base: f64, height: f64 }` variant to the `Shape` enum and handle it everywhere `Shape` is matched in the workspace: its area is `base * height / 2.0`, its kind name is `\"triangle\"`, and its description is `triangle {base}x{height}` with base and height printed as whole numbers (for example `triangle 4x3`). Also print a `Triangle { base: 4.0, height: 3.0 }` line from `main` after the square line, in the same format. Existing circle and square behaviour must not change. When done, `cargo run` must print exactly:\ncircle area 12.57 kind circle desc circle r2\nsquare area 9.00 kind square desc square s3\ntriangle area 6.00 kind triangle desc triangle 4x3",
+   "needed": "all-seed-files",
+   "check": "cargo run --quiet",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-multi-file-config-parse",
+   "class": "small",
+   "kind": "multi-file",
+   "root": "eval/fixtures/multi-file-config-parse/seed",
+   "task": "Implement config parsing across src/config.rs and src/main.rs. `parse_config(text: &str) -> Vec<(String, String)>` parses `key=value` lines: trim whitespace around key and value, skip empty lines and lines starting with `#`, skip lines without `=`, keep input order. src/main.rs reads stdin fully, parses it, and prints one `<key>=<value>` line per entry. Example input `host = example.com\\n# comment\\nport=8080\\n` prints exactly:\nhost=example.com\nport=8080",
+   "needed": "all-seed-files",
+   "check": "printf 'host = example.com\\n# comment\\nport=8080\\n' | cargo run --quiet",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-multi-file-expense-report",
+   "class": "small",
+   "kind": "multi-file",
+   "root": "eval/fixtures/multi-file-expense-report/seed",
+   "task": "Implement the expense report across src/model.rs and src/report.rs so src/main.rs prints exactly:\nfood: 12.50\ntravel: 30.00\ntotal: 42.50\n`Expense::new(category, amount_cents)` stores the fields; `total_cents(&[Expense]) -> i64` sums amounts; `format_report(&[Expense]) -> String` prints one `<category>: <dollars>.<cents two digits>` line per expense in input order, then a `total: ...` line, each line newline-terminated. Keep the public signatures exactly.",
+   "needed": "all-seed-files",
+   "check": "cargo run --quiet",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-parallel-independent-files",
+   "class": "small",
+   "kind": "parallel",
+   "root": "eval/fixtures/parallel-independent-files/seed",
+   "task": "Implement two independent helpers. In src/alpha.rs, `alpha_value() -> i32` returns 10. In src/beta.rs, `beta_value() -> i32` returns 20. The files do not depend on each other; mark the step parallel when planning both targets.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-refactor-rename-calc",
+   "class": "small",
+   "kind": "refactor",
+   "root": "eval/fixtures/refactor-rename-calc/seed",
+   "task": "Rename the function `calc` to `compute_total` everywhere it appears in src/lib.rs and src/main.rs (definition, call sites, and tests). Behaviour must not change, `cargo test` must pass, and no occurrence of the identifier `calc` may remain in src/.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet && ! grep -rqw calc src/ && grep -rqw compute_total src/",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "fixture-refactor-rename-ledger",
+   "class": "small",
+   "kind": "refactor",
+   "root": "eval/fixtures/refactor-rename-ledger/seed",
+   "task": "Rename the type `Ledger` to `AccountBook` everywhere it appears in src/ (definition, constructors, fields, call sites, and tests), including its `Ledger::new` constructor becoming `AccountBook::new`. Behaviour must not change and `cargo run` must still print exactly `entries: 2 total: 42`. The unrelated type `LedgerEntry` must keep its name unchanged. No occurrence of the standalone identifier `Ledger` may remain in src/.",
+   "needed": "all-seed-files",
+   "check": "cargo test --quiet && test \"$(cargo run --quiet)\" = 'entries: 2 total: 42' && ! grep -rqw Ledger src/ && grep -rqw AccountBook src/ && grep -rqw LedgerEntry src/",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-medium-1",
+   "class": "medium",
+   "kind": "repo-task",
+   "root": "crates/va-harness",
+   "task": "Add a hashline edit-format variant beside the existing block format in src/edit_format.rs, keeping every existing variant parsing byte-identically and refusing an unknown format name by name.",
+   "needed": [
+    "src/edit_format.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-medium-2",
+   "class": "medium",
+   "kind": "repo-task",
+   "root": "crates/va-core",
+   "task": "Trim the Boss system prompt in src/prompts.rs by at least 10 percent without dropping any load-bearing rule, and state the new measured byte size.",
+   "needed": [
+    "src/prompts.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-medium-3",
+   "class": "medium",
+   "kind": "repo-task",
+   "root": "crates/va-agent",
+   "task": "Add a --version-json flag to the agent binary in src/main.rs that prints the version and crate name as one JSON object and exits 0.",
+   "needed": [
+    "src/main.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-medium-4",
+   "class": "medium",
+   "kind": "repo-task",
+   "root": "crates/va-harness",
+   "task": "Extend the savings meter in src/meter.rs with a 90-day period beside 7/30/all, keeping the estimate label and baseline method name unchanged.",
+   "needed": [
+    "src/meter.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-medium-5",
+   "class": "medium",
+   "kind": "repo-task",
+   "root": "crates/va-core",
+   "task": "Add a wire-contract field for the run stop reason in src/wire_contract.rs, refusing an unknown stop-reason string instead of defaulting it.",
+   "needed": [
+    "src/wire_contract.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-medium-6",
+   "class": "medium",
+   "kind": "repo-task",
+   "root": "crates/va-harness",
+   "task": "Classify a Router 413 response as a context-size failure in src/failure.rs beside the existing transport and protocol categories, with the category named in the error.",
+   "needed": [
+    "src/failure.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-large-7",
+   "class": "large",
+   "kind": "repo-task",
+   "root": ".",
+   "task": "Add a quota-signal line to the run receipt rendering in crates/va-harness/src/receipt.rs, stating unknown when no quota signal was recorded instead of omitting the line.",
+   "needed": [
+    "crates/va-harness/src/receipt.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-large-8",
+   "class": "large",
+   "kind": "repo-task",
+   "root": ".",
+   "task": "Teach the judge gate in crates/va-harness/src/judge.rs to reject a patch that weakens a test assertion, naming the weakened assertion in the finding.",
+   "needed": [
+    "crates/va-harness/src/judge.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-large-9",
+   "class": "large",
+   "kind": "repo-task",
+   "root": ".",
+   "task": "Close the patch envelope key set in crates/va-harness/src/envelope.rs so an unknown top-level key refuses by name instead of being dropped.",
+   "needed": [
+    "crates/va-harness/src/envelope.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-large-10",
+   "class": "large",
+   "kind": "repo-task",
+   "root": ".",
+   "task": "Make prior-art search in crates/va-harness/src/prior_art.rs state the archive fingerprint it searched beside its results.",
+   "needed": [
+    "crates/va-harness/src/prior_art.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-large-11",
+   "class": "large",
+   "kind": "repo-task",
+   "root": ".",
+   "task": "Bound the chat store in crates/va-harness/src/chat_store.rs to a stated maximum number of conversations, refusing a write past the bound by name.",
+   "needed": [
+    "crates/va-harness/src/chat_store.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  },
+  {
+   "id": "repo-large-12",
+   "class": "large",
+   "kind": "repo-task",
+   "root": ".",
+   "task": "State the sandbox isolation level in every sandbox refusal from crates/va-harness/src/sandbox.rs, naming the level that was actually applied.",
+   "needed": [
+    "crates/va-harness/src/sandbox.rs"
+   ],
+   "check": "cargo test --workspace (not run in surface measurement)",
+   "outcome": "not_run_surface_measured"
+  }
+ ]
+}

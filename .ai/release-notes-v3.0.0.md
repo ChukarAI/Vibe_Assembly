@@ -570,8 +570,15 @@ and the MCP-first agent binary.
   with its baseline method named (never measured usage;
   unknown-usage runs are excluded and counted). A coder seat
   running the exact Boss model warns in doctor and the
-  summary. Offline A/B on an 8-file fixture: Boss prompt
-  2,550 B vs direct-Boss baseline 18,498 B measured bytes.
+  summary. Measured token A/B (ADR-610, surface-measured over
+  36 real tasks, completion outcomes not measured): Assembly
+  loses on all 23 small fixture tasks (Boss prompt 108,730 B
+  vs direct 46,495 B in aggregate) and roughly breaks even on
+  single-crate tasks on this repo (86,715 B vs 85,594 B, losing
+  3 of 6); it wins on the 54-file seed (14,166 B vs 35,219 B)
+  and whole-repo tasks with large needed files (101,505 B vs
+  553,910 B). Repo rows are the 2026-12-29 measurement and move
+  with the repo; rerun `python3 eval/token_ab.py`.
 - **ARM64 CLI + agent (ADR-196):** the CLI and agent binary now ship
   for Windows ARM64 and Linux aarch64 beside the x64 builds, built
   and `--version`-smoked on native ARM runners in CI and in the

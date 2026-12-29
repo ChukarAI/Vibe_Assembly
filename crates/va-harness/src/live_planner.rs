@@ -27732,49 +27732,59 @@ mod tests {
 
     #[test]
     fn boss_prompt_vs_direct_baseline_ab_measured() {
-        // ADR-437 deterministic offline A/B, same task and
-        // workspace per shape. Assembly side: the exact first
-        // Boss planning round a run sends — Boss system prompt
-        // plus the assembled user prompt (plan head, lean
-        // inventory, rendered repomap, session context,
-        // catalog) — plus a canonical Boss plan reply. Direct
-        // side: the expensive seat doing the task itself in
-        // one turn — the same system prompt, the task, and
-        // every source file's full contents framed by path —
-        // plus a canonical direct patch reply. Coder-seat
-        // bytes are excluded on the Assembly side (the cheap
-        // seat; the savings meter reports them separately),
-        // and one planning round is measured, not a whole
-        // run. Exact numbers are pinned and the README table
-        // must state them verbatim, so the launch claim
-        // cannot go stale silently the way the ADR-193
-        // head+inventory figure did (README said 2,550 B
-        // while the test printed 2,199 B, and both omitted
-        // the system prompt, repomap, and session context).
-        // Reproduce: cargo test -p va-harness --lib
-        // boss_prompt_vs_direct_baseline_ab_measured --
-        // --nocapture
-        let boss_reply = "{\"targets\":[{\"file\":\"src/module_0.rs\",\"block_hash\":\"0000\",\"instruction\":\"add bounded retry with backoff to fetch\"}],\"verify\":null,\"atomic\":null,\"parallel\":false,\"spec\":{\"success\":\"cargo test\",\"retry\":\"standard\"}}";
-        let direct_reply = "--- a/src/module_0.rs\n+++ b/src/module_0.rs\n@@\n pub fn module_0() -> u32 {\n-    let value = 1;\n+    let mut attempt = 0;\n+    loop {\n+        match fetch_once() {\n+            Ok(value) => return value,\n+            Err(_) if attempt < 3 => {\n+                attempt += 1;\n+                std::thread::sleep(std::time::Duration::from_millis(50 * attempt));\n+            }\n+            Err(_) => return 0,\n+        }\n+    }\n }\n";
-        // (shape, file line counts, pinned boss prompt,
-        // pinned direct prompt); completion pins below.
-        let shapes: &[(&str, &[usize], usize, usize)] = &[
-            ("small-3", &[30, 30, 30], 3_826, 2_656),
-            ("medium-8", &[120; 8], 4_295, 19_441),
-            (
-                "large-24",
-                &[
-                    50, 87, 124, 161, 198, 235, 272, 59, 96, 133, 170, 207, 244, 281, 68, 105, 142,
-                    179, 216, 253, 290, 77, 114, 151,
-                ],
-                5_796,
-                76_373,
-            ),
-        ];
-        let readme = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
+        // ADR-610 (wave 525) replaces the ADR-437 synthetic-shape
+        // A/B with a diverse real-task set
+        // (eval/token-ab-tasks.json, runner eval/token_ab.py):
+        // the 24 committed eval fixtures (small seeds plus the
+        // 54-file large-workspace seed), six authored
+        // single-crate tasks (medium), and six authored
+        // whole-repo tasks (large). Surface-measured, not
+        // run-measured: no model is called, so completion bytes
+        // and pass/fail outcomes are NOT measured here and stay
+        // unknown; the one live Assembly attempt this wave
+        // (fix-off-by-one through the local Router) failed on an
+        // upstream timeout after a measured 4,248 B Boss prompt
+        // and 0 completion bytes, which is recorded in ADR-610,
+        // not averaged into this table.
+        //
+        // Assembly arm: the exact first Boss planning round a run
+        // sends (Boss system prompt + assembled user prompt with
+        // plan head, lean inventory, rendered repomap, text-edge
+        // blast radius, session context, catalog, experience),
+        // with the rust-analyzer resolved-edge attempt pre-marked
+        // done so the surface is deterministic on any machine.
+        // One planning round only, not a whole run: review rounds
+        // and coder-seat bytes are excluded, which favours
+        // Assembly and is stated wherever the numbers are.
+        // Direct arm: the expensive seat doing the task itself in
+        // one turn: the same system prompt, the task, a listing
+        // of every source file under the task root (path + size,
+        // its orientation), and the needed files in full framed
+        // by path. Needed-file selection is oracle (no search
+        // rounds are charged), which favours the direct arm;
+        // reading needed files in full rather than excerpts
+        // favours Assembly on large files. Both generosities are
+        // named in the README wording.
+        //
+        // Fixture-class aggregates are pinned exactly (the seeds
+        // are committed snapshots; a prompt change must move the
+        // pin and the README together). Repo-class tasks move
+        // with the repo, so they pin invariants instead (below):
+        // Assembly loses on the small fixture class in
+        // aggregate, and the large repo class wins in
+        // aggregate; medium repo tasks are measured either way
+        // and stated as measured, losses included. README states the
+        // pinned fixture aggregates verbatim and the repo-class
+        // aggregates as a dated wave-525 measurement.
+        // Reproduce: python3 eval/token_ab.py
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(repo.join("eval/token-ab-tasks.json")).unwrap(),
         )
         .unwrap();
+        let tasks = doc["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 36, "token A/B task set size");
+        let readme = std::fs::read_to_string(repo.join("README.md")).unwrap();
         let commas = |n: usize| {
             let digits = n.to_string();
             let mut out = String::new();
@@ -27786,23 +27796,76 @@ mod tests {
             }
             out
         };
-        for (shape, line_counts, pinned_boss, pinned_direct) in shapes {
-            let root = temp_root(&format!("boss-ab-{shape}"));
-            std::fs::create_dir_all(root.join("src")).unwrap();
-            std::fs::create_dir_all(root.join(".ai")).unwrap();
-            std::fs::write(root.join(".ai/active_task.md"), "add retry to fetch").unwrap();
-            let mut direct_user = String::from("TASK\nadd retry to fetch\n\n");
-            for (i, lines) in line_counts.iter().enumerate() {
-                let body = format!(
-                    "pub fn module_{i}() -> u32 {{\n{}}}\n",
-                    "    let value = 1;\n".repeat(*lines)
-                );
-                direct_user.push_str(&format!("FILE src/module_{i}.rs\n{body}\n"));
-                std::fs::write(root.join(format!("src/module_{i}.rs")), body).unwrap();
+        // (class, tasks, boss bytes, direct bytes, assembly losses)
+        let mut fixture_agg: std::collections::BTreeMap<&str, (usize, usize, usize, usize)> =
+            std::collections::BTreeMap::new();
+        let mut repo_agg: std::collections::BTreeMap<&str, (usize, usize, usize, usize)> =
+            std::collections::BTreeMap::new();
+        for task in tasks {
+            let id = task["id"].as_str().unwrap();
+            let class = task["class"].as_str().unwrap();
+            let root = repo.join(task["root"].as_str().unwrap());
+            let task_text = task["task"].as_str().unwrap();
+            assert_eq!(
+                task["outcome"].as_str(),
+                Some("not_run_surface_measured"),
+                "{id} outcome must state the surface method"
+            );
+            // Source listing under the root (direct orientation).
+            let mut listing_files: Vec<(String, u64)> = Vec::new();
+            let mut stack = vec![root.clone()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if path.is_dir() {
+                        if name != "target" && name != ".git" {
+                            stack.push(path);
+                        }
+                    } else if ["rs", "toml", "md", "json", "py", "txt"]
+                        .iter()
+                        .any(|ext| name.ends_with(&format!(".{ext}")))
+                    {
+                        let rel = path
+                            .strip_prefix(&root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        listing_files.push((rel, entry.metadata().unwrap().len()));
+                    }
+                }
             }
-            let mut planner = LiveRouterPlanner::with_config(LivePlannerConfig::default_for(&root));
+            listing_files.sort();
+            let needed: Vec<String> = if task["needed"].as_str() == Some("all-seed-files") {
+                listing_files.iter().map(|(rel, _)| rel.clone()).collect()
+            } else {
+                task["needed"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect()
+            };
+            let mut direct_user = format!("TASK\n{task_text}\n\nFILES\n");
+            for (rel, size) in &listing_files {
+                direct_user.push_str(&format!("{rel} {size}\n"));
+            }
+            direct_user.push('\n');
+            for rel in &needed {
+                let body = std::fs::read_to_string(root.join(rel)).unwrap();
+                direct_user.push_str(&format!("FILE {rel}\n{body}\n"));
+            }
+            let mut config = LivePlannerConfig::default_for(&root);
+            config.task_prompt = Some(task_text.to_string());
+            let mut planner = LiveRouterPlanner::with_config(config);
             let session = Session::new();
             planner.ensure_repomap();
+            // Deterministic surface: text edges only, no
+            // rust-analyzer attempt whose result depends on the
+            // machine.
+            planner.graph_attempted_fingerprint =
+                planner.repomap_map.as_ref().map(|map| map.fingerprint());
             let (surface, _) = session
                 .context_surface_with_budget(&planner.config.context)
                 .unwrap();
@@ -27819,7 +27882,7 @@ mod tests {
             let inventory = planner.workspace_inventory(&session, InventoryEvidence::Lean);
             let session_context = surface.render_for_write_prompt(&working_set);
             let boss_user = boss_plan_prompt(&BossPlanPromptParts {
-                head: boss_plan_head("add retry to fetch", 3, 1, StrengthTier::Weak, 8, 4),
+                head: boss_plan_head(task_text, 3, 1, StrengthTier::Weak, 8, 4),
                 completion_missing_section: "",
                 atomic_failure_section: "",
                 checkpoint_restore_section: "",
@@ -27836,26 +27899,75 @@ mod tests {
             let boss_prompt = system.len() + boss_user.len();
             let direct_prompt = system.len() + direct_user.len();
             eprintln!(
-                "ADR-437 A/B {shape}: boss_prompt={boss_prompt} (system {} + user {}) boss_completion={} direct_prompt={direct_prompt} direct_completion={}",
-                system.len(),
-                boss_user.len(),
-                boss_reply.len(),
-                direct_reply.len()
+                "TOKEN_AB {id} class={class} boss_prompt={boss_prompt} direct_prompt={direct_prompt} assembly_loses={}",
+                boss_prompt > direct_prompt
             );
-            assert_eq!(boss_prompt, *pinned_boss, "{shape} boss prompt pin");
-            assert_eq!(direct_prompt, *pinned_direct, "{shape} direct prompt pin");
-            for stated in [
-                commas(boss_prompt),
-                commas(boss_reply.len()),
-                commas(direct_prompt),
-                commas(direct_reply.len()),
-            ] {
-                assert!(
-                    readme.contains(&stated),
-                    "README A/B table must state measured {stated} B for {shape}"
-                );
+            let agg = if id.starts_with("fixture-") {
+                &mut fixture_agg
+            } else {
+                &mut repo_agg
+            };
+            let entry = agg.entry(class).or_insert((0, 0, 0, 0));
+            entry.0 += 1;
+            entry.1 += boss_prompt;
+            entry.2 += direct_prompt;
+            if boss_prompt > direct_prompt {
+                entry.3 += 1;
             }
-            let _ = std::fs::remove_dir_all(&root);
+        }
+        for (class, (count, boss, direct, losses)) in &fixture_agg {
+            eprintln!(
+                "TOKEN_AB_AGG fixture {class} tasks={count} boss={boss} direct={direct} losses={losses}"
+            );
+        }
+        for (class, (count, boss, direct, losses)) in &repo_agg {
+            eprintln!(
+                "TOKEN_AB_AGG repo {class} tasks={count} boss={boss} direct={direct} losses={losses}"
+            );
+        }
+        // Pinned fixture aggregates (ADR-610): small class loses
+        // in aggregate, the large-workspace seed wins.
+        let (small_n, small_boss, small_direct, small_losses) = fixture_agg["small"];
+        assert_eq!(
+            (small_n, small_boss, small_direct, small_losses),
+            (23, 108_730, 46_495, 23),
+            "small fixture aggregate pin"
+        );
+        let (med_n, med_boss, med_direct, med_losses) = fixture_agg["medium"];
+        assert_eq!(
+            (med_n, med_boss, med_direct, med_losses),
+            (1, 14_166, 35_219, 0),
+            "medium fixture aggregate pin"
+        );
+        assert!(
+            small_boss > small_direct,
+            "Assembly must be stated losing on small tasks"
+        );
+        assert!(med_boss < med_direct, "large-workspace seed must win");
+        // Repo-class invariants (the aggregates move with the
+        // repo): large wins in aggregate, medium keeps at least
+        // one measured loss so the losing case cannot be edited
+        // out of the task set silently.
+        let (_, repo_med_boss, repo_med_direct, repo_med_losses) = repo_agg["medium"];
+        let (_, repo_large_boss, repo_large_direct, repo_large_losses) = repo_agg["large"];
+        assert!(
+            repo_large_boss < repo_large_direct && repo_large_losses == 0,
+            "large repo class must win: {repo_large_boss} vs {repo_large_direct}"
+        );
+        assert!(
+            repo_med_losses >= 1,
+            "medium repo class must keep a measured loss: {repo_med_boss} vs {repo_med_direct}"
+        );
+        for stated in [
+            commas(small_boss),
+            commas(small_direct),
+            commas(med_boss),
+            commas(med_direct),
+        ] {
+            assert!(
+                readme.contains(&stated),
+                "README token A/B must state measured {stated} B"
+            );
         }
     }
 
