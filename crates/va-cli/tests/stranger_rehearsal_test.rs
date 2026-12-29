@@ -347,3 +347,71 @@ fn answered_but_refused_router_names_its_own_fix() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn answered_but_refused_router_names_its_own_fix_on_doctor_and_models() {
+    // ADR-617 (wave 532 adjacent hunt on ADR-616): the prompt
+    // refusal learned to name the credential fix, but doctor
+    // and models still told a stranger whose Router answered
+    // 401 that no Router answered and to start one.
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let base = std::env::temp_dir().join(format!(
+        "va-stranger-answered-doctor-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (ok, out, err) = run_cli(&base, &["init", "."]);
+    assert!(ok, "init failed: {out} {err}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+        }
+    });
+    let against = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(args)
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", format!("http://127.0.0.1:{port}"))
+            .env_remove("VIBE_ROUTER_TOKEN")
+            .env_remove("VIBE_ROUTER_API_KEY")
+            .output()
+            .expect("run vibe-assembly");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    for args in [
+        &["doctor", "--json"][..],
+        &["doctor"][..],
+        &["models", "--json"][..],
+        &["models"][..],
+        &["agent", "doctor", "--json"][..],
+        &["agent", "doctor", "--probe", "--json"][..],
+    ] {
+        let combined = against(args);
+        assert!(
+            combined.contains("VIBE_ROUTER_TOKEN")
+                && !combined.contains("start your Vibe Router")
+                && !combined.contains("start your Router")
+                && !combined.contains("start yours")
+                && !combined.contains("no Router answered")
+                && !combined.contains("No Router assignment answered")
+                && !combined.contains("no Router assignment answered"),
+            "{args:?} must name the credential fix, not start a running Router: {combined}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

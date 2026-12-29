@@ -2358,6 +2358,14 @@ fn no_workspace_error(start: &Path, json: bool) -> ExitCode {
 /// The next step after a live execution dies on Router transport
 /// (ADR-152), or `None` when the error is not transport-shaped.
 fn router_transport_fix(error: &str) -> Option<&'static str> {
+    // ADR-617: an upstream that answered with an HTTP status
+    // mid-run (429/500/...) is running; prescribing a start
+    // is a forced guess. Only transport silence does.
+    if error.contains("chat completion failed with HTTP ") {
+        return Some(
+            "Fix: the Router answered but the completion failed upstream — check the Router logs / upstream quota for that status and retry, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a healthy Router; `vibe-assembly run --offline-mock` works with no Router.",
+        );
+    }
     let transport = error.contains("Connection refused")
         || error.contains("Vibe Router chat completion failed")
         || error.contains("router_unreachable");
@@ -2636,7 +2644,17 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
                 "unassigned": result.unassigned,
                 "warnings": result.warnings,
                 "next_action": "start_router",
-                "next_action_detail": "no Router assignment answered; the assignments above are offline defaults from the seeded combo, not a live allocation: start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly models --json`",
+                // ADR-617: answered-but-refused names its fix.
+                "next_action_detail": match probe
+                    .detail
+                    .as_deref()
+                    .and_then(va_core::agent_errors::router_answered_fix)
+                {
+                    Some(fix) => format!(
+                        "the Router answered but refused; the assignments above are offline defaults from the seeded combo, not a live allocation: {fix}, then re-run `vibe-assembly models --json`"
+                    ),
+                    None => "no Router assignment answered; the assignments above are offline defaults from the seeded combo, not a live allocation: start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly models --json`".to_string(),
+                },
             })
         );
         return ExitCode::SUCCESS;
@@ -2693,16 +2711,33 @@ fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
         println!(" {}⚠ {}{}", p.yellow, w, p.reset);
     }
     println!();
-    println!(
-        " {}⚠ No Router assignment answered{}; the allocation above is offline defaults from the seeded combo. Start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly models`.{}",
-        p.yellow,
-        probe
-            .detail
-            .as_deref()
-            .map(|detail| format!(" ({detail})"))
-            .unwrap_or_default(),
-        p.reset
-    );
+    // ADR-617: answered-but-refused names its fix here too.
+    match probe
+        .detail
+        .as_deref()
+        .and_then(va_core::agent_errors::router_answered_fix)
+    {
+        Some(fix) => println!(
+            " {}⚠ The Router answered but refused{}; the allocation above is offline defaults from the seeded combo. {fix}, then re-run `vibe-assembly models`.{}",
+            p.yellow,
+            probe
+                .detail
+                .as_deref()
+                .map(|detail| format!(" ({detail})"))
+                .unwrap_or_default(),
+            p.reset
+        ),
+        None => println!(
+            " {}⚠ No Router assignment answered{}; the allocation above is offline defaults from the seeded combo. Start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly models`.{}",
+            p.yellow,
+            probe
+                .detail
+                .as_deref()
+                .map(|detail| format!(" ({detail})"))
+                .unwrap_or_default(),
+            p.reset
+        ),
+    }
     println!(
         " {}Set these in your router profile / mode settings. Re-run after editing model_combo.txt.{}",
         p.dim, p.reset
@@ -2854,6 +2889,7 @@ fn run_doctor(
     // a malformed endpoint override is a configuration
     // failure (ADR-057) and no probe is made.
     let mut router_verdict = "offline";
+    let mut router_detail: Option<String> = None;
     match resolve_router_endpoint() {
         Ok(endpoint) => {
             let probe = va_core::router_client::fetch_assignment(
@@ -2864,6 +2900,7 @@ fn run_doctor(
                 va_core::router_client::ASSIGNMENT_PROBE_TIMEOUT_MS,
             );
             router_verdict = probe.verdict();
+            router_detail = probe.detail.clone();
             let (status, detail) = match probe.status {
                 va_core::router_client::RouterStatus::Live => (
                     "pass",
@@ -2882,10 +2919,22 @@ fn run_doctor(
                 ),
                 va_core::router_client::RouterStatus::Offline => (
                     "warn",
-                    format!(
-                        "offline — no Router assignment answered ({}); live runs will refuse until a Router answers; start yours or set VIBE_ROUTER_URL (offline defaults: .ai/model_knowledge.json, `run --offline-mock`)",
-                        probe.detail.as_deref().unwrap_or("unreachable")
-                    ),
+                    // ADR-617: answered-but-refused is not
+                    // "no assignment answered / start yours".
+                    match probe
+                        .detail
+                        .as_deref()
+                        .and_then(va_core::agent_errors::router_answered_fix)
+                    {
+                        Some(fix) => format!(
+                            "offline — the Router answered but refused ({}); live runs will refuse until it accepts: {fix} (offline defaults: .ai/model_knowledge.json, `run --offline-mock`)",
+                            probe.detail.as_deref().unwrap_or("unreachable")
+                        ),
+                        None => format!(
+                            "offline — no Router assignment answered ({}); live runs will refuse until a Router answers; start yours or set VIBE_ROUTER_URL (offline defaults: .ai/model_knowledge.json, `run --offline-mock`)",
+                            probe.detail.as_deref().unwrap_or("unreachable")
+                        ),
+                    },
                 ),
             };
             checks.push((status, "Vibe Router connectivity".to_string(), detail));
@@ -3141,6 +3190,7 @@ fn run_doctor(
                 root,
                 &checks,
                 router_verdict,
+                router_detail.as_deref(),
                 offer_message.as_deref(),
             ))
             .unwrap_or_default()
@@ -3198,6 +3248,19 @@ fn run_doctor(
             );
             println!(
                 " {}Next: pin roles with `vibe-assembly agent roles-set`, or point VIBE_ROUTER_URL at a Router that answers GET /v1/assignment, then re-run `vibe-assembly doctor`; `vibe-assembly run --offline-mock` works now.{}",
+                p.dim, p.reset
+            );
+        } else if let Some(fix) = router_detail
+            .as_deref()
+            .and_then(va_core::agent_errors::router_answered_fix)
+        {
+            // ADR-617: answered-but-refused footer.
+            println!(
+                " {}Workspace files are healthy, but the Router answered and refused — live runs are not ready yet.{}",
+                p.yellow, p.reset
+            );
+            println!(
+                " {}Next: {fix}, then re-run `vibe-assembly doctor`; `vibe-assembly run --offline-mock` works now.{}",
                 p.dim, p.reset
             );
         } else {

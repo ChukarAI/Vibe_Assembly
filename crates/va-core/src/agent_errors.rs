@@ -175,6 +175,60 @@ pub fn unknown_model(input: &str, advertised: &[&str]) -> AgentError {
     err
 }
 
+/// ADR-617 (wave 532): the fix for a Router surface that
+/// answered but refused, classified only from the detail
+/// shapes this workspace's own fetchers stamp (the models
+/// fetch and the assignment fetch), or `None` when nothing
+/// answered (transport failure) and starting a Router is
+/// still the binding fix. Doctor, models, and the probe
+/// share this with `router_unreachable` so no readiness
+/// surface prescribes starting a Router that is already up.
+pub fn router_answered_fix(detail: &str) -> Option<String> {
+    let offline = "use --offline-mock for a run that must not touch the Router";
+    if let Some(status) = answered_http_status(detail) {
+        return Some(if status == 401 || status == 403 {
+            format!(
+                "the Router is running but refused the credential: set VIBE_ROUTER_TOKEN or VIBE_ROUTER_API_KEY to the token your Router expects (or unset a stale one), or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a Router that accepts it; {offline}"
+            )
+        } else {
+            format!(
+                "the Router is running but its catalogue request failed: check the Router logs for that status, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a healthy Router; {offline}"
+            )
+        });
+    }
+    if detail.starts_with("invalid JSON in /v1/models")
+        || detail.starts_with("unusable assignment payload:")
+        || detail.contains("and /v1/models fallback failed")
+    {
+        return Some(format!(
+            "that address is probably another service, not a Vibe Router: point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at your Router (default http://127.0.0.1:20128); {offline}"
+        ));
+    }
+    if detail.starts_with("no models found in /v1/models") {
+        return Some(format!(
+            "the Router is running but its catalogue is empty (empty catalogue): enable or add a model in your Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a Router with models; {offline}"
+        ));
+    }
+    None
+}
+
+/// The HTTP status in an answered-but-refused detail of the
+/// writers' own shapes: `<path> returned HTTP <status>`
+/// (models fetch), `gateway returned HTTP <status>` and
+/// `gateway returned <status> - ...` (assignment fetch).
+/// Arbitrary prose never classifies.
+fn answered_http_status(detail: &str) -> Option<u16> {
+    if let Some(status) = models_http_status(detail) {
+        return Some(status);
+    }
+    let rest = detail.strip_prefix("gateway returned ")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || !rest[digits.len()..].starts_with(" - ") {
+        return None;
+    }
+    digits.parse::<u16>().ok()
+}
+
 /// The Router catalogue pre-flight failed. ADR-616 (wave 531):
 /// the detail strings the models fetch itself stamps separate
 /// "nothing answered" (`connect:` / `read:` transport failures)
@@ -377,6 +431,39 @@ mod tests {
                 "{}",
                 silent.fix
             );
+        }
+    }
+
+    #[test]
+    fn router_answered_fix_classifies_assignment_shapes() {
+        // ADR-617 (wave 532): the assignment fetch stamps its
+        // own answered shapes beside the models fetch's; both
+        // classify, transport silence does not.
+        let auth = router_answered_fix(
+            "gateway returned 401 - set VIBE_ROUTER_TOKEN, VIBE_ROUTER_API_KEY, or place .vibe_router_token in workspace",
+        )
+        .expect("401 answered");
+        assert!(
+            auth.contains("VIBE_ROUTER_TOKEN") && !auth.contains("start your"),
+            "{auth}"
+        );
+        let boom = router_answered_fix("gateway returned HTTP 500").expect("500 answered");
+        assert!(boom.contains("Router logs"), "{boom}");
+        let wrong = router_answered_fix(
+            "gateway returned HTTP 404 for /v1/assignment and /v1/models fallback failed",
+        )
+        .expect("404 fallback answered");
+        assert!(wrong.contains("another service"), "{wrong}");
+        let payload =
+            router_answered_fix("unusable assignment payload: expected value").expect("payload");
+        assert!(payload.contains("another service"), "{payload}");
+        for silent in [
+            "gateway unreachable: connect: Connection refused (os error 111)",
+            "connect: Connection refused (os error 111)",
+            "offline",
+            "some prose mentioning HTTP 401",
+        ] {
+            assert!(router_answered_fix(silent).is_none(), "{silent}");
         }
     }
 

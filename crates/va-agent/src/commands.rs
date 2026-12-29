@@ -1523,6 +1523,7 @@ pub fn human_doctor_report(
     root: &Path,
     checks: &[(&str, String, String)],
     router_verdict: &str,
+    router_detail: Option<&str>,
     offer_message: Option<&str>,
 ) -> serde_json::Value {
     // ADR-544: a check is pass | warn | fail, like the
@@ -1556,11 +1557,22 @@ pub fn human_doctor_report(
                 .to_string(),
         )
     } else if !router_live {
-        (
-            "start_router".to_string(),
-            "workspace files are healthy but no Router answered: start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly doctor --json`; `vibe-assembly run --offline-mock` works now"
-                .to_string(),
-        )
+        // ADR-617: a Router that answered but refused names
+        // its own fix; only silence prescribes starting one.
+        // The next_action code stays `start_router` for
+        // machine callers, as ADR-616 kept its code.
+        let detail = router_detail
+            .and_then(va_core::agent_errors::router_answered_fix)
+            .map(|fix| {
+                format!(
+                    "workspace files are healthy but the Router answered and refused: {fix}, then re-run `vibe-assembly doctor --json`; `vibe-assembly run --offline-mock` works now"
+                )
+            })
+            .unwrap_or_else(|| {
+                "workspace files are healthy but no Router answered: start your Vibe Router or set VIBE_ROUTER_URL, then re-run `vibe-assembly doctor --json`; `vibe-assembly run --offline-mock` works now"
+                    .to_string()
+            });
+        ("start_router".to_string(), detail)
     } else {
         (
             "run_task".to_string(),
@@ -6740,7 +6752,7 @@ mod tests {
         }
         // Human doctor --json: same checks, honest next_action.
         let ok = vec![("pass", "a".to_string(), String::new())];
-        let doc = human_doctor_report(Path::new("/ws"), &ok, "live_assignment", None);
+        let doc = human_doctor_report(Path::new("/ws"), &ok, "live_assignment", None, None);
         assert_eq!(doc["failed"], false);
         assert_eq!(doc["status"], "ok");
         assert_eq!(doc["next_action"], "run_task");
@@ -6755,7 +6767,7 @@ mod tests {
                 "offline".to_string(),
             ),
         ];
-        let doc = human_doctor_report(Path::new("/ws"), &warn, "offline", None);
+        let doc = human_doctor_report(Path::new("/ws"), &warn, "offline", None, None);
         assert_eq!(doc["next_action"], "start_router");
         assert_eq!(doc["router_live"], false);
         assert_eq!(doc["router_verdict"], "offline");
@@ -6765,14 +6777,20 @@ mod tests {
         assert_eq!(doc["failed"], false);
         assert_eq!(doc["checks"][1]["ok"], false);
         assert_eq!(doc["checks"][1]["status"], "warn");
-        let doc = human_doctor_report(Path::new("/ws"), &warn, "catalogue_only", None);
+        let doc = human_doctor_report(Path::new("/ws"), &warn, "catalogue_only", None, None);
         assert_eq!(doc["next_action"], "pin_roles_or_start_router");
         assert_eq!(doc["router_verdict"], "catalogue_only");
         let bad = vec![
             ("pass", "a".to_string(), String::new()),
             ("fail", "b".to_string(), "missing".to_string()),
         ];
-        let doc = human_doctor_report(Path::new("/ws"), &bad, "live_assignment", Some("accepted"));
+        let doc = human_doctor_report(
+            Path::new("/ws"),
+            &bad,
+            "live_assignment",
+            None,
+            Some("accepted"),
+        );
         assert_eq!(doc["failed"], true);
         assert_eq!(doc["failures"], 1);
         assert_eq!(doc["checks"][1]["ok"], false);

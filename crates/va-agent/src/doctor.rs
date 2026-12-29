@@ -821,10 +821,17 @@ fn run_doctor_checks_with_assignment(
             }
         }
         Err(e) => {
+            // ADR-617: an answered-but-refused Router names
+            // its own fix here too, not "start your Router".
+            let fix = va_core::agent_errors::router_answered_fix(e).unwrap_or_else(|| {
+                "start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a `vibe-router` binary installed beside Assembly when one is present, it cannot start a Router you do not have); use --offline-mock for a run that must not touch the Router".to_string()
+            });
             checks.push(DoctorCheck::fail(
                 "router_reachable",
                 format!("GET /v1/models failed: {e}"),
-                "start your Vibe Router, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`up` only probes — it spawns a `vibe-router` binary installed beside Assembly when one is present, it cannot start a Router you do not have); use --offline-mock for a run that must not touch the Router; for a slow or non-local Router raise the models-fetch timeout (--models-timeout-ms or VIBE_ROUTER_MODELS_TIMEOUT_MS, 100..=30000, default 900)",
+                format!(
+                    "{fix}; for a slow or non-local Router raise the models-fetch timeout (--models-timeout-ms or VIBE_ROUTER_MODELS_TIMEOUT_MS, 100..=30000, default 900)"
+                ),
             ));
             checks.push(DoctorCheck::warn(
                 "models_resolvable",
@@ -1825,9 +1832,12 @@ pub fn run_doctor_probe(root: &Path, timeout_ms: u64) -> DoctorProbe {
         // auto-combo is probeable, stated as what it is;
         // only a verdict with no usable roles fails closed.
         if !assignment.has_usable_roles() {
+            // ADR-617: answered-but-refused names its fix.
+            let detail = assignment.detail.as_deref().unwrap_or("offline");
+            let fix = va_core::agent_errors::router_answered_fix(detail)
+                .unwrap_or_else(|| "start your Router or point VIBE_ROUTER_URL at one".to_string());
             return cannot_probe(format!(
-                "cannot probe: no roles mapped in .ai/agent_roles.json and Router assignment did not answer ({}); start your Router or point VIBE_ROUTER_URL at one, or pin roles with `vibe-assembly-agent roles-set --role boss --model <id>`, then re-run `vibe-assembly-agent doctor --probe --json`",
-                assignment.detail.as_deref().unwrap_or("offline")
+                "cannot probe: no roles mapped in .ai/agent_roles.json and no usable Router assignment ({detail}); {fix}, or pin roles with `vibe-assembly-agent roles-set --role boss --model <id>`, then re-run `vibe-assembly-agent doctor --probe --json`"
             ));
         }
         let probed = assignment_probe_roles(&assignment);
