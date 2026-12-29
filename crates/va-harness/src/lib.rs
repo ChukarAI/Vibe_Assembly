@@ -444,6 +444,19 @@ mod tests {
             ".ai/.vibe_router_token",
             "portable_data/.vibe_router_token",
             ".VIBE_ROUTER_TOKEN",
+            // Case-folded spellings of denied shapes bind on
+            // every platform (ADR-613): the judge lowercases
+            // each component before matching, so a stated or
+            // scanned folded name refuses exactly as its
+            // lowercase spelling does.
+            ".ENV",
+            ".Env",
+            "config/.ENV.local",
+            "ID_RSA",
+            "Credentials.JSON",
+            "certs/SERVER.PEM",
+            ".SSH/config",
+            "My-Secrets.YAML",
             // Well-known credential shapes the denylist missed.
             ".vault-token",
             ".kube/config",

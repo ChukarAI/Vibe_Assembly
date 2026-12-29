@@ -3924,7 +3924,12 @@ mod tests {
         let marker = "seeded-secret-marker-526";
         for rel in [
             ".env",
-            ".ENV",
+            // Case-folded shape in its own directory: a
+            // sibling `.ENV` beside `.env` is the same file
+            // on a case-insensitive filesystem (Windows CI,
+            // ADR-613), so the fold proof seeds it where it
+            // stays a distinct file on every platform.
+            "folded/.ENV",
             "sub/.env.local",
             "prod-credentials.json",
             "my-secrets.yaml",
@@ -3956,7 +3961,12 @@ mod tests {
             "seeded secret travelled base64-encoded"
         );
         assert!(!bundle.contains("PRIVATE KEY"), "hardlinked PEM travelled");
-        for denied in [".env", ".ENV", "prod-credentials.json", "my-secrets.yaml"] {
+        for denied in [
+            ".env",
+            "folded/.ENV",
+            "prod-credentials.json",
+            "my-secrets.yaml",
+        ] {
             assert!(
                 report.denied_paths.iter().any(|path| path == denied),
                 "{denied} not stated denied: {:?}",
