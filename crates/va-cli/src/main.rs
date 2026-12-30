@@ -3929,6 +3929,9 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        // ADR-626: the planner prompt follows the same scopes
+        // the engine enforces.
+        planner = planner.with_tool_scopes(scopes.clone());
         let mut session = Session::new();
         let mut engine = Engine::new(root)
             .with_sandbox_mode(sandbox_mode)
@@ -4330,6 +4333,9 @@ fn run_prompt(
             return ExitCode::from(1);
         }
     };
+    // ADR-626: the planner prompt follows the same scopes the
+    // engine enforces.
+    planner = planner.with_tool_scopes(scopes.clone());
     let mut engine = Engine::new(root)
         .with_sandbox_mode(sandbox_mode)
         .with_tool_scopes(scopes)

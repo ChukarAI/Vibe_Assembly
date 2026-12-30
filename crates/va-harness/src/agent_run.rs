@@ -2837,6 +2837,10 @@ fn execute_run(
         .map(|node| (node.host.clone(), node.port));
     config.mode = mode;
     config.language = LanguageLens::Auto;
+    // ADR-626: the planner shapes its prompts by the same tool
+    // scopes the engine enforces below, so a patch=false role
+    // is never offered a patch shape.
+    config.role_tool_scopes = roles.tool_scopes();
     config.task_prompt = Some(req.task.clone());
     config.offline_mock = req.offline_mock;
     config.reasoning_effort = req.effort;

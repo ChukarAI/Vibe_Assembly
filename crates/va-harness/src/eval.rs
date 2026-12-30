@@ -941,6 +941,9 @@ fn run_attempt_in(
     let mut config = LivePlannerConfig::default_for(workspace);
     config.mode = ExecutionMode::Code;
     config.language = LanguageLens::Auto;
+    // ADR-626: prompt shapes follow the enforced tool scopes,
+    // exactly as on a real run.
+    config.role_tool_scopes = roles.tool_scopes();
     config.task_prompt = Some(fixture.task.clone());
     config.max_cost_micros = roles.limits.max_cost_micros;
     config.transport_retry_budget_ms = roles.limits.transport_retry_budget_ms;

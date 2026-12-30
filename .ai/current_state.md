@@ -1,4 +1,5 @@
 # Current Operational State
+- 2026-12-30 wave 541 (ADR-626): planner prompt follows role tool scopes; patch=false code/debug never offered patch/rewrite/hashline shapes, restriction stated, fixture prompt 2,268 to 1,926 bytes. 1 new test; suite 1813 total, 1809 passing env-isolated (4 known); fmt/clippy clean. Residuals: Boss plan still plans edit steps for a restricted coder; debug verify=false still refused at the terminal gate, not stated in prompt.
 - 2026-12-30 wave 540 (ADR-625): CU receipt observability fields, indicator progress, audit array in CLI/MCP results. 1 new test; suite 1812 total, 1808 passing env-isolated (4 known); fmt/clippy clean.
 - 2026-12-30 wave 539 (ADR-624): per-attempt call ids never reused, steer state in summary/backfill handoff. 1 new test; suite 1811 total, 1807 passing env-isolated (4 known); fmt/clippy clean.
 - 2026-12-30 wave 538 (ADR-623): timing breakdown in summary and backfill; model/gate measured, routing/tool/delivery unknown null. 1 new test; suite 1810 total, 1806 passing env-isolated (4 known); fmt/clippy clean.

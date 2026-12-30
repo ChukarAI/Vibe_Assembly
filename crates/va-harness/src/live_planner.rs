@@ -255,6 +255,15 @@ pub struct LivePlannerConfig {
     /// that role entirely: step sizing and harness weight follow
     /// the pin even when Router signals say otherwise.
     pub role_tier_overrides: BTreeMap<String, StrengthTier>,
+    /// Effective per-role tool scopes from `.ai/agent_roles.json`
+    /// (role slug -> scope, ADR-626), the same map the engine
+    /// enforces. The planner reads it only to avoid offering a
+    /// shape the engine would refuse: a role with `patch=false`
+    /// is never shown the patch/rewrite/hashline schema or edit
+    /// rules. Empty means no scopes were installed (the engine's
+    /// unrestricted case) and every prompt is byte-identical to
+    /// before; enforcement stays in the engine either way.
+    pub role_tool_scopes: BTreeMap<String, va_core::agent_roles::RoleScope>,
     /// Router-advertised model signals by model id (ADR-081):
     /// assignment class/context/ticket and `/v1/models` effort
     /// ladders, merged by the run layer. The planner also records
@@ -334,6 +343,7 @@ impl LivePlannerConfig {
             test_selection_always_full: false,
             gate_exclude_packages: Vec::new(),
             role_tier_overrides: BTreeMap::new(),
+            role_tool_scopes: BTreeMap::new(),
             model_signals: BTreeMap::new(),
             role_model_hints: BTreeMap::new(),
             context: ContextWindowConfig::default(),
@@ -1699,6 +1709,66 @@ impl LiveRouterPlanner {
         self
     }
 
+    /// Install the role map's tool scopes after construction
+    /// (ADR-626), for surfaces that build the planner before
+    /// reading the role map (CLI, desktop). The same map goes to
+    /// the engine; the planner only shapes its prompts by it.
+    pub fn with_tool_scopes(
+        mut self,
+        scopes: BTreeMap<String, va_core::agent_roles::RoleScope>,
+    ) -> Self {
+        self.config.role_tool_scopes = scopes;
+        self
+    }
+
+    /// Whether `role` may emit a patch under the installed tool
+    /// scopes, mirroring the engine's `check_scope` exactly: no
+    /// scopes installed is unrestricted; a role absent from a
+    /// non-empty map gets its default scope; an unknown role is
+    /// read-only. The engine still has the final word — this
+    /// only decides which shapes the prompt offers.
+    fn patch_allowed(&self, role: &str) -> bool {
+        if self.config.role_tool_scopes.is_empty() {
+            return true;
+        }
+        match self.config.role_tool_scopes.get(role) {
+            Some(scope) => scope.patch,
+            None => va_core::knowledge::Role::parse(role)
+                .map(|r| va_core::agent_roles::RoleScope::default_for(&r).patch)
+                .unwrap_or(false),
+        }
+    }
+
+    /// The role the next code/debug call acts as: Debug on a
+    /// repair round, Code otherwise (the `code_action` split).
+    fn acting_role(&self) -> &'static str {
+        if self.is_debug_round() {
+            "debug"
+        } else {
+            "code"
+        }
+    }
+
+    /// Pick prompt wording by the acting role's patch scope
+    /// (ADR-626): unrestricted wording is byte-identical to
+    /// before; a patch=false role gets wording that never
+    /// offers a shape the engine would refuse.
+    fn by_patch_scope(&self, unrestricted: String, restricted: String) -> String {
+        if self.patch_allowed(self.acting_role()) {
+            unrestricted
+        } else {
+            restricted
+        }
+    }
+
+    /// The re-prompt "return ..." sentence for the acting role.
+    fn return_shapes(&self, unrestricted: String) -> String {
+        self.by_patch_scope(
+            unrestricted,
+            "Return a \"read\" request naming a non-empty \"file\", a graph_query, or {\"done\":true} if the ticket is already complete, or an \"abort\" string naming the patch=false restriction. No prose, no markdown fences, no commentary.".to_string(),
+        )
+    }
+
     /// Spend by role so far, for run records and resume seeding.
     pub fn role_cost_spent(&self) -> &BTreeMap<String, u64> {
         &self.role_cost_spent
@@ -2796,8 +2866,12 @@ impl LiveRouterPlanner {
         ));
         // Patch guardrails and the judge note are writer/reviewer
         // apparatus; Boss, Chat, and Agent do not receive them.
-        if matches!(role, "code" | "debug" | "judge")
-            || !matches!(role, "boss" | "chat" | "agent" | "finder")
+        // ADR-626: a scope-restricted writer (patch=false) does
+        // not receive them either — it may not emit a patch for
+        // a guardrail to reject.
+        if (matches!(role, "code" | "debug" | "judge")
+            || !matches!(role, "boss" | "chat" | "agent" | "finder"))
+            && (role == "judge" || self.patch_allowed(role))
         {
             out.push_str("Language guardrails (a patch that violates one will be rejected):\n");
             for (token, message) in language.guardrails() {
@@ -2818,6 +2892,13 @@ impl LiveRouterPlanner {
             out.push_str(
                 "\nREAD-ONLY MODE: never emit patches. Answer questions and propose plans only.\n",
             );
+        } else if matches!(role, "code" | "debug") && !self.patch_allowed(role) {
+            // ADR-626: state the scope restriction where the
+            // contract is stated, so the model never has to guess
+            // why the patch shapes are absent from its schema.
+            out.push_str(&format!(
+                "\nROLE SCOPE: role `{role}` has patch=false in its tool scope (read-only role): never emit patches, a rewrite, or hashline edits; the engine refuses them. Reply done:true only if the task is already complete, otherwise abort naming this restriction, or read/graph-query to check.\n"
+            ));
         }
         out.push_str("\n<harness_surfaces>\n");
         // ADR-081: a Strong coder/debug gets the light surfaces;
@@ -6296,12 +6377,18 @@ impl LiveRouterPlanner {
             .collect()
     }
 
-    /// The patch schema for the next call: v2 (with the optional
-    /// `rewrite` object) when a rewrite is offered, v1 otherwise.
-    /// Hashline dispatch (ADR-145, opt-in only) swaps the
-    /// `patches` array for anchored line edits; a debug
-    /// rewrite offer still rides alongside it.
+    /// The reply schema for the next code/debug call: v2 (with
+    /// the optional `rewrite` object) when a rewrite is offered,
+    /// v1 otherwise. Hashline dispatch (ADR-145, opt-in only)
+    /// swaps the `patches` array for anchored line edits; a
+    /// debug rewrite offer still rides alongside it. ADR-626: a
+    /// scope-restricted acting role (patch=false) is offered
+    /// only the shapes it may use — read, graph_query, done,
+    /// abort — never a patch shape the engine would refuse.
     fn patch_schema(&self) -> &'static str {
+        if !self.patch_allowed(self.acting_role()) {
+            return CODE_READ_ONLY_SCHEMA;
+        }
         let hashline = self.code_edit_format() == crate::edit_format::EditFormat::Hashline;
         match (hashline, self.rewrite_candidates().is_empty()) {
             (true, true) => CODE_HASHLINE_SCHEMA,
@@ -6318,6 +6405,27 @@ impl LiveRouterPlanner {
     /// exactly those words. Rendered on every code/debug call,
     /// sliced or not — a small Boss plan creates the same mismatch.
     fn step_scope_line(&self) -> String {
+        // ADR-626: a patch=false acting role is never told to
+        // patch this step's blocks; the blocks below are
+        // read-only evidence for a done/abort/read decision.
+        let role = self.acting_role();
+        if !self.patch_allowed(role) {
+            let mut files: Vec<String> = Vec::new();
+            for target in &self.plan_targets {
+                let file = display_rel_path(&target.file);
+                if !files.contains(&file) {
+                    files.push(file);
+                }
+            }
+            let current = if files.is_empty() {
+                "no files".to_string()
+            } else {
+                files.join(", ")
+            };
+            return format!(
+                "STEP SCOPE: role `{role}` has patch=false in its tool scope, so this step cannot edit anything (files shown as read-only evidence: {current}). Reply {{\"done\":true}} only if the task is already complete in the shown code, read a workspace file or send a graph_query to check, or abort naming the patch=false restriction. Do not emit patches, a rewrite, or hashline edits; the engine refuses them."
+            );
+        }
         // ADR-098: an atomic slice names the whole set, what
         // already landed, and what is still pending — the
         // coder must patch every pending file, and a partial
@@ -6403,10 +6511,21 @@ impl LiveRouterPlanner {
     /// section capped — a reminder that grows into a second
     /// prompt defeats its own purpose.
     fn repair_reminder_section(&self) -> String {
-        if self.stagnation_strategy.is_some()
+        // ADR-626: a restricted role never receives the
+        // stagnation section, so it does not suppress the
+        // restriction reminder either.
+        if (self.stagnation_strategy.is_some() && self.patch_allowed(self.acting_role()))
             || (self.last_diagnostics.is_empty() && self.last_failure_detail.is_none())
         {
             return String::new();
+        }
+        // ADR-626: the reminder orders a patch; a patch=false
+        // acting role gets the restriction restated instead.
+        if !self.patch_allowed(self.acting_role()) {
+            return format!(
+                "\nREPAIR REMINDER: role `{}` has patch=false in its tool scope, so it cannot fix the failure above by editing. Reply done:true only if the failure is already fixed, otherwise abort naming the patch=false restriction.\n",
+                self.acting_role()
+            );
         }
         fn capped_list(items: &[String]) -> String {
             if items.is_empty() {
@@ -6468,6 +6587,12 @@ impl LiveRouterPlanner {
     /// fix three times; the coder is the one who must land it.
     fn deterministic_rejection_section(&self) -> String {
         if self.pending_deterministic_missing.is_empty() {
+            return String::new();
+        }
+        // ADR-626: the section orders the first patch onto the
+        // named line; a patch=false acting role cannot comply,
+        // so it is not shown the order.
+        if !self.patch_allowed(self.acting_role()) {
             return String::new();
         }
         // ADR-176: a repeated item is not the same prompt again.
@@ -7151,11 +7276,17 @@ impl LiveRouterPlanner {
             }
         }
         // ADR-117: the stagnation-breaker instruction rides last
-        // (recency), after the evidence it refers to.
+        // (recency), after the evidence it refers to. ADR-626:
+        // it orders a different patch shape, so a patch=false
+        // acting role never receives it.
         if let Some(strategy) = &self.stagnation_strategy {
-            diagnostics.push_str(strategy);
-            if !strategy.ends_with('\n') {
-                diagnostics.push('\n');
+            if !self.patch_allowed(self.acting_role()) {
+                // Restricted: skip the patch-ordering section.
+            } else {
+                diagnostics.push_str(strategy);
+                if !strategy.ends_with('\n') {
+                    diagnostics.push('\n');
+                }
             }
         }
         // ADR-137: on an ordinary repair round (evidence above,
@@ -7185,12 +7316,21 @@ impl LiveRouterPlanner {
         // ADR-145: the two addressing bullets swap under
         // hashline dispatch; the default text is byte-identical
         // to the pre-hashline prompt.
-        let edit_rules = if hashline_dispatch {
+        // ADR-626: restricted acting role gets the restriction
+        // stated once instead of edit rules for shapes it may
+        // not emit; no rewrite is offered either.
+        let patch_allowed = self.patch_allowed(self.acting_role());
+        let edit_rules = if !patch_allowed {
+            format!(
+                "- Role `{}` has patch=false in its tool scope: never emit patches, a rewrite, or hashline edits. The blocks below are read-only evidence.\n",
+                self.acting_role()
+            )
+        } else if hashline_dispatch {
             "- Edit by hashline anchors: copy `start`/`end` anchors (line#HASH) exactly from the HASHLINE section below, never invent or adjust a hash. Both anchors are verified against the current file; a stale anchor is refused with the nearest current anchors shown.\n- `replacement` is the complete new text for lines start..=end, indentation preserved (empty replacement deletes those lines). Real code only, never placeholders such as `todo!()`. To append after a line, anchor start=end=that line and begin the replacement with its exact current text. Use \"hashline\", not \"patches\", in this reply.\n".to_string()
         } else {
             "- Address by block hash, never by line number; never invent a hash (BLOCK INDEX lists the valid set). \"(text in FULL FILE below)\" blocks patch by hash; their text is that line range of FULL FILE.\n- `replacement`: complete new block text, indentation preserved, real code only, never placeholders (`todo!()`). It replaces exactly the lines= range; the rest remains. To append, target the last block starting with its exact text.\n".to_string()
         };
-        let rewrite_rules = if rewrite_files.is_empty() {
+        let rewrite_rules = if !patch_allowed || rewrite_files.is_empty() {
             String::new()
         } else {
             "\n- Rewrite ONLY file(s) under FULL FILE with the rewrite-mode note: return the COMPLETE corrected file in \"rewrite\" (every line; never drop functions/tests). Never rewrite any other file. Per file use \"patches\" or \"rewrite\", never both; patches for other files may accompany it.\n".to_string()
@@ -7289,24 +7429,38 @@ impl LiveRouterPlanner {
         // load-bearing rule is kept (hash addressing, never
         // invent, complete replacement, reference-not-rewrite,
         // no placeholders, graph-before-read, read bounds).
+        // ADR-626: the FULL FILE rule and the blocks header
+        // name editing only when the acting role may patch.
+        let full_file_rule = if patch_allowed {
+            "- FULL FILE \"for reference\" is reuse context, not a rewrite offer: patch the EXACT BLOCKS.\n"
+        } else {
+            "- FULL FILE \"for reference\" and the blocks below are read-only evidence, not an edit offer.\n"
+        };
+        let blocks_header = if patch_allowed {
+            "EXACT BLOCKS TO EDIT"
+        } else {
+            "BLOCKS (read-only evidence)"
+        };
         Ok(format!(
             "TASK\n{}\n\n\
              Reply with JSON only, no prose, using this schema:\n\
              {}\n\
              Rules:\n{}\
-             - FULL FILE \"for reference\" is reuse context, not a rewrite offer: patch the EXACT BLOCKS.\n\
+             {}\
              - Orient via graph first: send \"graph_query\" (kind callers|callees|depends_on|used_by|neighbors|path, target, depth 1-2; path adds \"to\" + hop bound) instead of patches; ambiguous claims no target; costs half a read round.\n\
              - Need unseen content? Send \"read\" (file + block_hash) instead of patches; it inlines and you are re-asked. Non-empty workspace paths only, secret-looking refused, at most {MAX_READ_ROUNDS} rounds/step; files ≤{REFERENCE_MAX_BYTES} B inline whole; reads stay inlined, never re-ask.\n\
-             - No change needed: {{\"done\":true}}.\n{}\n{}{}{}{}{}\nEXACT BLOCKS TO EDIT\n{}{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
+             - No change needed: {{\"done\":true}}.\n{}\n{}{}{}{}{}\n{}\n{}{}{}{}{}\n\nSESSION CONTEXT\n{}\n{}",
             self.task_text(),
             self.patch_schema(),
             edit_rules,
+            full_file_rule,
             rewrite_rules,
             self.step_scope_line(),
             spec_section,
             meter_section,
             recipe_section,
             rules_section,
+            blocks_header,
             block_sections,
             full_sections,
             hashline_sections,
@@ -7794,8 +7948,9 @@ impl LiveRouterPlanner {
                 follow_up.push_str(&format!(
                     "Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
-                     Return either one or more patches (or a whole-file rewrite where one was offered), a graph_query, a \"read\" request naming a non-empty \"file\", or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
+                     {}",
                     self.patch_schema(),
+                    self.return_shapes("Return either one or more patches (or a whole-file rewrite where one was offered), a graph_query, a \"read\" request naming a non-empty \"file\", or {\"done\":true} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.".to_string()),
                 ));
                 let reprompt = follow_up_prompt(&prompt, &follow_up);
                 value = self.complete_json(
@@ -7838,15 +7993,21 @@ impl LiveRouterPlanner {
                     },
                     session,
                 );
-                let mut follow_up = format!(
-                    "Your previous reply was rejected: {detail}. Correct exactly that and re-issue inside the stated bound: patch only the files this step shows, in at most the stated number of patches, copy every hash and anchor exactly as shown (never invent or adjust one), and use only the edit shapes this step offered. If the root cause genuinely lives in a file outside this step's scope, reply with an \\\"abort\\\" string naming that file instead of patching it — the Boss will replan around it. "
+                let mut follow_up = self.by_patch_scope(
+                    format!(
+                        "Your previous reply was rejected: {detail}. Correct exactly that and re-issue inside the stated bound: patch only the files this step shows, in at most the stated number of patches, copy every hash and anchor exactly as shown (never invent or adjust one), and use only the edit shapes this step offered. If the root cause genuinely lives in a file outside this step's scope, reply with an \\\"abort\\\" string naming that file instead of patching it — the Boss will replan around it. "
+                    ),
+                    format!(
+                        "Your previous reply was rejected: {detail}. This role has patch=false in its tool scope, so no patch, rewrite, or hashline edit will be accepted. "
+                    ),
                 );
                 follow_up.push_str(&reads_reminder(&orientation.sections));
                 follow_up.push_str(&format!(
                     "Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
-                     Return either one or more edits in exactly the schema shape above (or a whole-file rewrite where one was offered), a \\\"read\\\" request naming a non-empty \\\"file\\\", or {{\\\"done\\\":true}} if the ticket is already complete, or an \\\"abort\\\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
+                     {}",
                     self.patch_schema(),
+                    self.return_shapes("Return either one or more edits in exactly the schema shape above (or a whole-file rewrite where one was offered), a \\\"read\\\" request naming a non-empty \\\"file\\\", or {\\\"done\\\":true} if the ticket is already complete, or an \\\"abort\\\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.".to_string()),
                 ));
                 let reprompt = follow_up_prompt(&prompt, &follow_up);
                 value = self.complete_json(
@@ -7889,8 +8050,9 @@ impl LiveRouterPlanner {
                 follow_up.push_str(&format!(
                     "Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
-                     Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request naming a non-empty \"file\", or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.",
+                     {}",
                     self.patch_schema(),
+                    self.return_shapes("Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request naming a non-empty \"file\", or {\"done\":true} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. No prose, no markdown fences, no commentary.".to_string()),
                 ));
                 let reprompt = follow_up_prompt(&prompt, &follow_up);
                 value = self.complete_json(
@@ -7946,15 +8108,21 @@ impl LiveRouterPlanner {
                 // ADR-054: carry the original code prompt (see the
                 // malformed-read re-prompt above); ADR-055: and
                 // every read section gathered so far.
-                let mut follow_up = format!(
-                    "Your previous reply contained no patches, no rewrite, and done was not true ({detail}), so the run cannot proceed. "
+                let mut follow_up = self.by_patch_scope(
+                    format!(
+                        "Your previous reply contained no patches, no rewrite, and done was not true ({detail}), so the run cannot proceed. "
+                    ),
+                    format!(
+                        "Your previous reply contained no read, graph_query, done, or abort ({detail}), so the run cannot proceed. "
+                    ),
                 );
                 follow_up.push_str(&reads_reminder(&orientation.sections));
                 follow_up.push_str(&format!(
                     "Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
-                     Return either one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. Do not reply with empty patches and done:false. No prose, no markdown fences, no commentary.",
+                     {}",
                     self.patch_schema(),
+                    self.return_shapes("Return either one or more patches (or a whole-file rewrite where one was offered), or {\"done\":true} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. Do not reply with empty patches and done:false. No prose, no markdown fences, no commentary.".to_string()),
                 ));
                 let reprompt = follow_up_prompt(&prompt, &follow_up);
                 value = self.complete_json(
@@ -8155,8 +8323,9 @@ impl LiveRouterPlanner {
             follow_up.push_str(&format!(
                 "Reply with ONLY JSON using exactly this schema:\n\
                  {}\n\
-                 Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file inside the workspace, or {{\"done\":true}} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — do not repeat the missing-context claim. No prose, no markdown fences, no commentary.",
+                 {}",
                 self.patch_schema(),
+                self.return_shapes("Return either one or more patches (or a whole-file rewrite where one was offered), a \"read\" request for a file inside the workspace, or {\"done\":true} if the ticket is already complete. If the ticket genuinely cannot be done, abort again with the concrete reason — do not repeat the missing-context claim. No prose, no markdown fences, no commentary.".to_string()),
             ));
             let reprompt = follow_up_prompt(&prompt, &follow_up);
             value = self.complete_json(
@@ -9315,8 +9484,12 @@ impl LiveRouterPlanner {
                         );
                         follow_up.push_str(&reads_reminder(read_sections));
                         follow_up.push_str(&format!(
-                            "Reply with ONLY JSON using exactly this schema:\n{}\nReturn one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the concrete reason the shown blocks cannot be patched. Do NOT send read or graph_query again. No prose, no markdown fences, no commentary.",
-                            self.patch_schema()
+                            "Reply with ONLY JSON using exactly this schema:\n{}\n{}",
+                            self.patch_schema(),
+                            self.by_patch_scope(
+                                "Return one or more patches (or a whole-file rewrite where one was offered), or {\"done\":true} if the ticket is already complete, or an \"abort\" string with the concrete reason the shown blocks cannot be patched. Do NOT send read or graph_query again. No prose, no markdown fences, no commentary.".to_string(),
+                                "Return {\"done\":true} if the ticket is already complete, or an \"abort\" string naming the patch=false restriction. Do NOT send read or graph_query again. No prose, no markdown fences, no commentary.".to_string(),
+                            )
                         ));
                         let reprompt = follow_up_prompt(prompt, &follow_up);
                         let value = self.complete_json(
@@ -9550,9 +9723,13 @@ impl LiveRouterPlanner {
                     "{intro}\n{}\n\
                      Reply with ONLY JSON using exactly this schema:\n\
                      {}\n\
-                     Return one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. You may ask the graph again or read again within the orientation budget (at most {MAX_READ_ROUNDS} read rounds per step; graph queries cost half), but prefer patching with the content above — everything you already gathered stays inlined above, so do not ask for it again. No prose, no markdown fences, no commentary.",
+                     {}",
                     accumulated_reads(read_sections),
                     self.patch_schema(),
+                    self.by_patch_scope(
+                        format!("Return one or more patches (or a whole-file rewrite where one was offered), or {{\"done\":true}} if the ticket is already complete, or an \"abort\" string with the reason the ticket cannot be done. You may ask the graph again or read again within the orientation budget (at most {MAX_READ_ROUNDS} read rounds per step; graph queries cost half), but prefer patching with the content above — everything you already gathered stays inlined above, so do not ask for it again. No prose, no markdown fences, no commentary."),
+                        "Return {\"done\":true} if the ticket is already complete, or an \"abort\" string naming the patch=false restriction. You may ask the graph again or read again within the orientation budget, but everything you already gathered stays inlined above, so do not ask for it again. No prose, no markdown fences, no commentary.".to_string(),
+                    ),
                 ),
             );
             let value = self.complete_json(
@@ -12106,6 +12283,10 @@ fn completion_failure_is_same_model_retryable(err: &str) -> bool {
 /// ignore it, old replies without it still parse — so neither variant
 /// needs a version bump; the schema text is the version.
 const CODE_PATCH_SCHEMA: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"optional exact block text\",\"replacement\":\"complete new block text\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
+/// ADR-626: the only reply shapes a patch=false code/debug role
+/// may use. No patches, rewrite, or hashline key is offered, so
+/// the model cannot spend a call on a shape the engine refuses.
+const CODE_READ_ONLY_SCHEMA: &str = "{\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
 const CODE_HASHLINE_SCHEMA: &str = "{\"hashline\":[{\"file\":\"relative/path\",\"start\":\"12#AB34\",\"end\":\"15#CD56\",\"replacement\":\"complete new text for lines 12-15 (empty deletes)\"}],\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
 const CODE_HASHLINE_SCHEMA_WITH_REWRITE: &str = "{\"hashline\":[{\"file\":\"relative/path\",\"start\":\"12#AB34\",\"end\":\"15#CD56\",\"replacement\":\"complete new text for lines 12-15 (empty deletes)\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete file>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
 const CODE_PATCH_SCHEMA_WITH_REWRITE: &str = "{\"patches\":[{\"file\":\"relative/path\",\"target_hash\":\"1A2B\",\"anchor\":\"optional exact block text\",\"replacement\":\"complete new block text\"}],\"rewrite\":{\"file\":\"relative/path\",\"content\":\"<complete file>\"},\"read\":{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"},\"graph_query\":{\"kind\":\"neighbors\",\"target\":\"symbol-or-relative/path\",\"depth\":1},\"done\":false,\"abort\":null}";
@@ -25971,6 +26152,90 @@ mod tests {
         assert!(
             prompt.contains("\"read\":{\"file\""),
             "prompt must use the schema carrying the read field: {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restricted_code_role_is_never_offered_patch_shapes() {
+        // ADR-626: a role map stating code.tools.patch=false bound
+        // the engine (ADR-620) but the planner prompt still offered
+        // the patch schema, edit rules, and "patch this step"
+        // scope line, so the weak coder spent a call emitting the
+        // one shape the engine then refused terminally. The prompt
+        // must state the restriction and offer only the shapes the
+        // role may use; an unrestricted planner is byte-identical.
+        let (root, _short, _valid) = patch_lib_root("restricted-code-prompt");
+        let session = Session::new();
+
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        planner.config.role_tool_scopes.insert(
+            "code".to_string(),
+            va_core::agent_roles::RoleScope::new(false, false),
+        );
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 1, "bodies: {bodies:?}");
+        let restricted = user_prompt_of(&bodies[0]);
+        let restricted_system = system_prompt_of(&bodies[0]);
+        drop(bodies);
+
+        for needle in [
+            "patch=false",
+            "\"read\":{\"file\"",
+            "\"graph_query\"",
+            "\"done\":false",
+            "\"abort\":null",
+        ] {
+            assert!(
+                restricted.contains(needle),
+                "restricted prompt must state {needle:?}: {restricted}"
+            );
+        }
+        for banned in [
+            "\"patches\":[{",
+            "\"rewrite\":{",
+            "\"hashline\":[{",
+            "EXACT BLOCKS TO EDIT",
+            "patch this step's blocks",
+            "Address by block hash",
+        ] {
+            assert!(
+                !restricted.contains(banned),
+                "restricted prompt must not offer {banned:?}: {restricted}"
+            );
+        }
+        assert!(
+            restricted_system.contains("patch=false"),
+            "system prompt must state the restriction: {restricted_system}"
+        );
+
+        // Unrestricted twin: the historical prompt, patch shapes
+        // offered, and strictly more bytes than the restricted one.
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        let _ = planner.code_action(&session);
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        let unrestricted = user_prompt_of(&bodies[0]);
+        assert!(
+            unrestricted.contains("\"patches\":[{"),
+            "unrestricted prompt keeps the patch schema: {unrestricted}"
+        );
+        assert!(
+            restricted.len() < unrestricted.len(),
+            "restricted prompt ({} B) must cost fewer bytes than unrestricted ({} B)",
+            restricted.len(),
+            unrestricted.len()
+        );
+        eprintln!(
+            "ADR-626 fixture prompt bytes: unrestricted {} restricted {}",
+            unrestricted.len(),
+            restricted.len()
         );
         let _ = std::fs::remove_dir_all(&root);
     }

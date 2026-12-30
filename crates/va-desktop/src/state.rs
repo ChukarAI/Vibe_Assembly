@@ -1100,6 +1100,9 @@ impl WorkbenchState {
                 return SubmitOutcome::Queued;
             }
         };
+        // ADR-626: the planner prompt follows the same scopes
+        // the engine enforces.
+        planner = planner.with_tool_scopes(scopes.clone());
         let reference = self.context_reference();
         let context = ContextWindowConfig::new(self.context_window.max(1));
         let mut engine = Engine::new(&self.root)
