@@ -423,6 +423,18 @@ impl AgentRoles {
         }
     }
 
+    /// Every role's effective tool scope, keyed by role name.
+    /// Engine surfaces install this map whole: registration of a
+    /// restriction in the role map and enforcement in the engine
+    /// are separate decisions, and a surface that omits the map
+    /// silently widens every restricted role (ADR-620).
+    pub fn tool_scopes(&self) -> BTreeMap<String, RoleScope> {
+        Role::all()
+            .iter()
+            .map(|role| (role.as_str().to_string(), self.role_scope(role.as_str())))
+            .collect()
+    }
+
     /// Set a role's model and effort, preserving any per-role cap, tool
     /// scope, output cap, call timeout and fallback chain the entry
     /// already has (the caller did not mention them). Setting the
@@ -1253,6 +1265,18 @@ pub fn load_agent_roles(root: &Path) -> Result<Option<AgentRoles>, String> {
         Ok(None) => Ok(None),
         Err(reason) => Err(reason),
     }
+}
+
+/// The engine tool policy for a workspace: every role's tool
+/// scope plus the sandbox mode, from the role map when present
+/// and from defaults when absent. A present-but-invalid role
+/// map refuses, so no engine surface can run unrestricted
+/// beside a restriction it failed to read (ADR-620).
+pub fn engine_tool_policy(
+    root: &Path,
+) -> Result<(BTreeMap<String, RoleScope>, SandboxMode), String> {
+    let roles = load_agent_roles(root)?.unwrap_or_default();
+    Ok((roles.tool_scopes(), roles.limits.sandbox_mode))
 }
 
 /// Persist the role map atomically.
@@ -2336,6 +2360,39 @@ mod tests {
         let err = save_agent_roles(&dir, &parsed).unwrap_err();
         assert!(err.contains("not initialised"), "{err}");
         assert!(err.contains("init"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_tool_policy_binds_restrictions_and_refuses_invalid_map() {
+        // ADR-620: registration in the role map must reach
+        // every engine surface; absent map means defaults, a
+        // stated restriction binds, an invalid map refuses
+        // instead of running unrestricted.
+        let dir = std::env::temp_dir().join(format!(
+            "va_agent_roles_policy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".ai")).unwrap();
+        let (scopes, sandbox) = engine_tool_policy(&dir).unwrap();
+        assert_eq!(scopes["code"], RoleScope::new(true, false));
+        assert_eq!(scopes["boss"], RoleScope::read_only());
+        assert_eq!(sandbox, SandboxMode::default());
+        std::fs::write(
+            dir.join(".ai/agent_roles.json"),
+            r#"{"version":3,"roles":{"code":{"model":"m","tools":{"patch":false,"verify":false}}},"limits":{"sandbox_mode":"read-only"}}"#,
+        )
+        .unwrap();
+        let (scopes, sandbox) = engine_tool_policy(&dir).unwrap();
+        assert_eq!(scopes["code"], RoleScope::read_only());
+        assert_eq!(sandbox, SandboxMode::ReadOnly);
+        std::fs::write(dir.join(".ai/agent_roles.json"), "not json").unwrap();
+        assert!(engine_tool_policy(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

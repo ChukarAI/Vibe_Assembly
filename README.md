@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1804 tests in the workspace (1802 passing locally; the 2
+**Current status:** 1807 tests in the workspace (1805 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1300,7 +1300,9 @@ still dies on transport stops as `transport_retry_budget_exhausted` with
 `next_action: resume_with_different_model` — patched work stays patched,
 and the detail names the exact model/budget command before `resume`.
 
-Tool scopes (enforced in the engine, the thing that touches disk/shell):
+Tool scopes (enforced in the engine on every surface, agent/MCP, human
+CLI `run`/`prompt`, and desktop alike, ADR-620; an invalid role map
+refuses before any model spend instead of running unrestricted):
 `patch` = writes, `verify` = shell. Defaults: boss read-only, code write /
 no shell, debug write + shell, judge read-only, agent write / no shell,
 chat read-only, finder read-only (search-only: the Boss may dispatch it —
@@ -1901,7 +1903,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1804 tests (1802 passing locally; 2 pre-existing sandbox
+Current workspace: **1807 tests (1805 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

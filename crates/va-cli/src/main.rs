@@ -3912,8 +3912,27 @@ fn run_execute(root: &Path, opts: ExecutionOptions<'_>) -> ExitCode {
             planner.active_model("code")
         };
         let context = ContextWindowConfig::new(context_window_tokens(&active_model));
+        // ADR-620: the role map's tool scopes and sandbox mode
+        // bind on this surface exactly as on the agent surface;
+        // an invalid map refuses before any model spend.
+        let (scopes, sandbox_mode) = match va_core::agent_roles::engine_tool_policy(root) {
+            Ok(policy) => policy,
+            Err(e) => {
+                if stream_jsonl {
+                    println!(
+                        "{}",
+                        serde_json::json!({"event": "error", "message": format!("invalid role map: {e}; fix .ai/agent_roles.json or delete it to use defaults; nothing ran")})
+                    );
+                } else {
+                    eprintln!("❌ invalid role map: {e}; fix .ai/agent_roles.json or delete it to use defaults; nothing ran");
+                }
+                return ExitCode::from(1);
+            }
+        };
         let mut session = Session::new();
         let mut engine = Engine::new(root)
+            .with_sandbox_mode(sandbox_mode)
+            .with_tool_scopes(scopes)
             .with_max_steps(max_steps)
             .with_profile(mode, language)
             .with_context_window(context)
@@ -4296,7 +4315,24 @@ fn run_prompt(
         };
     }
 
+    // ADR-620: same tool policy as the agent surface.
+    let (scopes, sandbox_mode) = match va_core::agent_roles::engine_tool_policy(root) {
+        Ok(policy) => policy,
+        Err(e) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "error": format!("invalid role map: {e}"), "next_action": "fix_arguments", "next_action_detail": "fix .ai/agent_roles.json or delete it to use defaults; nothing ran"})
+                );
+            } else {
+                eprintln!("❌ invalid role map: {e}; fix .ai/agent_roles.json or delete it to use defaults; nothing ran");
+            }
+            return ExitCode::from(1);
+        }
+    };
     let mut engine = Engine::new(root)
+        .with_sandbox_mode(sandbox_mode)
+        .with_tool_scopes(scopes)
         .with_max_steps(max_steps)
         .with_profile(mode, language)
         .with_context_window(context)

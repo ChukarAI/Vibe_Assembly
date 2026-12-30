@@ -161,6 +161,55 @@ fn first_touch_error_paths_fail_closed() {
 }
 
 #[test]
+fn cli_engine_enforces_role_tool_scope_and_invalid_map_refuses() {
+    // ADR-620: code.tools.patch=false bound the agent/MCP
+    // surface but the human CLI engine patched freely; the
+    // same policy now binds run and prompt, and an invalid
+    // role map refuses before execution.
+    let base = std::env::temp_dir().join(format!(
+        "va-cli-tool-scope-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    let readme = base.join("README.md");
+    if !readme.exists() {
+        std::fs::write(&readme, "# Demo\n\nBody.\n").unwrap();
+    }
+    let before = std::fs::read_to_string(&readme).unwrap();
+    std::fs::write(
+        base.join(".ai/agent_roles.json"),
+        r#"{"version":3,"roles":{"code":{"model":"m","tools":{"patch":false,"verify":false}}}}"#,
+    )
+    .unwrap();
+    for args in [
+        vec!["run", "--offline-mock", "--stream-jsonl"],
+        vec!["prompt", "change it", "--offline-mock", "--json"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_ne!(code, 0, "{args:?}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("scope") || stderr.contains("scope"),
+            "{args:?}: {stdout} {stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(&readme).unwrap(), before);
+    }
+    std::fs::write(base.join(".ai/agent_roles.json"), "not json").unwrap();
+    let (code, stdout, stderr) =
+        run_cli_full(&base, &["prompt", "change it", "--offline-mock", "--json"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("invalid role map"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(&readme).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn diagnose_failure_is_visible_in_exit_code_and_json() {
     // Wave 251 hostile hunt: `diagnose` discarded the compiler
     // exit code, so a failing check exited 0 and `--json`

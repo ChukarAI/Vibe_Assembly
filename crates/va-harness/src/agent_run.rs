@@ -3082,10 +3082,7 @@ fn execute_run(
 
     // Every other mode: the full engine loop.
     let remaining_steps = roles.limits.max_steps.saturating_sub(base.steps).max(1);
-    let mut scopes = BTreeMap::new();
-    for role in va_core::knowledge::Role::all() {
-        scopes.insert(role.as_str().to_string(), roles.role_scope(role.as_str()));
-    }
+    let scopes = roles.tool_scopes();
     let recorded_baseline = state.borrow().record.gate_baseline.clone();
     let mut engine = Engine::new(root)
         .with_sandbox_mode(roles.limits.sandbox_mode)

@@ -1081,9 +1081,30 @@ impl WorkbenchState {
             return SubmitOutcome::ReadOnly;
         }
 
+        // ADR-620: the role map's tool scopes and sandbox mode
+        // bind on the desktop exactly as on the agent surface;
+        // an invalid map refuses before any model spend.
+        let (scopes, sandbox_mode) = match va_core::agent_roles::engine_tool_policy(&self.root) {
+            Ok(policy) => policy,
+            Err(e) => {
+                let message = format!(
+                        "Live run refused: invalid role map: {e}; fix .ai/agent_roles.json or delete it to use defaults; nothing ran"
+                    );
+                self.thread.push(ThreadItem::System {
+                    text: message.clone(),
+                });
+                self.status_message = message;
+                self.persist_session();
+                self.refresh_session_views();
+                self.refresh_context_usage();
+                return SubmitOutcome::Queued;
+            }
+        };
         let reference = self.context_reference();
         let context = ContextWindowConfig::new(self.context_window.max(1));
         let mut engine = Engine::new(&self.root)
+            .with_sandbox_mode(sandbox_mode)
+            .with_tool_scopes(scopes)
             .with_max_steps(20)
             .with_profile(self.mode, self.language)
             .with_context_window(context)
@@ -3468,6 +3489,29 @@ mod tests {
         assert_eq!(state.mode, ExecutionMode::Code);
         assert_eq!(theme::accent_hex(state.mode), "#7A5F00");
 
+        drop(state);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn desktop_live_run_refuses_invalid_role_map_before_spend() {
+        // ADR-620: the desktop engine used to ignore the role
+        // map entirely; an invalid map now refuses in-thread
+        // instead of running unrestricted.
+        let dir = temp_workspace("tool-policy");
+        fs::write(dir.join(".ai/agent_roles.json"), "not json").unwrap();
+        let mut state = state_for(&dir);
+        state.prompt_input = "change it".to_string();
+        assert_eq!(state.submit_prompt(), SubmitOutcome::Queued);
+        assert!(
+            state.status_message.contains("invalid role map"),
+            "{}",
+            state.status_message
+        );
+        assert!(matches!(
+            state.thread.last(),
+            Some(ThreadItem::System { text }) if text.contains("nothing ran")
+        ));
         drop(state);
         let _ = fs::remove_dir_all(dir);
     }
