@@ -2857,6 +2857,7 @@ mod tests {
                     command: "cargo test".into(),
                     passed: true,
                     excluded_baseline_failures: vec![],
+                    duration_ms: None,
                 },
             ),
         ];
@@ -3056,6 +3057,7 @@ mod tests {
                 command: "cargo check".into(),
                 passed: true,
                 excluded_baseline_failures: vec![],
+                duration_ms: None,
             },
         ] {
             crate::agent_runs::append_event(&root, "run-fixed", &recall_event("run-fixed", kind));

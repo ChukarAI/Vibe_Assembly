@@ -7974,6 +7974,7 @@ mod tests {
                         command: "cargo test".to_string(),
                         passed: true,
                         excluded_baseline_failures: Vec::new(),
+                        duration_ms: None,
                     },
                 ),
                 step("run-row-died", "verify `cargo test`", None),

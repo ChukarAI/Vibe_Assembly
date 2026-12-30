@@ -131,6 +131,11 @@ pub enum AgentEventKind {
         /// failure; absent in old logs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         excluded_baseline_failures: Vec<String>,
+        /// Wall-clock milliseconds the gate command ran
+        /// (ADR-623), from the sandbox result. Absent in
+        /// old logs: unknown, never zero-filled.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     /// The gate baseline decision for this segment (ADR-118),
     /// emitted once before the first patch: `source` is

@@ -3625,6 +3625,7 @@ fn event_gate_decision_coherent(event: &AgentEvent) -> bool {
             command,
             passed,
             excluded_baseline_failures,
+            ..
         } => {
             // ADR-576: excluded names come from
             // judge_gate's sorted deduplicated failing
@@ -7172,6 +7173,54 @@ pub fn acquire_plan_lock(root: &Path, plan_id: &str) -> Result<FileLockGuard, Ag
 /// A run's compact digest (ADR-026): what happened, what failed, what
 /// is left open. Derived from the run record and the event log — never
 /// invented; a run with no event log says so.
+/// One timing category (ADR-623): measured, partial,
+/// unknown, or not run. Unknown is never zero-filled;
+/// a measured sub-millisecond total reads 0 with state
+/// `measured`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimingBucket {
+    pub state: String,
+    pub duration_ms: Option<u64>,
+    pub count: u64,
+    pub unknown_count: u64,
+}
+
+impl TimingBucket {
+    fn unknown(count: u64) -> Self {
+        Self {
+            state: "unknown".to_string(),
+            duration_ms: None,
+            count,
+            unknown_count: count,
+        }
+    }
+    fn not_run() -> Self {
+        Self {
+            state: "not_run".to_string(),
+            duration_ms: None,
+            count: 0,
+            unknown_count: 0,
+        }
+    }
+}
+
+/// Timing breakdown (ADR-623): where the run's wall time
+/// went, by category, beside the end-to-end duration.
+/// Categories are summed work and need not add up to the
+/// wall clock (parallel slices, unmeasured gaps).
+/// Routing and delivery are stated unknown until a
+/// contract measures them; tool execution is unknown
+/// until the engine instruments it. Old summaries parse
+/// with no breakdown, never an invented one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimingBreakdown {
+    pub routing: TimingBucket,
+    pub model_inference: TimingBucket,
+    pub tool_execution: TimingBucket,
+    pub gate_verification: TimingBucket,
+    pub delivery: TimingBucket,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSummary {
     pub run_id: String,
@@ -7389,6 +7438,10 @@ pub struct RunSummary {
     /// the saving mechanism is minimal for those seats.
     #[serde(default, skip_serializing_if = "is_empty_vec")]
     pub same_model_roles: Vec<String>,
+    /// Timing breakdown (ADR-623). Absent in summaries
+    /// serialized before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<TimingBreakdown>,
 }
 
 /// `skip_serializing_if` for the new summary counters: a zero count
@@ -8146,6 +8199,11 @@ pub fn boss_backfill(summary: &RunSummary) -> serde_json::Value {
             "cost_state": summary.cost_state,
             "measured_cost_micros": summary.measured_cost_micros,
             "unknown_cost_calls": summary.unknown_cost_calls,
+            "timing_ms": summary.timing.as_ref().map(|t| serde_json::json!({
+                "model_inference": t.model_inference.duration_ms,
+                "gate_verification": t.gate_verification.duration_ms,
+                "unknown": ["routing", "tool_execution", "delivery"],
+            })),
             "duration_ms": if summary.duration_ms == 0 {
                 serde_json::Value::Null
             } else {
@@ -8740,6 +8798,68 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     // The digest stays compact: at most 20 lines; the struct fields
     // keep the full data.
     lines.truncate(20);
+    // ADR-623: timing breakdown from measured sources
+    // only. Model inference is the summed wire-attempt
+    // latency; gate verification sums the sandbox
+    // durations Verification events now carry, with
+    // old-log events counted unknown. Routing, tool
+    // execution, and delivery stay unknown until a
+    // contract instruments them.
+    let timing = {
+        let model_inference = match &usage_total {
+            None => TimingBucket::unknown(0),
+            Some(total) if total.calls == 0 => TimingBucket::not_run(),
+            Some(total) if total.latency_ms_total == 0 => TimingBucket {
+                state: "unknown".to_string(),
+                duration_ms: None,
+                count: total.calls,
+                unknown_count: total.calls,
+            },
+            Some(total) => TimingBucket {
+                state: "measured".to_string(),
+                duration_ms: Some(total.latency_ms_total),
+                count: total.calls,
+                unknown_count: 0,
+            },
+        };
+        let mut gate_ms: u64 = 0;
+        let mut gate_measured: u64 = 0;
+        let mut gate_unknown: u64 = 0;
+        for event in &events {
+            if let AgentEventKind::Verification { duration_ms, .. } = &event.kind {
+                match duration_ms {
+                    Some(ms) => {
+                        gate_ms = gate_ms.saturating_add(*ms);
+                        gate_measured += 1;
+                    }
+                    None => gate_unknown += 1,
+                }
+            }
+        }
+        let gate_verification = if gate_measured == 0 && gate_unknown == 0 {
+            TimingBucket::not_run()
+        } else if gate_measured == 0 {
+            TimingBucket::unknown(gate_unknown)
+        } else {
+            TimingBucket {
+                state: if gate_unknown == 0 {
+                    "measured".to_string()
+                } else {
+                    "partial".to_string()
+                },
+                duration_ms: Some(gate_ms),
+                count: gate_measured + gate_unknown,
+                unknown_count: gate_unknown,
+            }
+        };
+        TimingBreakdown {
+            routing: TimingBucket::unknown(0),
+            model_inference,
+            tool_execution: TimingBucket::unknown(patches as u64),
+            gate_verification,
+            delivery: TimingBucket::unknown(0),
+        }
+    };
     Ok(RunSummary {
         run_id: record.run_id,
         status: status.as_str().to_string(),
@@ -8820,6 +8940,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         unreceipted_calls,
         savings,
         same_model_roles,
+        timing: Some(timing),
     })
 }
 
@@ -12321,6 +12442,7 @@ mod tests {
                     command: "cargo test".to_string(),
                     passed: true,
                     excluded_baseline_failures: Vec::new(),
+                    duration_ms: None,
                 },
             )
         };
@@ -15453,6 +15575,7 @@ mod tests {
             command: "cargo test".to_string(),
             passed: true,
             excluded_baseline_failures: Vec::new(),
+            duration_ms: None,
         };
         let scope_denied = || AgentEventKind::ScopeDenied {
             role: "code".to_string(),
@@ -16146,6 +16269,7 @@ mod tests {
                 command: "cargo test".to_string(),
                 passed,
                 excluded_baseline_failures: excluded.iter().map(|name| name.to_string()).collect(),
+                duration_ms: None,
             })
         };
         // A crafted log, seeded line by line the way a
@@ -17512,6 +17636,7 @@ mod tests {
                 command: command.to_string(),
                 passed,
                 excluded_baseline_failures: excluded.iter().map(|name| name.to_string()).collect(),
+                duration_ms: None,
             })
         };
         let both = vec!["cargo check", "cargo test"];
@@ -20384,6 +20509,71 @@ mod tests {
         // Unknown cost stays unknown, never $0.
         assert_eq!(doc["cost_state"], "unknown");
         assert!(doc["measured_cost_micros"].is_null());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn timing_breakdown_measures_model_and_gate_unknown_stays_unknown() {
+        // ADR-623: model inference sums wire-attempt
+        // latency, gate verification sums sandbox durations
+        // from Verification events with old-log events
+        // counted unknown, and routing/tool/delivery state
+        // unknown with no duration, never zero.
+        let root = temp_root("timing");
+        let mut record = RunRecord::new("run-timing", "do a thing", "code");
+        record.status = RunStatus::Ok;
+        record.verifications = 2;
+        record.duration_ms = 5000;
+        record.finished_at_ms = Some(record.started_at_ms);
+        let mut usage = BTreeMap::new();
+        usage.insert(
+            "code".to_string(),
+            RolePromptUsage {
+                calls: 3,
+                system_bytes: 3000,
+                user_bytes: 1500,
+                completion_bytes: 900,
+                latency_ms_total: 1200,
+                latency_ms_max: 700,
+            },
+        );
+        record.usage_by_role = Some(usage);
+        save_record(&root, &record).unwrap();
+        for (step, duration_ms) in [(1, Some(800)), (2, None)] {
+            append_event(
+                &root,
+                "run-timing",
+                &AgentEvent::new(
+                    "run-timing",
+                    step,
+                    10,
+                    AgentEventKind::Verification {
+                        command: "cargo test".to_string(),
+                        passed: true,
+                        excluded_baseline_failures: Vec::new(),
+                        duration_ms,
+                    },
+                ),
+            );
+        }
+        let summary = summarize_run(&root, "run-timing").unwrap();
+        let timing = summary.timing.clone().expect("timing breakdown");
+        assert_eq!(timing.model_inference.state, "measured");
+        assert_eq!(timing.model_inference.duration_ms, Some(1200));
+        assert_eq!(timing.model_inference.count, 3);
+        assert_eq!(timing.gate_verification.state, "partial");
+        assert_eq!(timing.gate_verification.duration_ms, Some(800));
+        assert_eq!(timing.gate_verification.count, 2);
+        assert_eq!(timing.gate_verification.unknown_count, 1);
+        for bucket in [&timing.routing, &timing.tool_execution, &timing.delivery] {
+            assert_eq!(bucket.state, "unknown");
+            assert_eq!(bucket.duration_ms, None);
+        }
+        // Old summaries without the field parse as absent.
+        let mut value = serde_json::to_value(&summary).unwrap();
+        value.as_object_mut().unwrap().remove("timing");
+        let parsed: RunSummary = serde_json::from_value(value).unwrap();
+        assert!(parsed.timing.is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
