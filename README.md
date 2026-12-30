@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1813 tests in the workspace (1811 passing locally; the 2
+**Current status:** 1814 tests in the workspace (1812 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1313,7 +1313,11 @@ locations reach the Boss; a sweep that could not judge a stated
 file whole, past its size bound, non-UTF-8, unreadable, or behind
 a symlink it never follows, states partial coverage instead of
 certifying absence, ADR-443). A role that tries to exceed its scope fails closed with a
-`scope_denied` event.
+`scope_denied` event. One scope shape refuses before anything runs:
+`debug` with `verify: false` in a write mode, because the terminal
+gate verification runs as debug, so the run could never finish ok —
+it refuses up front naming the fix instead of dying at the gate
+after the whole run (ADR-627); chat mode is unaffected.
 
 **Discover models.** The outer agent searches the internet and checks the
 Router's live list; Assembly exposes the list and recommends from it, it
@@ -1907,7 +1911,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1813 tests (1811 passing locally; 2 pre-existing sandbox
+Current workspace: **1814 tests (1812 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

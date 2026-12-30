@@ -31,7 +31,7 @@ use va_core::agent_errors::unknown_run as unknown_run_error;
 use va_core::agent_errors::AgentError;
 use va_core::agent_roles::AgentLimits;
 
-use crate::agent_events::{AgentEvent, AgentEventKind};
+use crate::agent_events::{AgentEvent, AgentEventKind, DEBUG_VERIFY_FALSE_REASON};
 use crate::baseline::{validate_gate_baseline_shape, BaselineSource, GateBaseline};
 use crate::engine::{BudgetKind, NextAction, StopReason};
 use crate::envelope::has_duplicate_keys;
@@ -4841,8 +4841,14 @@ fn event_control_coherent(event: &AgentEvent) -> bool {
                     "verify" => {
                         reason.as_str()
                             == format!(
-                            "role `{role}` has verify=false in its tool scope (no shell commands)"
-                        )
+                                "role `{role}` has verify=false in its tool scope (no shell commands)"
+                            )
+                            // ADR-627: the up-front refusal of a
+                            // write-mode run whose debug scope
+                            // forbids the terminal gate stamps
+                            // exactly this reason, for debug only.
+                            || (role == "debug"
+                                && reason.as_str() == DEBUG_VERIFY_FALSE_REASON)
                     }
                     _ => false,
                 }
@@ -18995,8 +19001,12 @@ mod tests {
             })
         };
         // A crafted log, seeded line by line the way a
-        // stranger checkout seeds it: thirteen shapes
-        // no writer could leave beside ten stated ones.
+        // stranger checkout seeds it: fourteen shapes
+        // no writer could leave beside eleven stated
+        // ones. ADR-627 adds the up-front debug
+        // verify=false refusal reason as a stated shape
+        // for debug only; the same reason under code is
+        // a shape no writer leaves.
         std::fs::create_dir_all(runs_dir(&root)).unwrap();
         let lines: Vec<String> = [
             scope(" ", "patch", patch_reason(" ")),
@@ -19008,6 +19018,7 @@ mod tests {
             ),
             scope("code", "patch", verify_reason("code")),
             scope("code", "verify", "denied because reasons".to_string()),
+            scope("code", "verify", DEBUG_VERIFY_FALSE_REASON.to_string()),
             event(AgentEventKind::DeadlineWarning {
                 remaining_ms: 3_600_001,
             }),
@@ -19020,6 +19031,7 @@ mod tests {
             sizing("code", " "),
             scope("code", "patch", patch_reason("code")),
             scope("judge", "verify", verify_reason("judge")),
+            scope("debug", "verify", DEBUG_VERIFY_FALSE_REASON.to_string()),
             scope("banana", "patch", patch_reason("banana")),
             event(AgentEventKind::DeadlineWarning { remaining_ms: 0 }),
             event(AgentEventKind::DeadlineWarning {
@@ -19043,8 +19055,8 @@ mod tests {
         .collect();
         std::fs::write(events_path(&root, "run-ctl"), lines.join("\n") + "\n").unwrap();
         let (events, skipped) = read_events(&root, "run-ctl").unwrap();
-        assert_eq!(events.len(), 10, "only the stated controls bind");
-        assert_eq!(skipped, 13, "the impossible shapes are skipped and counted");
+        assert_eq!(events.len(), 11, "only the stated controls bind");
+        assert_eq!(skipped, 14, "the impossible shapes are skipped and counted");
         // The writer side refuses the same shapes: an
         // append the loader would skip is never persisted.
         append_event(
@@ -19064,8 +19076,8 @@ mod tests {
             }),
         );
         let (events, skipped) = read_events(&root, "run-ctl").unwrap();
-        assert_eq!(events.len(), 10);
-        assert_eq!(skipped, 13);
+        assert_eq!(events.len(), 11);
+        assert_eq!(skipped, 14);
         let _ = std::fs::remove_dir_all(&root);
     }
 

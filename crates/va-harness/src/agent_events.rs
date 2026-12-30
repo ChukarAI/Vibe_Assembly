@@ -47,6 +47,14 @@ impl AgentEvent {
     }
 }
 
+/// The exact `ScopeDenied` reason the engine stamps when a
+/// write-mode run is refused up front because the debug role's
+/// scope states verify=false (ADR-627): the terminal gate
+/// verification runs as debug, so the run could never finish
+/// ok. One constant for the writer (engine) and the log
+/// coherence judge (agent_runs), so the two cannot drift.
+pub const DEBUG_VERIFY_FALSE_REASON: &str = "role `debug` has verify=false in its tool scope (no shell commands), but the terminal gate verification runs as debug, so this write-mode run can never finish ok; set debug tools.verify=true in .ai/agent_roles.json (or remove the restriction) and retry — nothing ran";
+
 /// The payload of one event. `type` is the discriminant, serialized
 /// snake_case alongside the event envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]

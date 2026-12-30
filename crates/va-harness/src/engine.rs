@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use va_core::agent_roles::RoleScope;
 use va_core::modes::{ExecutionMode, LanguageLens};
 
-use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
+use crate::agent_events::{AgentEvent, AgentEventKind, EventSink, DEBUG_VERIFY_FALSE_REASON};
 use crate::baseline::{
     capture_baseline, failing_test_names, fixed_baseline_tests, judge_gate, load_baseline_cache,
     resolve_gate_scope, store_baseline_cache, workspace_fingerprint, BaselineCommandOutcome,
@@ -1923,6 +1923,41 @@ impl Engine {
         planner: &mut P,
     ) -> Result<Vec<StepRecord>, EngineError> {
         let mut records = Vec::new();
+
+        // ADR-627: the terminal gate verification is Debug's job
+        // (the planner stamps action_role=debug for it), so a
+        // write-mode run whose debug scope states verify=false
+        // can never finish ok — it used to spend the whole run
+        // and die ScopeDenied at the gate, with no prompt ever
+        // stating the restriction. Refuse before the planner,
+        // the baseline, or any patch, naming the fix. Chat mode
+        // never reaches the gate and is not refused; no scopes
+        // installed stays unrestricted, as in check_scope.
+        if self.mode.allows_writes() && !self.tool_scopes.is_empty() {
+            let debug_scope = self
+                .tool_scopes
+                .get("debug")
+                .copied()
+                .unwrap_or_else(|| RoleScope::default_for(&va_core::knowledge::Role::Debug));
+            if !debug_scope.verify {
+                let reason = DEBUG_VERIFY_FALSE_REASON.to_string();
+                let step = self.stats.steps;
+                self.emit(
+                    AgentEventKind::ScopeDenied {
+                        role: "debug".to_string(),
+                        tool: "verify".to_string(),
+                        reason: reason.clone(),
+                    },
+                    step,
+                    session,
+                );
+                return Err(EngineError::ScopeDenied {
+                    role: "debug".to_string(),
+                    tool: "verify".to_string(),
+                    reason,
+                });
+            }
+        }
 
         // The planner owns model calls, so it owns the reserve check —
         // but the engine owns the deadline. Hand it over once, up
@@ -6394,6 +6429,75 @@ mod tests {
         };
         assert!(engine.run(&mut session, &mut planner).is_ok());
         assert_ne!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn debug_verify_false_refuses_write_run_before_planner() {
+        use va_core::agent_roles::RoleScope;
+        // ADR-627: the terminal gate is Debug's verification, so a
+        // write-mode run whose debug scope states verify=false can
+        // never finish ok. It must refuse before the planner (and
+        // therefore before any model spend or patch), naming the
+        // fix, instead of dying at the gate after the whole run.
+        let repo = temp_repo("scope-debug-verify");
+        let path = repo.join("lib.rs");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let block = segment_blocks(&before).first().cloned().unwrap();
+        let op = PatchOp::new(block.hash, "fn a() {\n    let x = 2;\n    x\n}\n");
+        let mut scopes = std::collections::BTreeMap::new();
+        scopes.insert("code".to_string(), RoleScope::new(true, false));
+        scopes.insert("debug".to_string(), RoleScope::new(true, false));
+        let mut engine = Engine::new(&repo)
+            .with_max_steps(4)
+            .with_tool_scopes(scopes.clone());
+        let mut session = Session::new();
+        let mut planner = RolePlanner {
+            role: "code",
+            script: vec![
+                Action::Patch {
+                    path: PathBuf::from("lib.rs"),
+                    op,
+                },
+                Action::Done,
+            ],
+            index: 0,
+        };
+        match engine.run(&mut session, &mut planner) {
+            Err(EngineError::ScopeDenied { role, tool, reason }) => {
+                assert_eq!(role, "debug");
+                assert_eq!(tool, "verify");
+                assert!(
+                    reason.contains("verify=false") && reason.contains("terminal gate"),
+                    "reason must name the restriction and the gate: {reason}"
+                );
+            }
+            other => panic!("expected ScopeDenied before planning, got {other:?}"),
+        }
+        assert_eq!(planner.index, 0, "planner must never be called");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "a refused run must not touch the file"
+        );
+        // Chat mode never reaches the terminal gate, so the same
+        // scope map must not refuse a read-only run.
+        let mut chat_engine = Engine::new(&repo)
+            .with_max_steps(4)
+            .with_profile(ExecutionMode::Chat, LanguageLens::Rust)
+            .with_tool_scopes(scopes);
+        let mut chat_session = Session::new();
+        let mut chat_planner = RolePlanner {
+            role: "chat",
+            script: vec![Action::Done],
+            index: 0,
+        };
+        assert!(
+            chat_engine
+                .run(&mut chat_session, &mut chat_planner)
+                .is_ok(),
+            "chat mode must survive a debug verify=false scope"
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 

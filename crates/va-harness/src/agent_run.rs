@@ -2292,6 +2292,18 @@ pub fn preview_agent_run(
             }
         }
     }
+    // ADR-627: a write-mode run whose debug scope states
+    // verify=false is refused by the engine before any model
+    // spend (the terminal gate runs as debug); the preview
+    // states that refusal instead of would_run over a doomed
+    // config. An earlier refusal keeps its place.
+    if refusal.is_none() && mode.allows_writes() && !roles.role_scope("debug").verify {
+        refusal = Some(PreviewRefusal {
+            code: "scope_denied".to_string(),
+            message: crate::agent_events::DEBUG_VERIFY_FALSE_REASON.to_string(),
+            fix: "set debug tools.verify=true in .ai/agent_roles.json (or remove the restriction), then preview again".to_string(),
+        });
+    }
     let (mut estimate, mut basis) = estimate_cost(req, &roles, &advertised);
     // ADR-123: when the map named no model but the preview resolved
     // every used role from the assignment and each resolved model is
