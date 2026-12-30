@@ -6333,6 +6333,7 @@ fn run_computer_use_live(
                         "executed": report.batch.executed,
                         "verified": report.batch.verified_count,
                         "audit_entries": report.batch.audit.len(),
+                        "audit": serde_json::to_value(&report.batch.audit).unwrap_or_default(),
                         "stopped_reason": report.batch.stopped_reason,
                         "in_takeover": report.batch.in_takeover,
                         "actual_target": {
@@ -6565,6 +6566,10 @@ fn run_computer_use_dry_run(root: &Path, plan_path: &Path, json: bool) -> ExitCo
                 "executed": executed,
                 "verified": verified,
                 "audit_entries": audit_entries,
+                "audit": match &result {
+                    Ok(report) => serde_json::to_value(&report.audit).unwrap_or_default(),
+                    Err(_) => serde_json::json!([]),
+                },
                 "stopped_reason": stopped_reason,
                 "in_takeover": in_takeover,
                 "mutating_count": preflight.mutating_count,

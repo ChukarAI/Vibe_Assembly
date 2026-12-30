@@ -607,6 +607,47 @@ fn mutating_action_is_verified_with_differing_hashes() {
 // ---------- (j) audit JSONL ----------
 
 #[test]
+fn audit_receipts_state_index_intent_secondary_and_live() {
+    // ADR-625: receipts correlate and sequence: index,
+    // count, bounded intent, drag secondary coordinates,
+    // and live-vs-dry-run; legacy lines still load and
+    // incoherent observability fields refuse.
+    let mut driver = DryRunDriver::new(target());
+    let actions = vec![
+        ComputerAction::Drag {
+            from_x: 10.0,
+            from_y: 20.0,
+            to_x: 300.0,
+            to_y: 400.0,
+        },
+        ComputerAction::Type {
+            text: "secret-value".to_string(),
+        },
+    ];
+    let report = run(&mut driver, &policy(), &actions, &target(), true).unwrap();
+    assert_eq!(report.audit.len(), 2);
+    let drag = &report.audit[0];
+    assert_eq!(drag.action_index, Some(0));
+    assert_eq!(drag.action_count, Some(2));
+    assert_eq!(drag.secondary_coordinates, Some((300, 400)));
+    assert_eq!(drag.live, Some(false));
+    assert_eq!(drag.intent.as_deref(), Some("drag (10,20)->(300,400)"));
+    let typed = &report.audit[1];
+    assert_eq!(typed.action_index, Some(1));
+    assert_eq!(typed.intent.as_deref(), Some("type"));
+    assert!(!typed.action.contains("secret-value"));
+    // Legacy line without observability fields loads.
+    let legacy = "{\"timestamp_ms\":1,\"action\":\"{\\\"type\\\":\\\"screenshot\\\"}\",\"target_app\":\"TestApp\",\"window_title\":\"Doc\",\"coordinates\":null,\"decision\":\"allowed\",\"approver\":null,\"verified\":true,\"before_hash\":null,\"after_hash\":42}";
+    let entries = from_jsonl(legacy).unwrap();
+    assert_eq!(entries[0].action_index, None);
+    assert_eq!(entries[0].live, None);
+    // Incoherent index/count refuses on load.
+    let mut bad = report.audit[0].clone();
+    bad.action_index = Some(2);
+    assert!(from_jsonl(&to_jsonl(&[bad])).is_err());
+}
+
+#[test]
 fn audit_jsonl_round_trip_and_append() {
     let entries = vec![
         AuditEntry {
@@ -620,6 +661,12 @@ fn audit_jsonl_round_trip_and_append() {
             verified: true,
             before_hash: None,
             after_hash: Some(42),
+            session_id: None,
+            action_index: None,
+            action_count: None,
+            intent: None,
+            secondary_coordinates: None,
+            live: None,
         },
         AuditEntry {
             timestamp_ms: 34,
@@ -632,6 +679,12 @@ fn audit_jsonl_round_trip_and_append() {
             verified: true,
             before_hash: Some(1),
             after_hash: Some(2),
+            session_id: None,
+            action_index: None,
+            action_count: None,
+            intent: None,
+            secondary_coordinates: None,
+            live: None,
         },
     ];
     let text = to_jsonl(&entries);
@@ -808,6 +861,12 @@ fn audit_entry_decision_verification_and_redaction_incoherence_fail_closed() {
         verified: true,
         before_hash: Some(1),
         after_hash: Some(2),
+        session_id: None,
+        action_index: None,
+        action_count: None,
+        intent: None,
+        secondary_coordinates: None,
+        live: None,
     };
     assert_eq!(
         from_jsonl(&to_jsonl(std::slice::from_ref(&base))).unwrap(),

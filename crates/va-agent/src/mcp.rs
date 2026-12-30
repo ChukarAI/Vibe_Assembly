@@ -4895,6 +4895,10 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 "reasons": reasons,
                 "executed": executed,
                 "audit_entries": audit_entries,
+                "audit": match &result {
+                    Ok(report) => serde_json::to_value(&report.audit).unwrap_or(Value::Null),
+                    Err(_) => json!([]),
+                },
                 "stopped_reason": stopped_reason,
                 "dry_run": true
             });
@@ -4999,6 +5003,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                                 "executed": report.batch.executed,
                                 "verified": report.batch.verified_count,
                                 "audit_entries": report.batch.audit.len(),
+                                "audit": serde_json::to_value(&report.batch.audit).unwrap_or(Value::Null),
                                 "stopped_reason": report.batch.stopped_reason,
                                 "in_takeover": report.batch.in_takeover,
                                 "actual_target": {

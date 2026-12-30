@@ -1082,6 +1082,28 @@ pub struct AuditEntry {
     pub before_hash: Option<u64>,
     /// Frame hash captured after the action, when verification ran.
     pub after_hash: Option<u64>,
+    /// Live session this entry belongs to (ADR-625).
+    /// Absent in legacy lines and dry-run entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Zero-based position in the batch (ADR-625).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_index: Option<usize>,
+    /// Batch size (ADR-625).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_count: Option<usize>,
+    /// Bounded progress label (ADR-625): what was aimed
+    /// at, derived from the action kind and coordinates,
+    /// never from typed text or keys. At most 48 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    /// Physical secondary coordinates (drag end).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_coordinates: Option<(i32, i32)>,
+    /// True for a live batch, false for dry-run.
+    /// Absent in legacy lines: unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<bool>,
 }
 
 /// The one audit-entry shape every writer leaves (ADR-302),
@@ -1117,6 +1139,32 @@ pub fn validate_audit_entry(entry: &AuditEntry) -> Result<(), String> {
     if let Some(approver) = &entry.approver {
         if approver.trim().is_empty() {
             return refuse("approver is blank; a blank approver is nobody".to_string());
+        }
+    }
+    // ADR-625 observability coherence.
+    if let Some(session) = &entry.session_id {
+        if session.trim().is_empty() || session.chars().any(|c| c.is_control()) {
+            return refuse("session_id is blank or carries control characters".to_string());
+        }
+    }
+    match (entry.action_index, entry.action_count) {
+        (Some(index), Some(count)) if count == 0 || index >= count => {
+            return refuse(format!(
+                "action_index {index} is outside action_count {count}"
+            ));
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return refuse(
+                "action_index and action_count state together or not at all".to_string(),
+            );
+        }
+        _ => {}
+    }
+    if let Some(intent) = &entry.intent {
+        if intent.is_empty() || intent.len() > 48 || intent.chars().any(|c| c.is_control()) {
+            return refuse(
+                "intent is empty, over 48 bytes, or carries control characters".to_string(),
+            );
         }
     }
     // The action kind, when the record states it in the JSON
@@ -1430,12 +1478,44 @@ pub struct BatchReport {
     pub verified_count: usize,
 }
 
+/// Bounded progress label for one action (ADR-625):
+/// kind plus physical target, never typed text or keys.
+pub fn action_intent(
+    action: &ComputerAction,
+    coordinates: Option<(i32, i32)>,
+    secondary: Option<(i32, i32)>,
+) -> String {
+    let kind = match action {
+        ComputerAction::Screenshot => "screenshot",
+        ComputerAction::Move { .. } => "move",
+        ComputerAction::Click { .. } => "click",
+        ComputerAction::DoubleClick { .. } => "double_click",
+        ComputerAction::Drag { .. } => "drag",
+        ComputerAction::Scroll { .. } => "scroll",
+        ComputerAction::Keypress { .. } => "keypress",
+        ComputerAction::Type { .. } => "type",
+        ComputerAction::Wait { .. } => "wait",
+        ComputerAction::Takeover { .. } => "takeover",
+    };
+    let label = match (coordinates, secondary) {
+        (Some((x, y)), Some((x2, y2))) => format!("{kind} ({x},{y})->({x2},{y2})"),
+        (Some((x, y)), None) => format!("{kind} at ({x},{y})"),
+        _ => kind.to_string(),
+    };
+    label.chars().take(48).collect()
+}
+
 /// Executes validated batches through a [`DesktopDriver`] under a
 /// read-only [`SafetyPolicy`]. See the module docs for the
 /// prompt-injection boundary this `&SafetyPolicy` signature enforces.
 #[derive(Debug)]
 pub struct ComputerUseRunner {
     started: Instant,
+    session_id: Option<String>,
+    live: bool,
+    current_index: usize,
+    current_count: usize,
+    current_secondary: Option<(i32, i32)>,
 }
 
 impl Default for ComputerUseRunner {
@@ -1449,7 +1529,20 @@ impl ComputerUseRunner {
     pub fn new() -> Self {
         Self {
             started: Instant::now(),
+            session_id: None,
+            live: false,
+            current_index: 0,
+            current_count: 0,
+            current_secondary: None,
         }
+    }
+
+    /// State the live session these receipts belong to
+    /// (ADR-625); dry-run runners leave it unset.
+    pub fn with_live_session(mut self, session_id: &str) -> Self {
+        self.session_id = Some(session_id.to_string());
+        self.live = true;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1478,6 +1571,12 @@ impl ComputerUseRunner {
             verified,
             before_hash,
             after_hash,
+            session_id: self.session_id.clone(),
+            action_index: (self.current_count > 0).then_some(self.current_index),
+            action_count: (self.current_count > 0).then_some(self.current_count),
+            intent: Some(action_intent(action, coordinates, self.current_secondary)),
+            secondary_coordinates: self.current_secondary,
+            live: Some(self.live),
         }
     }
 
@@ -1496,7 +1595,7 @@ impl ComputerUseRunner {
     /// screenshots are captured at all and non-takeover actions are skipped.
     #[allow(clippy::too_many_arguments)]
     pub fn run_batch(
-        &self,
+        &mut self,
         driver: &mut dyn DesktopDriver,
         policy: &SafetyPolicy,
         actions: &[ComputerAction],
@@ -1534,6 +1633,13 @@ impl ComputerUseRunner {
             });
         }
 
+        self.current_count = actions.len();
+        self.current_index = 0;
+        self.current_secondary = secondary_points
+            .first()
+            .copied()
+            .flatten()
+            .map(|p| (p.x, p.y));
         let preflight = policy.preflight(actions, target);
         match preflight.decision {
             PolicyDecision::Denied => {
@@ -1589,6 +1695,8 @@ impl ComputerUseRunner {
         };
 
         for (index, action) in actions.iter().enumerate() {
+            self.current_index = index;
+            self.current_secondary = secondary_points[index].map(|p| (p.x, p.y));
             if aborted.load(Ordering::SeqCst) {
                 report.stopped_reason = Some("aborted".to_string());
                 break;

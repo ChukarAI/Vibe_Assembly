@@ -47,10 +47,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::computer_use::{
-    append_audit_jsonl, audit_action_json, is_sensitive_target, refuse_symlink_or_non_regular,
-    AuditEntry, BatchReport, ComputerAction, ComputerUseError, ComputerUseRunner, DesktopDriver,
-    MouseButton, PhysicalPoint, SafetyPolicy, ScreenRect, ScreenshotFrame, ScreenshotScale,
-    TargetContext,
+    action_intent, append_audit_jsonl, audit_action_json, is_sensitive_target,
+    refuse_symlink_or_non_regular, AuditEntry, BatchReport, ComputerAction, ComputerUseError,
+    ComputerUseRunner, DesktopDriver, MouseButton, PhysicalPoint, SafetyPolicy, ScreenRect,
+    ScreenshotFrame, ScreenshotScale, TargetContext,
 };
 
 /// Explicit per-session live enable. `enabled: false` (the default)
@@ -138,6 +138,39 @@ impl IndicatorGuard {
             "app_name": self.app_name,
             "note": "live computer-use control; create the stop file or kill the process to halt",
         });
+        self.write_body(&body)
+    }
+
+    /// ADR-625: progress bubble state, rewritten before
+    /// each mutating action so an observer sees which
+    /// action of how many is about to run and its bounded
+    /// intent label, never typed text.
+    fn write_progress(
+        &self,
+        action_index: usize,
+        action_count: usize,
+        intent: &str,
+    ) -> Result<(), ComputerUseError> {
+        if self.path.is_none() {
+            return Ok(());
+        }
+        let body = serde_json::json!({
+            "state": "live",
+            "session_id": self.session_id,
+            "app_name": self.app_name,
+            "action_index": action_index,
+            "action_count": action_count,
+            "intent": intent,
+            "note": "live computer-use control; create the stop file or kill the process to halt",
+        });
+        self.write_body(&body)
+    }
+
+    fn write_body(&self, body: &serde_json::Value) -> Result<(), ComputerUseError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        refuse_symlink_or_non_regular(path, "live indicator")?;
         std::fs::write(path, body.to_string()).map_err(|e| {
             ComputerUseError::DriverFailed(format!(
                 "cannot write live indicator {}: {e}; live input refuses without its visible indicator",
@@ -169,6 +202,9 @@ struct FocusGuardDriver<'a> {
     proven_app: String,
     allowed_apps: Vec<String>,
     allowed_domains: Vec<String>,
+    indicator: IndicatorGuard,
+    action_count: usize,
+    executed: usize,
 }
 
 impl FocusGuardDriver<'_> {
@@ -237,6 +273,19 @@ impl DesktopDriver for FocusGuardDriver<'_> {
         secondary: Option<PhysicalPoint>,
     ) -> Result<(), ComputerUseError> {
         self.prove_focus()?;
+        // ADR-625: state progress before the mutating
+        // action lands; a failed indicator write refuses
+        // the input, like the initial live write.
+        if action.tier() == crate::computer_use::ActionTier::Mutating {
+            let intent = action_intent(
+                action,
+                primary.map(|p| (p.x, p.y)),
+                secondary.map(|p| (p.x, p.y)),
+            );
+            self.indicator
+                .write_progress(self.executed, self.action_count, &intent)?;
+            self.executed += 1;
+        }
         self.inner.execute_physical(action, primary, secondary)
     }
 
@@ -513,6 +562,12 @@ pub fn run_live_batch(
                     verified: false,
                     before_hash: None,
                     after_hash: None,
+                    session_id: Some(enable.session_id.clone()),
+                    action_index: Some(0),
+                    action_count: Some(actions.len()),
+                    intent: Some(action_intent(first, None, None)),
+                    secondary_coordinates: None,
+                    live: Some(true),
                 }]
             })
             .unwrap_or_default();
@@ -617,22 +672,32 @@ pub fn run_live_batch(
             proven_app: actual.app_name.clone(),
             allowed_apps: enable.allowed_apps.clone(),
             allowed_domains: enable.allowed_domains.clone(),
+            indicator: IndicatorGuard {
+                path: enable.indicator_path.clone(),
+                session_id: enable.session_id.clone(),
+                app_name: actual.app_name.clone(),
+                armed: false,
+            },
+            action_count: actions.len(),
+            executed: 0,
         };
-        let result = ComputerUseRunner::new().run_batch(
-            &mut guarded,
-            &policy,
-            actions,
-            &target,
-            true,
-            Some(if enable.approver.is_empty() {
-                "live-enable"
-            } else {
-                enable.approver.as_str()
-            }),
-            aborted,
-            &ScreenshotScale::uniform(1.0),
-            &bounds,
-        );
+        let result = ComputerUseRunner::new()
+            .with_live_session(&enable.session_id)
+            .run_batch(
+                &mut guarded,
+                &policy,
+                actions,
+                &target,
+                true,
+                Some(if enable.approver.is_empty() {
+                    "live-enable"
+                } else {
+                    enable.approver.as_str()
+                }),
+                aborted,
+                &ScreenshotScale::uniform(1.0),
+                &bounds,
+            );
         watcher_done.store(true, Ordering::SeqCst);
         result
     });
