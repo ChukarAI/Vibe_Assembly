@@ -5008,6 +5008,25 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         broken_marker.is_some(),
         catalogue_only,
     );
+    // ADR-618: something answering TCP with an answered-but-
+    // refused assignment detail (401 credential, 5xx, wrong
+    // service) names its own fix; only an unclassified
+    // listener keeps the check-what-listens wording. The
+    // next_action code stays `fix_router_endpoint`.
+    let answered_fix = if tcp_unusable && next_action == "fix_router_endpoint" {
+        assignment
+            .as_ref()
+            .and_then(|a| a.detail.as_deref())
+            .and_then(va_core::agent_errors::router_answered_fix)
+    } else {
+        None
+    };
+    let next_action_detail = match &answered_fix {
+        Some(fix) => format!(
+            "the Router answered but refused the assignment request: {fix}, then re-run `up`"
+        ),
+        None => next_action_detail.to_string(),
+    };
 
     if json {
         let mut payload = serde_json::json!({
@@ -5231,6 +5250,13 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     } else if catalogue_only {
         println!(
             "   {}Router:{}     {}⚠ Catalogue only at {} — GET /v1/models answered but GET /v1/assignment did not; not assignment-grade readiness{}",
+            style.dim, style.reset, style.yellow, endpoint, style.reset
+        );
+    } else if tcp_unusable && answered_fix.is_some() {
+        // ADR-618: an answered refusal is not "not a working
+        // Router"; the Next line names the binding fix.
+        println!(
+            "   {}Router:{}     {}⚠ Router answered at {} but refused the assignment request{}",
             style.dim, style.reset, style.yellow, endpoint, style.reset
         );
     } else if tcp_unusable {

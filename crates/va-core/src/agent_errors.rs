@@ -212,6 +212,82 @@ pub fn router_answered_fix(detail: &str) -> Option<String> {
     None
 }
 
+/// ADR-618 (wave 533): the fix for a completion that failed
+/// mid-run because something answered, classified only from
+/// the heads this workspace's own completion client stamps
+/// (`gateway returned <status> - ...` credential refusal,
+/// `gateway returned <status>: ...` upstream-relayed body,
+/// `provider returned <status> - ...` direct-provider key,
+/// `chat/anthropic completion failed with HTTP <status>:`),
+/// wherever the planner's wrapper (`Vibe Router chat
+/// completion failed (tried ...): ...`) carries them. The
+/// earliest head decides; everything after its status is
+/// quoted body and never restates it. `None` for transport
+/// silence, where starting a Router is still the fix. The
+/// relayed-body form never prescribes the Router credential
+/// (ADR-181): the upstream reason rides in the error itself.
+pub fn router_completion_answered_fix(error: &str) -> Option<String> {
+    // (head, whether the head is a credential prescription
+    // form, whether it is the direct-provider form)
+    const HEADS: [(&str, bool, bool); 4] = [
+        ("gateway returned ", true, false),
+        ("provider returned ", true, true),
+        ("chat completion failed with HTTP ", false, false),
+        ("anthropic completion failed with HTTP ", false, true),
+    ];
+    let mut earliest: Option<(usize, usize, bool, bool)> = None;
+    for (head, prescription, provider) in HEADS {
+        if let Some(start) = error.find(head) {
+            let candidate = (start, start + head.len(), prescription, provider);
+            if earliest.is_none_or(|(at, _, _, _)| start < at) {
+                earliest = Some(candidate);
+            }
+        }
+    }
+    let (_, digits, prescription, provider) = earliest?;
+    let bytes = error.as_bytes();
+    let digit_run = bytes[digits..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digit_run != 3 {
+        return None;
+    }
+    let status: u16 = error[digits..digits + 3].parse().ok()?;
+    if !(100..=599).contains(&status) {
+        return None;
+    }
+    let rest = &error[digits + 3..];
+    let offline = "`vibe-assembly run --offline-mock` works with no Router";
+    if prescription && rest.starts_with(" - ") {
+        return Some(if provider {
+            format!(
+                "the provider answered but refused the credential: check the API key saved for this provider; {offline}"
+            )
+        } else if status == 401 || status == 403 {
+            format!(
+                "the Router is running but refused the credential: set VIBE_ROUTER_TOKEN or VIBE_ROUTER_API_KEY to the token your Router expects (or unset a stale one), or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a Router that accepts it; {offline}"
+            )
+        } else {
+            format!(
+                "the Router answered but the completion failed: check the Router logs / upstream quota for that status and retry, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a healthy Router; {offline}"
+            )
+        });
+    }
+    if rest.starts_with(':') {
+        return Some(if provider && (status == 401 || status == 403) {
+            format!(
+                "the provider answered but refused the credential: check the API key saved for this provider; {offline}"
+            )
+        } else {
+            format!(
+                "the Router answered but the completion failed upstream: check the Router logs / upstream quota for that status and retry, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a healthy Router; {offline}"
+            )
+        });
+    }
+    None
+}
+
 /// The HTTP status in an answered-but-refused detail of the
 /// writers' own shapes: `<path> returned HTTP <status>`
 /// (models fetch), `gateway returned HTTP <status>` and
@@ -464,6 +540,56 @@ mod tests {
             "some prose mentioning HTTP 401",
         ] {
             assert!(router_answered_fix(silent).is_none(), "{silent}");
+        }
+    }
+
+    #[test]
+    fn router_completion_answered_fix_classifies_mid_run_shapes() {
+        // ADR-618 (wave 533): the completion client's own
+        // answered heads, wrapped by the planner, name their
+        // fix; transport silence and quoted body text do not.
+        let auth = router_completion_answered_fix(
+            "aborted: Vibe Router chat completion failed (tried gpt-4o-mini): gateway returned 401 - set VIBE_ROUTER_TOKEN, VIBE_ROUTER_API_KEY, or place .vibe_router_token in the workspace (gateway said: {})",
+        )
+        .expect("401 answered");
+        assert!(
+            auth.contains("VIBE_ROUTER_TOKEN") && !auth.contains("start your"),
+            "{auth}"
+        );
+        // Upstream-relayed body: logs/quota, never the token.
+        let relayed = router_completion_answered_fix(
+            "Vibe Router chat completion failed (tried x): gateway returned 403: {\"error\":{\"code\":\"upstream_error\"}}",
+        )
+        .expect("403 relayed");
+        assert!(
+            relayed.contains("Router logs") && !relayed.contains("VIBE_ROUTER_TOKEN"),
+            "{relayed}"
+        );
+        let provider = router_completion_answered_fix(
+            "Vibe Router chat completion failed (tried x): provider returned 403 - check the API key saved for this provider",
+        )
+        .expect("provider answered");
+        assert!(provider.contains("API key"), "{provider}");
+        let anthropic = router_completion_answered_fix(
+            "Vibe Router chat completion failed (tried x): anthropic completion failed with HTTP 401: bad key",
+        )
+        .expect("anthropic answered");
+        assert!(anthropic.contains("API key"), "{anthropic}");
+        let quota = router_completion_answered_fix(
+            "Vibe Router chat completion failed (tried x): chat completion failed with HTTP 429: rate limited",
+        )
+        .expect("429 answered");
+        assert!(quota.contains("upstream quota"), "{quota}");
+        for silent in [
+            "Vibe Router chat completion failed (tried x): connect: Connection refused (os error 111)",
+            "Vibe Router chat completion failed (tried x): read: timed out",
+            "some prose mentioning gateway returned 401",
+            "gateway returned 4010 - set VIBE_ROUTER_TOKEN",
+        ] {
+            assert!(
+                router_completion_answered_fix(silent).is_none(),
+                "{silent}"
+            );
         }
     }
 

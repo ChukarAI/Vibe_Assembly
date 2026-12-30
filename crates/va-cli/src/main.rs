@@ -2357,21 +2357,22 @@ fn no_workspace_error(start: &Path, json: bool) -> ExitCode {
 
 /// The next step after a live execution dies on Router transport
 /// (ADR-152), or `None` when the error is not transport-shaped.
-fn router_transport_fix(error: &str) -> Option<&'static str> {
-    // ADR-617: an upstream that answered with an HTTP status
-    // mid-run (429/500/...) is running; prescribing a start
-    // is a forced guess. Only transport silence does.
-    if error.contains("chat completion failed with HTTP ") {
-        return Some(
-            "Fix: the Router answered but the completion failed upstream — check the Router logs / upstream quota for that status and retry, or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a healthy Router; `vibe-assembly run --offline-mock` works with no Router.",
-        );
+fn router_transport_fix(error: &str) -> Option<String> {
+    // ADR-617/618: an upstream that answered mid-run is
+    // running; prescribing a start is a forced guess. The
+    // shared classifier reads the completion client's own
+    // answered heads (credential refusal, upstream-relayed
+    // body, provider key, HTTP status); only transport
+    // silence prescribes starting a Router.
+    if let Some(fix) = va_core::agent_errors::router_completion_answered_fix(error) {
+        return Some(format!("Fix: {fix}."));
     }
     let transport = error.contains("Connection refused")
         || error.contains("Vibe Router chat completion failed")
         || error.contains("router_unreachable");
-    transport.then_some(
-        "Fix: start your Vibe Router or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`vibe-assembly up` only probes); `vibe-assembly run --offline-mock` works with no Router.",
-    )
+    transport.then(|| {
+        "Fix: start your Vibe Router or point VIBE_ROUTER_URL / VIBE_ROUTER_HOST+VIBE_ROUTER_PORT at a running one (`vibe-assembly up` only probes); `vibe-assembly run --offline-mock` works with no Router.".to_string()
+    })
 }
 
 fn run_models(root: &Path, p: &Palette, json: bool) -> ExitCode {
@@ -4284,6 +4285,12 @@ fn run_prompt(
             }
             Err(e) => {
                 eprintln!(" {}✗ {}{}", p.red, e, p.reset);
+                // ADR-618: chat mode names the same binding
+                // fix the engine path does; an answered
+                // refusal is never left to guesswork.
+                if let Some(fix) = router_transport_fix(&e.to_string()) {
+                    eprintln!(" {}{}{}", p.dim, fix, p.reset);
+                }
                 ExitCode::from(1)
             }
         };
@@ -5156,7 +5163,7 @@ fn run_chat(
         if let Err(e) = live_router_preflight(root) {
             println!(" {}✗ {}{}", p.red, e, p.reset);
             println!(
-                " {}The question was not sent or saved. Start your Router and ask again, or /exit.{}\n",
+                " {}The question was not sent or saved. Fix the cause above and ask again, or /exit.{}\n",
                 p.dim, p.reset
             );
             continue;
@@ -5265,7 +5272,13 @@ fn run_chat(
                 print_run_meter(&p, surface.estimate_tokens(), &context, compacted as u32);
             }
             Err(e) => {
-                eprintln!(" {}✗ {}{}\n", p.red, e, p.reset);
+                eprintln!(" {}✗ {}{}", p.red, e, p.reset);
+                // ADR-618: the binding fix rides here too.
+                if let Some(fix) = router_transport_fix(&e.to_string()) {
+                    eprintln!(" {}{}{}\n", p.dim, fix, p.reset);
+                } else {
+                    eprintln!();
+                }
                 let notice =
                     ChatMessage::new(ChatRole::System, format!("Read-only query failed: {e}"))
                         .with_call(planner.last_model_call.clone());

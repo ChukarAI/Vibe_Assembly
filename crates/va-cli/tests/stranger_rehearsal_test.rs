@@ -415,3 +415,163 @@ fn answered_but_refused_router_names_its_own_fix_on_doctor_and_models() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn answered_but_refused_router_names_its_own_fix_on_up_and_mid_run() {
+    // ADR-618 (wave 533 adjacent hunt on ADR-617): `up` still
+    // prescribed starting a Router that answered 401 (the
+    // ADR-617 residual), a mid-run completion auth refusal
+    // (`gateway returned 401 - set VIBE_ROUTER_TOKEN...`)
+    // received the start-your-Router fix contradicting its
+    // own error, chat mode printed no fix at all, and the
+    // interactive chat pre-flight refusal told the caller to
+    // start a Router that had just answered.
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    let base = std::env::temp_dir().join(format!("va-stranger-answered-up-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (ok, out, err) = run_cli(&base, &["init", "."]);
+    assert!(ok, "init failed: {out} {err}");
+
+    // Every path answers 401: a running Router refusing the
+    // credential, never silence.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+        }
+    });
+    let against = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(args)
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", format!("http://127.0.0.1:{port}"))
+            .env_remove("VIBE_ROUTER_TOKEN")
+            .env_remove("VIBE_ROUTER_API_KEY")
+            .output()
+            .expect("run vibe-assembly");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    for args in [&["up", "--json"][..], &["up"][..]] {
+        let combined = against(args);
+        assert!(
+            combined.contains("VIBE_ROUTER_TOKEN"),
+            "{args:?} must name the credential fix: {combined}"
+        );
+        assert!(
+            !combined.contains("start your Vibe Router")
+                && !combined.contains("not a working Router")
+                && !combined.contains("Start your Router"),
+            "{args:?} must not prescribe starting a running Router: {combined}"
+        );
+    }
+
+    // Interactive chat: the question is refused by the 401
+    // pre-flight; the loop line must not say start it.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+        .args(["chat", "--lang", "rust"])
+        .current_dir(&base)
+        .env("VIBE_ROUTER_URL", format!("http://127.0.0.1:{port}"))
+        .env_remove("VIBE_ROUTER_TOKEN")
+        .env_remove("VIBE_ROUTER_API_KEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn chat");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"hello\n/exit\n")
+        .unwrap();
+    let output = child.wait_with_output().expect("chat exits");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("not sent or saved")
+            && combined.contains("VIBE_ROUTER_TOKEN")
+            && !combined.contains("Start your Router"),
+        "chat refusal must name the credential fix, not a start: {combined}"
+    );
+
+    // Catalogue answers, completions refuse 401 mid-run: the
+    // execution error's fix names the credential, in code and
+    // chat mode alike.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buf = [0u8; 16384];
+            let read = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..read]);
+            if request.starts_with("GET /v1/models") {
+                let body = "{\"object\":\"list\",\"data\":[{\"id\":\"stub-model\"}]}";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        }
+    });
+    let against = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vibe-assembly"))
+            .args(args)
+            .current_dir(&base)
+            .env("VIBE_ROUTER_URL", format!("http://127.0.0.1:{port}"))
+            .env_remove("VIBE_ROUTER_TOKEN")
+            .env_remove("VIBE_ROUTER_API_KEY")
+            .output()
+            .expect("run vibe-assembly");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    for args in [
+        &[
+            "prompt",
+            "Add a health endpoint",
+            "--mode",
+            "code",
+            "--json",
+        ][..],
+        &["prompt", "hello", "--mode", "chat"][..],
+    ] {
+        let combined = against(args);
+        assert!(
+            combined.contains("gateway returned 401")
+                && combined.contains("Fix:")
+                && combined.contains("VIBE_ROUTER_TOKEN")
+                && !combined.contains("start your Vibe Router"),
+            "{args:?} mid-run auth refusal must name the credential fix: {combined}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
