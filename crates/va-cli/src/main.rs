@@ -3179,6 +3179,25 @@ fn run_doctor(
         ));
     }
 
+    // Stated role scopes can finish a run (ADR-628): a
+    // debug verify=false scope refuses every write-mode
+    // run before planning (ADR-627) while this doctor
+    // certified the workspace healthy; judged through
+    // the one census both doctors and `up` use. The
+    // check rides only when a stated scope dooms a run,
+    // so a clean report keeps its shape.
+    let role_scope_errors = va_agent::doctor::stated_role_scope_errors(root);
+    if !role_scope_errors.is_empty() {
+        checks.push((
+            "fail",
+            "stated role scopes".to_string(),
+            format!(
+                "{}; set debug tools.verify=true in .ai/agent_roles.json (or remove the tools restriction), then re-run `vibe-assembly doctor --json`",
+                role_scope_errors.join("; ")
+            ),
+        ));
+    }
+
     if json {
         // ADR-163: same checks, machine-readable, exit code unchanged.
         let failures = checks

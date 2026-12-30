@@ -118,6 +118,30 @@ pub fn stated_core_contract_errors(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// ADR-628: the stated role tool scopes, judged where
+/// readiness is certified. The engine refuses every
+/// write-mode run up front when the debug scope states
+/// verify=false (ADR-627), because the terminal gate
+/// verification runs as debug, but both doctors and `up`
+/// certified the same workspace healthy and ready, so the
+/// first refusal arrived only after the operator trusted
+/// the pre-flight. The judge is the preview's own
+/// (`role_scope("debug").verify`): an absent map or entry
+/// keeps the default verify=true, and a map that does not
+/// parse is already failed by the role-map check, so this
+/// census stays silent for it — one verdict per file.
+/// Restricted but runnable scopes (a patch=false coder, a
+/// verify-only debug) are not flagged: those runs finish.
+pub fn stated_role_scope_errors(root: &Path) -> Vec<String> {
+    match load_agent_roles(root) {
+        Ok(Some(roles)) if !roles.role_scope("debug").verify => vec![
+            "role `debug` has verify=false in its .ai/agent_roles.json tool scope, but the terminal gate verification runs as debug, so every write-mode run is refused before planning and can never finish ok (ADR-627)"
+                .to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// One pre-flight check.
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheck {
@@ -684,6 +708,21 @@ fn run_doctor_checks_with_assignment(
             "ticket_contract_consistent",
             error,
             "fix .ai/active_task.md as the detail names (or restore it), then re-run `vibe-assembly-agent doctor --json`",
+        ));
+    }
+
+    // 2i. Stated role scopes can finish a run (ADR-628):
+    // a debug verify=false scope dooms every write-mode
+    // run at the terminal gate (ADR-627) while this
+    // doctor certified the workspace. The check rides
+    // only on the failure, so a clean report keeps its
+    // shape.
+    let role_scope_errors = stated_role_scope_errors(root);
+    if !role_scope_errors.is_empty() {
+        checks.push(DoctorCheck::fail(
+            "stated_role_scopes",
+            role_scope_errors.join("; "),
+            "set debug tools.verify=true in .ai/agent_roles.json (or remove the tools restriction), then re-run `vibe-assembly-agent doctor --json`",
         ));
     }
 

@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1814 tests in the workspace (1812 passing locally; the 2
+**Current status:** 1815 tests in the workspace (1813 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1317,7 +1317,9 @@ certifying absence, ADR-443). A role that tries to exceed its scope fails closed
 `debug` with `verify: false` in a write mode, because the terminal
 gate verification runs as debug, so the run could never finish ok —
 it refuses up front naming the fix instead of dying at the gate
-after the whole run (ADR-627); chat mode is unaffected.
+after the whole run (ADR-627); chat mode is unaffected. Both
+doctors and `up` flag the same stated shape before any run
+(ADR-628), so pre-flight never certifies it ready.
 
 **Discover models.** The outer agent searches the internet and checks the
 Router's live list; Assembly exposes the list and recommends from it, it
@@ -1531,6 +1533,10 @@ contract violation),
 missing beside a stated .ai/ or its ticket contract is violated,
 which fails naming the violation; the agent doctor and up
 judge it as status and the human doctor already did),
+`stated_role_scopes` (only when the stated debug tool scope has
+verify=false, which fails naming the restriction because the
+terminal gate verification runs as debug and every write-mode
+run refuses before planning; both doctors and up judge it),
 `caps_set`,
 `depth_sane`, `gate_scope` (which
 workspace members the canonical gate covers), `gate_toolchain` (the
@@ -1792,7 +1798,7 @@ produces them:
 | run result, `runs` rows, `status`, run summary | `resume`, `resume_with_different_model`, `fix_task_then_resume`, `raise_budget_then_resume`, `inspect`, `none_complete` |
 | `doctor` | `init_workspace`, `inspect`, `fix_doctor_check`, `fix_doctor_probe`, `doctor_probe`, `run_task` |
 | human `doctor --json` | `fix_doctor_checks`, `pin_roles_or_start_router`, `start_router`, `run_task` |
-| `up` | `init_workspace`, `inspect`, `none_live`, `pin_roles_or_start_router`, `fix_router_endpoint`, `fix_core_contract_files`, `fix_ticket_contract`, `fix_current_state_singletons`, `fix_session_trajectory`, `fix_model_files`, `fix_per_mode_model_files`, `fix_prompt_registries`, `fix_run_configuration`, `fix_local_offer_record`, `fix_local_configuration`, `accept_local_or_start_router`, `start_router_or_offline_mock` |
+| `up` | `init_workspace`, `inspect`, `none_live`, `pin_roles_or_start_router`, `fix_router_endpoint`, `fix_core_contract_files`, `fix_ticket_contract`, `fix_current_state_singletons`, `fix_session_trajectory`, `fix_model_files`, `fix_role_scopes`, `fix_per_mode_model_files`, `fix_prompt_registries`, `fix_run_configuration`, `fix_local_offer_record`, `fix_local_configuration`, `accept_local_or_start_router`, `start_router_or_offline_mock` |
 | human `models --json` | `run_task`, `pin_roles_or_start_router`, `start_router`, `inspect` |
 | `incident-record` / `incident-list` | `search_prior_art` |
 | `archive-baseline` | `record_baseline`, `run_canary`, `none` |
@@ -1911,7 +1917,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1814 tests (1812 passing locally; 2 pre-existing sandbox
+Current workspace: **1815 tests (1813 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

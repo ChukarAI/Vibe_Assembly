@@ -4677,6 +4677,7 @@ pub fn up_next_action(
     ticket_contract_invalid: bool,
     current_state_singletons_invalid: bool,
     session_trajectory_invalid: bool,
+    role_scopes_invalid: bool,
     workspace_present: bool,
     broken_marker: bool,
     catalogue_only: bool,
@@ -4741,6 +4742,13 @@ pub fn up_next_action(
     // no surface binds whole. The stated field and file
     // are named in the current_state_singletons and
     // stated_session_trajectory details.
+    // ADR-628: a stated debug verify=false tool scope is
+    // a first fix too, ahead of every endpoint verdict;
+    // the engine refuses every write-mode run over it
+    // before planning (ADR-627) and both doctors fail
+    // it, so `up` must not certify readiness over a
+    // scope no write run can finish under. The stated
+    // restriction is named in the role_scopes detail.
     if broken_marker {
         (
             "inspect",
@@ -4775,6 +4783,11 @@ pub fn up_next_action(
         (
             "fix_model_files",
             "a stated model file cannot bind (named in the model_files detail): fix the named .ai/model_combo.txt, .ai/model_knowledge.json, or .ai/agent_roles.json, or delete it to use the defaults its detail states, then re-run `up`; both doctors fail it and `models` refuses the workspace until then",
+        )
+    } else if role_scopes_invalid {
+        (
+            "fix_role_scopes",
+            "a stated role tool scope cannot finish a write-mode run (named in the role_scopes detail): set debug tools.verify=true in .ai/agent_roles.json (or remove the tools restriction), then re-run `up`; both doctors fail it and every write-mode run refuses before planning until then",
         )
     } else if per_mode_model_files_invalid {
         (
@@ -5067,6 +5080,13 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
     let current_state_singletons_invalid = current_state_singleton_error.is_some();
     let session_trajectory_error = va_core::state::misplaced_session_file_error(root);
     let session_trajectory_invalid = session_trajectory_error.is_some();
+    // ADR-628: judge the stated role tool scopes the
+    // same way, through the one census both doctors use:
+    // a debug verify=false scope refuses every write-mode
+    // run before planning (ADR-627), never a ready
+    // workspace.
+    let role_scope_errors = crate::doctor::stated_role_scope_errors(root);
+    let role_scopes_invalid = !role_scope_errors.is_empty();
     let config_invalid = local_config_invalid
         || run_config_invalid
         || prompt_registries_invalid
@@ -5076,7 +5096,8 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         || model_files_invalid
         || ticket_contract_invalid
         || current_state_singletons_invalid
-        || session_trajectory_invalid;
+        || session_trajectory_invalid
+        || role_scopes_invalid;
     let (next_action, next_action_detail) = up_next_action(
         router_live,
         tcp_unusable,
@@ -5091,6 +5112,7 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         ticket_contract_invalid,
         current_state_singletons_invalid,
         session_trajectory_invalid,
+        role_scopes_invalid,
         workspace_present,
         broken_marker.is_some(),
         catalogue_only,
@@ -5286,6 +5308,16 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
             payload["stated_session_trajectory"] = serde_json::json!({
                 "status": "invalid_configuration",
                 "detail": error,
+            });
+        }
+        // ADR-628: the role-scope verdict rides only when
+        // a stated scope dooms every write-mode run, the
+        // stated_session_trajectory shape; a clean report
+        // keeps its exact payload.
+        if role_scopes_invalid {
+            payload["role_scopes"] = serde_json::json!({
+                "status": "invalid_configuration",
+                "detail": role_scope_errors.join("; "),
             });
         }
         println!(
@@ -5485,6 +5517,16 @@ pub fn run_up(root: &Path, profile: Option<&str>, json: bool, style: &Style) -> 
         println!(
             "   {}Session trajectory:{} {}⚠ configuration invalid: {error}{}",
             style.dim, style.reset, style.yellow, style.reset
+        );
+    }
+    if role_scopes_invalid {
+        println!(
+            "   {}Role scopes:{} {}⚠ configuration invalid: {}{}",
+            style.dim,
+            style.reset,
+            style.yellow,
+            role_scope_errors.join("; "),
+            style.reset
         );
     }
     if !router_live || config_invalid || !workspace_present {
@@ -6685,7 +6727,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, false, false, false, false, false, false, false, false, false, false,
-                false, true, false, false
+                false, false, true, false, false
             )
             .0,
             "none_live"
@@ -6693,7 +6735,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 false, false, true, false, false, false, false, false, false, false, false, false,
-                false, true, false, false
+                false, false, true, false, false
             )
             .0,
             "accept_local_or_start_router"
@@ -6703,7 +6745,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 false, true, false, false, false, false, false, false, false, false, false, false,
-                false, true, false, false
+                false, false, true, false, false
             )
             .0,
             "fix_router_endpoint"
@@ -6714,7 +6756,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, false, false, false, false, false, false, false, false,
-                false, true, false, false
+                false, false, true, false, false
             )
             .0,
             "fix_local_configuration"
@@ -6722,7 +6764,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 false, true, false, true, false, false, false, false, false, false, false, false,
-                false, true, false, false
+                false, false, true, false, false
             )
             .0,
             "fix_local_configuration"
@@ -6733,7 +6775,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, true, false, false, false, false, false, false, false,
-                false, true, false, false
+                false, false, true, false, false
             )
             .0,
             "fix_run_configuration"
@@ -6744,7 +6786,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, true, true, false, false, false, false, false, false,
-                false, true, false, false
+                false, false, true, false, false
             )
             .0,
             "fix_prompt_registries"
@@ -6755,7 +6797,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, true, true, true, false, false, false, false, false,
-                false, true, false, false
+                false, false, true, false, false
             )
             .0,
             "fix_core_contract_files"
@@ -6767,7 +6809,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, true, true, false, true, false, false, false, false,
-                false, true, false, false
+                false, false, true, false, false
             )
             .0,
             "fix_per_mode_model_files"
@@ -6779,7 +6821,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, false, false, false, false, true, false, false, false,
-                false, true, false, false
+                false, false, true, false, false
             )
             .0,
             "fix_local_offer_record"
@@ -6791,7 +6833,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, true, true, false, true, true, true, false, false, false,
-                true, false, false
+                false, true, false, false
             )
             .0,
             "fix_model_files"
@@ -6802,7 +6844,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, true, true, false, true, true, true, true, false, false,
-                true, false, false
+                false, true, false, false
             )
             .0,
             "fix_ticket_contract"
@@ -6815,7 +6857,7 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, true, true, false, true, true, true, false, true, true,
-                true, false, false
+                false, true, false, false
             )
             .0,
             "fix_current_state_singletons"
@@ -6823,14 +6865,26 @@ mod tests {
         assert_eq!(
             up_next_action(
                 true, false, true, true, true, true, false, true, true, true, false, false, true,
-                true, false, false
+                false, true, false, false
             )
             .0,
             "fix_session_trajectory"
         );
+        // ADR-628: a stated debug verify=false scope is
+        // the first fix after the model-file verdict,
+        // ahead of a live Router and of the per-mode pin
+        // and prompt-registry verdicts.
+        assert_eq!(
+            up_next_action(
+                true, false, true, true, true, true, false, true, true, false, false, false, false,
+                true, true, false, false
+            )
+            .0,
+            "fix_role_scopes"
+        );
         let (action, detail) = up_next_action(
             false, false, false, false, false, false, false, false, false, false, false, false,
-            false, true, false, false,
+            false, false, true, false, false,
         );
         assert_eq!(action, "start_router_or_offline_mock");
         assert!(detail.contains("--offline-mock"), "{detail}");
@@ -6839,7 +6893,7 @@ mod tests {
         // none_live and never fix_router_endpoint.
         let (action, detail) = up_next_action(
             false, false, false, false, false, false, false, false, false, false, false, false,
-            false, true, false, true,
+            false, false, true, false, true,
         );
         assert_eq!(action, "pin_roles_or_start_router");
         assert!(detail.contains("GET /v1/models"), "{detail}");
@@ -6850,14 +6904,14 @@ mod tests {
         // a broken marker is inspected first.
         let (action, detail) = up_next_action(
             true, false, true, false, false, false, false, false, false, false, false, false,
-            false, false, false, false,
+            false, false, false, false, false,
         );
         assert_eq!(action, "init_workspace");
         assert!(detail.contains("vibe-assembly-agent init ."), "{detail}");
         assert!(detail.contains("no task can run here"), "{detail}");
         let (action, _) = up_next_action(
             true, false, true, false, false, false, false, false, false, false, false, false,
-            false, false, true, false,
+            false, false, false, true, false,
         );
         assert_eq!(action, "inspect");
     }

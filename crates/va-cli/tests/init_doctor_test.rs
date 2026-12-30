@@ -2536,6 +2536,87 @@ fn doctors_and_up_judge_stated_prompt_registries() {
 }
 
 #[test]
+fn doctors_and_up_judge_stated_role_scopes() {
+    // ADR-628: wave 542 residual. The engine refuses every
+    // write-mode run up front when the role map states
+    // debug verify=false (ADR-627), because the terminal
+    // gate verification runs as debug — but both doctors
+    // certified the same workspace healthy and `up`
+    // reported ready, so the first refusal arrived only
+    // when the operator trusted the pre-flight and ran.
+    let base = std::env::temp_dir().join(format!("va-doctor-scopes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Clean survivors keep their exact shapes: the new
+    // verdict rides only when a stated scope dooms a run.
+    let (code, stdout, stderr) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+    assert!(!stdout.contains("stated role scopes"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["up", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(!stdout.contains("role_scopes"), "{stdout}");
+    let (_, stdout, _) = run_cli_full(&base, &["agent", "doctor", "--json"]);
+    assert!(!stdout.contains("stated_role_scopes"), "{stdout}");
+
+    // The doomed shape: debug may patch but never verify.
+    std::fs::write(
+        base.join(".ai/agent_roles.json"),
+        r#"{"version":3,"roles":{"debug":{"model":"healthy-model","tools":{"patch":true,"verify":false}}}}"#,
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.contains("stated role scopes"), "{stdout}");
+    assert!(stdout.contains("verify=false"), "{stdout}");
+    assert!(!stdout.contains("\"failures\": 0"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["doctor"]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stdout.contains("verify=false"), "{stdout}");
+
+    let (_, stdout, stderr) = run_cli_full(&base, &["agent", "doctor", "--json"]);
+    assert!(stdout.contains("stated_role_scopes"), "{stdout} {stderr}");
+    assert!(stdout.contains("verify=false"), "{stdout} {stderr}");
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["up", "--json"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("role_scopes"), "{stdout}");
+    assert!(stdout.contains("verify=false"), "{stdout}");
+    assert!(
+        stdout.contains("\"next_action\": \"fix_role_scopes\""),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli_full(&base, &["up"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.contains("NOT READY"), "{stdout}");
+    assert!(stdout.contains("verify=false"), "{stdout}");
+
+    // Restricted but runnable scopes pass exactly as clean:
+    // a patch=false coder and a verify-only debug can both
+    // finish a run, so neither is flagged.
+    std::fs::write(
+        base.join(".ai/agent_roles.json"),
+        r#"{"version":3,"roles":{"code":{"model":"healthy-model","tools":{"patch":false,"verify":false}},"debug":{"model":"healthy-model","tools":{"patch":false,"verify":true}}}}"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli_full(&base, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("\"failures\": 0"), "{stdout}");
+    assert!(!stdout.contains("stated role scopes"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["up", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(!stdout.contains("role_scopes"), "{stdout}");
+    let (_, stdout, _) = run_cli_full(&base, &["agent", "doctor", "--json"]);
+    assert!(!stdout.contains("stated_role_scopes"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn graph_resolved_json_states_the_resolved_outcome() {
     // ADR-392: `graph --resolved --json` stated its outcome
     // only on stderr (the honest limit ADR-389 named), so a
