@@ -2892,6 +2892,13 @@ impl LiveRouterPlanner {
             out.push_str(
                 "\nREAD-ONLY MODE: never emit patches. Answer questions and propose plans only.\n",
             );
+        } else if role == "boss" && !self.patch_allowed("code") {
+            // ADR-629: state the coder restriction where the
+            // Boss contract is stated, so it never plans an
+            // edit step the coder cannot run.
+            out.push_str(
+                "\nROLE SCOPE: role `code` has patch=false in its tool scope (read-only coder): never plan an edit step for it; orient with a graph_query or finder, or reply done:true only if the task is already complete.\n",
+            );
         } else if matches!(role, "code" | "debug") && !self.patch_allowed(role) {
             // ADR-626: state the scope restriction where the
             // contract is stated, so the model never has to guess
@@ -4828,6 +4835,13 @@ impl LiveRouterPlanner {
 
     fn boss_plan(&mut self, session: &Session) -> Result<(), EngineError> {
         self.boss_plan_count = self.boss_plan_count.saturating_add(1);
+        // ADR-629: whether the coder this plan feeds may patch
+        // at all, mirroring the engine's scope judge exactly
+        // (ADR-626). A patch=false coder makes every edit step
+        // doomed, so the prompt offers only orientation/done
+        // and a targets plan is denied below, never accepted.
+        let coder_patch_allowed = self.patch_allowed("code");
+        let boss_schema = boss_plan_schema(coder_patch_allowed);
         let (surface, _) = session
             .context_surface_with_budget(&self.config.context)
             .map_err(|e| EngineError::Aborted(format!("context surface: {e}")))?;
@@ -4850,15 +4864,28 @@ impl LiveRouterPlanner {
                 .map(|item| format!("- {item}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!(
-                "COMPLETION REVIEW — still missing:\n{items}\n\
-                 A completion review judged the TASK incomplete for the items above. \
-                 Plan the next step to implement exactly those missing items; do not \
-                 reply done:true while any of them is still missing. When an item \
-                 names a file/line and a fix shape, target that file and keep the \
-                 fix shape verbatim in the step — the coder also receives these \
-                 items unchanged, so paraphrasing them away only loses the fix.\n\n"
-            )
+            if coder_patch_allowed {
+                format!(
+                    "COMPLETION REVIEW — still missing:\n{items}\n\
+                     A completion review judged the TASK incomplete for the items above. \
+                     Plan the next step to implement exactly those missing items; do not \
+                     reply done:true while any of them is still missing. When an item \
+                     names a file/line and a fix shape, target that file and keep the \
+                     fix shape verbatim in the step — the coder also receives these \
+                     items unchanged, so paraphrasing them away only loses the fix.\n\n"
+                )
+            } else {
+                // ADR-629: the items are evidence, but no edit
+                // step may be planned for them.
+                format!(
+                    "COMPLETION REVIEW — still missing:\n{items}\n\
+                     A completion review judged the TASK incomplete for the items above. \
+                     The coder cannot edit (patch=false), so do not plan an edit step \
+                     for these items; orient with a graph_query or finder to check \
+                     them, and reply done:true only if the evidence shows every item \
+                     is already present.\n\n"
+                )
+            }
         };
         // The Boss plans with the workspace inventory in view
         // (ADR-052): the same bounded paths-with-sizes listing the
@@ -4905,21 +4932,35 @@ impl LiveRouterPlanner {
         // failure evidence to this planning round, consumed
         // once the reply parses, like the atomic section.
         let checkpoint_restore_section = match &self.pending_checkpoint_restore {
-            Some(detail) => format!(
+            Some(detail) if coder_patch_allowed => format!(
                 "SLICE CHECKPOINT RESTORED — the previous attempt at this slice stagnated, so every file it touched was restored to its slice-start state and its transcript truncated; the escalated model re-dispatches from clean state. Plan the smallest ordinary step toward the TASK with a different approach than the failed attempt, or reply done:true if the TASK is already complete.\n{detail}\n\n"
+            ),
+            Some(detail) => format!(
+                "SLICE CHECKPOINT RESTORED — the previous attempt at this slice stagnated, so every file it touched was restored to its slice-start state and its transcript truncated. The coder cannot edit (patch=false), so do not plan an edit step; orient with a graph_query or finder, or reply done:true only if the TASK is already complete.\n{detail}\n\n"
             ),
             None => String::new(),
         };
         let atomic_failure_section = match &self.pending_atomic_failure {
-            Some(detail) => format!(
+            Some(detail) if coder_patch_allowed => format!(
                 "ATOMIC STEP ROLLED BACK — the previous atomic change failed verification after its debug round and every file was restored to its pre-step state. Do not re-declare it atomic; plan the smallest ordinary step that moves toward the TASK, or reply done:true if the TASK is already complete.\n{detail}\n\n"
+            ),
+            Some(detail) => format!(
+                "ATOMIC STEP ROLLED BACK — the previous atomic change failed verification after its debug round and every file was restored to its pre-step state. The coder cannot edit (patch=false), so do not plan an edit step; orient with a graph_query or finder, or reply done:true only if the TASK is already complete.\n{detail}\n\n"
             ),
             None => String::new(),
         };
         // ADR-099: blast radius near the task (<=1 KiB, empty
         // when nothing is near): graph-decided scope so related
         // files land in one step, atomic set pre-filled.
-        let edge_section = self.boss_edge_section(session);
+        // ADR-629: blast-radius and recipe sections are
+        // edit-step apparatus; a patch=false coder gets
+        // neither (discovery still refuses malformed recipes
+        // fail-closed below).
+        let edge_section = if coder_patch_allowed {
+            self.boss_edge_section(session)
+        } else {
+            String::new()
+        };
         // ADR-086: the recipe catalog (name+description lines
         // only, byte-bounded at discovery) rides the Boss prompt;
         // bodies never do. A malformed workspace recipe refuses
@@ -4927,7 +4968,11 @@ impl LiveRouterPlanner {
         // error, not text to silently skip.
         let recipes = discover_recipes(&self.config.repo_root)
             .map_err(|e| EngineError::Aborted(format!("recipe catalog refused: {e}")))?;
-        let catalog_section = render_catalog(&recipes);
+        let catalog_section = if coder_patch_allowed {
+            render_catalog(&recipes)
+        } else {
+            String::new()
+        };
         // ADR-159: stable head first (TASK + schema + compressed
         // rules, prefix-cacheable across rounds), volatile
         // evidence after. The blast-radius instruction rides
@@ -4945,6 +4990,7 @@ impl LiveRouterPlanner {
                 code_tier,
                 atomic_max_targets,
                 atomic_max_files,
+                coder_patch_allowed,
             ),
             completion_missing_section: &completion_missing_section,
             atomic_failure_section: &atomic_failure_section,
@@ -5013,7 +5059,7 @@ impl LiveRouterPlanner {
             let value = self.complete_json(
                 "boss",
                 &attempt_prompt,
-                BOSS_PLAN_SCHEMA,
+                boss_schema,
                 session,
                 EnvelopeKind::BossPlan,
             )?;
@@ -5124,12 +5170,20 @@ impl LiveRouterPlanner {
                             GraphCacheHit::Miss => unreachable!("guarded by the match arm"),
                         };
                         denial_hint = Some(format!(
-                            "Graph answers so far:\n{}\n{note} {} Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
+                            "Graph answers so far:\n{}\n{note} {} Reply with ONLY JSON using exactly this schema:\n{boss_schema}\nNo prose, no markdown fences, no commentary.",
                             graph_answers.join("\n"),
                             if graph_rounds >= MAX_BOSS_GRAPH_QUERIES {
-                                "Graph query budget is now exhausted: do NOT send graph_query again. Reply with a plan carrying non-empty targets now.".to_string()
+                                if coder_patch_allowed {
+                                    "Graph query budget is now exhausted: do NOT send graph_query again. Reply with a plan carrying non-empty targets now.".to_string()
+                                } else {
+                                    "Graph query budget is now exhausted: do NOT send graph_query again. Reply {\"done\":true} only if the task is already complete, or a finder dispatch to orient.".to_string()
+                                }
                             } else {
-                                "Plan the next step from these answers, or ask a DIFFERENT graph_query.".to_string()
+                                if coder_patch_allowed {
+                                    "Plan the next step from these answers, or ask a DIFFERENT graph_query."
+                                } else {
+                                    "Judge from these answers whether the task is already complete, or ask a DIFFERENT graph_query."
+                                }.to_string()
                             }
                         ));
                         continue;
@@ -5153,13 +5207,22 @@ impl LiveRouterPlanner {
                             graph_answers.push(answer);
                         }
                         denial_hint = Some(format!(
-                            "Graph answers so far:\n{}\n{} Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
+                            "Graph answers so far:\n{}\n{} Reply with ONLY JSON using exactly this schema:\n{boss_schema}\nNo prose, no markdown fences, no commentary.",
                             graph_answers.join("\n"),
                             if graph_rounds >= MAX_BOSS_GRAPH_QUERIES {
-                                "Graph query budget is now exhausted: do NOT send graph_query again. Reply with a plan carrying non-empty targets now.".to_string()
+                                if coder_patch_allowed {
+                                    "Graph query budget is now exhausted: do NOT send graph_query again. Reply with a plan carrying non-empty targets now.".to_string()
+                                } else {
+                                    "Graph query budget is now exhausted: do NOT send graph_query again. Reply {\"done\":true} only if the task is already complete, or a finder dispatch to orient.".to_string()
+                                }
                             } else {
                                 format!(
-                                    "Plan the next step from these answers, or ask another graph_query ({} of {} used). Repeating a query already answered is served from cache and charges nothing, but wastes a call — do not repeat.",
+                                    "{} ({} of {} used). Repeating a query already answered is served from cache and charges nothing, but wastes a call — do not repeat.",
+                                    if coder_patch_allowed {
+                                        "Plan the next step from these answers, or ask another graph_query"
+                                    } else {
+                                        "Judge from these answers whether the task is already complete, or ask another graph_query"
+                                    },
                                     graph_rounds, MAX_BOSS_GRAPH_QUERIES
                                 )
                             }
@@ -5190,8 +5253,13 @@ impl LiveRouterPlanner {
                         }
                         denied_fields.push("graph_query");
                         denial_hint = Some(format!(
-                            "Your previous reply was rejected: {detail}. Graph answers so far:\n{}\nDo NOT send graph_query again. Reply with a plan carrying non-empty targets now, using ONLY JSON with exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
-                            graph_answers.join("\n")
+                            "Your previous reply was rejected: {detail}. Graph answers so far:\n{}\nDo NOT send graph_query again. {} Reply with ONLY JSON using exactly this schema:\n{boss_schema}\nNo prose, no markdown fences, no commentary.",
+                            graph_answers.join("\n"),
+                            if coder_patch_allowed {
+                                "Reply with a plan carrying non-empty targets now."
+                            } else {
+                                "Reply {\"done\":true} only if the task is already complete, or a finder dispatch to orient."
+                            }
                         ));
                         continue;
                     }
@@ -5216,7 +5284,7 @@ impl LiveRouterPlanner {
                         }
                         denied_fields.push("graph_query");
                         denial_hint = Some(format!(
-                            "Your previous reply was rejected: {detail}. Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary."
+                            "Your previous reply was rejected: {detail}. Reply with ONLY JSON using exactly this schema:\n{boss_schema}\nNo prose, no markdown fences, no commentary."
                         ));
                         continue;
                     }
@@ -5244,8 +5312,13 @@ impl LiveRouterPlanner {
                             graph_answers.push(section);
                         }
                         denial_hint = Some(format!(
-                            "Orientation answers so far:\n{}\nPlan the next step from these answers now (finder budget for this round is spent; a graph_query is still allowed). Reply with ONLY JSON using exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
-                            graph_answers.join("\n")
+                            "Orientation answers so far:\n{}\n{} Reply with ONLY JSON using exactly this schema:\n{boss_schema}\nNo prose, no markdown fences, no commentary.",
+                            graph_answers.join("\n"),
+                            if coder_patch_allowed {
+                                "Plan the next step from these answers now (finder budget for this round is spent; a graph_query is still allowed)."
+                            } else {
+                                "Judge from these answers whether the task is already complete (finder budget for this round is spent; a graph_query is still allowed)."
+                            }
                         ));
                         continue;
                     }
@@ -5277,8 +5350,13 @@ impl LiveRouterPlanner {
                     }
                     denied_fields.push("finder");
                     denial_hint = Some(format!(
-                        "Your previous reply was rejected: {detail}. Orientation answers so far:\n{}\nDo NOT send finder again this round. Reply with a plan carrying non-empty targets now, using ONLY JSON with exactly this schema:\n{BOSS_PLAN_SCHEMA}\nNo prose, no markdown fences, no commentary.",
-                        graph_answers.join("\n")
+                        "Your previous reply was rejected: {detail}. Orientation answers so far:\n{}\nDo NOT send finder again this round. {} Reply with ONLY JSON with exactly this schema:\n{boss_schema}\nNo prose, no markdown fences, no commentary.",
+                        graph_answers.join("\n"),
+                        if coder_patch_allowed {
+                            "Reply with a plan carrying non-empty targets now."
+                        } else {
+                            "Reply {\"done\":true} only if the task is already complete, or a graph_query to orient."
+                        }
                     ));
                     continue;
                 }
@@ -5328,9 +5406,11 @@ impl LiveRouterPlanner {
                     )
                     .is_err();
                 if !budget_fired && empty_plan_replies <= MAX_PROTOCOL_REPROMPTS_PER_MODEL {
-                    denial_hint = Some(format!(
-                        "PROTOCOL ERROR: your previous reply was an empty plan                          (no targets and done was not true) — it carried no valid                          action/envelope, so it is not a result and does not end                          this step. fix: reply with ONLY JSON using exactly this                          schema:\n{BOSS_PLAN_SCHEMA}\nCarry non-empty targets for                          the next step, a graph_query or finder dispatch to orient, or                          {{\"done\":true}} if the task is already complete. No                          prose, no markdown fences, no commentary."
-                    ));
+                    denial_hint = Some(if coder_patch_allowed {
+                        format!("PROTOCOL ERROR: your previous reply was an empty plan                          (no targets and done was not true) — it carried no valid                          action/envelope, so it is not a result and does not end                          this step. fix: reply with ONLY JSON using exactly this                          schema:\n{boss_schema}\nCarry non-empty targets for                          the next step, a graph_query or finder dispatch to orient, or                          {{\"done\":true}} if the task is already complete. No                          prose, no markdown fences, no commentary.")
+                    } else {
+                        format!("PROTOCOL ERROR: your previous reply was an empty plan                          (done was not true and it carried no graph_query or finder) — it                          carried no valid action/envelope, so it is not a result and does                          not end this step. fix: reply with ONLY JSON using exactly this                          schema:\n{boss_schema}\nCarry a graph_query or finder dispatch                          to orient, or {{\"done\":true}} if the task is already complete.                          No prose, no markdown fences, no commentary.")
+                    });
                     continue;
                 }
                 let current = self.resolve_model("boss");
@@ -5390,8 +5470,24 @@ impl LiveRouterPlanner {
                 .clone()
                 .unwrap_or_else(|| self.canonical_verification_command());
             let code_model = self.resolve_model("code");
-            let chosen = chosen
-                .map_err(|detail| ("recipe", detail))
+            // ADR-629: an edit step for a patch=false coder is
+            // doomed, so a targets plan is denied here — the
+            // one validation boundary every Boss reply passes —
+            // with the sanctioned shapes named, one denial
+            // re-prompt, then `envelope_rejected`, exactly the
+            // recipe path. The prompt already offered only
+            // orientation/done; this is the deterministic judge
+            // behind it, never a guess.
+            let scope_denial = if !coder_patch_allowed && has_usable_target {
+                Err((
+                    "targets",
+                    "role `code` has patch=false in its tool scope (read-only coder), so no edit step can run; reply with a graph_query or finder dispatch to orient, or {\"done\":true} only if the task is already complete".to_string(),
+                ))
+            } else {
+                Ok(())
+            };
+            let chosen = scope_denial
+                .and_then(|()| chosen.map_err(|detail| ("recipe", detail)))
                 .and_then(|recipe| {
                     self.validate_atomic_declaration(&value, code_tier)
                         .map(|atomic| (recipe, atomic))
@@ -5477,7 +5573,13 @@ impl LiveRouterPlanner {
                     // nulling spec while keeping verify (the
                     // old example) contradicted the text and
                     // the Boss repeated both, differing.
-                    let example = corrected_boss_plan_example(&value, |candidate| {
+                    // ADR-629: the corrected example carries the
+                    // model's own targets, which a patch=false
+                    // coder must never be re-taught; the denial
+                    // text and restricted schema name the
+                    // sanctioned shapes instead.
+                    let example = if coder_patch_allowed {
+                        corrected_boss_plan_example(&value, |candidate| {
                         self.validate_slice_spec(candidate, &inherited_success, &code_model)
                             .is_ok()
                     })
@@ -5491,11 +5593,14 @@ impl LiveRouterPlanner {
                                 " Reply with exactly this corrected JSON ({note}), changing nothing else unless a target is wrong:\n{exact}"
                             )
                         })
-                        .unwrap_or_default();
+                        .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     denial_hint = Some(format!(
                         "Your previous reply was rejected: {detail}. \
                          Reply with ONLY JSON using exactly this schema:\n\
-                         {BOSS_PLAN_SCHEMA}\n\
+                         {boss_schema}\n\
                          No prose, no markdown fences, no commentary.{example}"
                     ));
                 }
@@ -12501,6 +12606,20 @@ const MAX_CONSECUTIVE_FORMAT_FAILURES: u32 = 3;
 /// it.
 const BOSS_PLAN_SCHEMA: &str = "{\"files\":[\"relative/path\"],\"targets\":[{\"file\":\"relative/path\",\"block_hash\":\"1A2B\"}],\"verify\":null,\"done\":false,\"recipe\":null,\"graph_query\":null,\"atomic\":null,\"parallel\":false,\"finder\":null,\"spec\":null}";
 
+/// ADR-629: the Boss plan schema when the coder may not patch
+/// (`code.tools.patch=false`): no edit-step shape is offered,
+/// only orientation (graph_query/finder) or done — the same
+/// rule ADR-626 applied to the coder's own prompt.
+const RESTRICTED_BOSS_PLAN_SCHEMA: &str = "{\"files\":[],\"targets\":[],\"verify\":null,\"done\":false,\"recipe\":null,\"graph_query\":null,\"atomic\":null,\"parallel\":false,\"finder\":null,\"spec\":null}";
+
+fn boss_plan_schema(coder_patch_allowed: bool) -> &'static str {
+    if coder_patch_allowed {
+        BOSS_PLAN_SCHEMA
+    } else {
+        RESTRICTED_BOSS_PLAN_SCHEMA
+    }
+}
+
 /// The Boss completion-review reply schema (ADR-050), shared by the
 /// review prompt and its JSON-repair re-prompt like the patch schema.
 const COMPLETION_REVIEW_SCHEMA: &str =
@@ -15886,7 +16005,24 @@ fn boss_plan_head(
     code_tier: StrengthTier,
     atomic_max_targets: usize,
     atomic_max_files: usize,
+    coder_patch_allowed: bool,
 ) -> String {
+    if !coder_patch_allowed {
+        // ADR-629: the coder cannot edit, so an edit step is
+        // doomed before it is planned. State the restriction
+        // and offer only orientation or done; the planner
+        // denies a targets plan deterministically below.
+        return format!(
+            "TASK\n{task}\n\n\
+             Job: judge whether the TASK is already complete; do not plan an edit step. JSON only, no prose:\n\
+             {RESTRICTED_BOSS_PLAN_SCHEMA}\n\
+             Rules:\n\
+             - ROLE SCOPE: role `code` has patch=false in its tool scope (read-only coder): it cannot edit anything and the engine refuses its patches. Never carry targets or files, an atomic or parallel step, or a recipe.\n\
+             - Graph first: \"graph_query\" (kind callers|callees|depends_on|used_by|neighbors|path, target, depth 1-2; path adds \"to\") with no targets, max 4 queries. Ambiguous claims nothing; path hops exact/resolved only.\n\
+             - Finder (search-only, last resort; never graph-resolvable): for a literal/key/error/comment the graph cannot place, \"finder\":{{\"question\":\"...\",\"terms\":[\"...\"]}} with no targets; verified file:line only. One dispatch per planning round, {MAX_FINDER_CALLS_PER_RUN} per run.\n\
+             - Complete / no change needed: {{\"done\":true}}. Never reply done:true while work is still missing; orient with a graph_query or finder first if unsure.\n"
+        );
+    }
     format!(
         "TASK\n{task}\n\n\
          Job: pick files/blocks for the next step. JSON only, no prose:\n\
@@ -26239,6 +26375,100 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn boss_never_plans_edit_steps_for_patch_restricted_coder() {
+        // ADR-629: ADR-626 stopped offering patch shapes to a
+        // patch=false coder, but the Boss plan prompt still told
+        // the Boss to pick files/blocks for an edit step and a
+        // targets plan was accepted, so the run spent a planning
+        // round (and then a coder call) on a step that could
+        // never edit. The Boss prompt must state the restriction
+        // and offer only orientation/done, and a targets plan
+        // must be denied deterministically, never accepted.
+        let (root, _short, _valid) = patch_lib_root("restricted-boss-plan");
+        let session = Session::new();
+        let edit_plan = r#"{"files":["src/lib.rs"],"targets":[{"file":"src/lib.rs","block_hash":null}],"done":false}"#;
+
+        let (port, server, bodies) = run_fake_router_capturing(vec![
+            (200, chat_body(edit_plan)),
+            (200, chat_body(r#"{"done":true}"#)),
+        ]);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        planner.config.role_tool_scopes.insert(
+            "code".to_string(),
+            va_core::agent_roles::RoleScope::new(false, true),
+        );
+        planner
+            .boss_plan(&session)
+            .expect("denied edit plan, then done");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        assert_eq!(bodies.len(), 2, "bodies: {bodies:?}");
+        let restricted = user_prompt_of(&bodies[0]);
+        let denial = user_prompt_of(&bodies[1]);
+        drop(bodies);
+        assert!(planner.boss_done, "done plan ends planning");
+        assert!(
+            planner.plan_targets.is_empty(),
+            "no edit step may be planned: {:?}",
+            planner.plan_targets
+        );
+        for prompt in [&restricted, &denial] {
+            assert!(
+                prompt.contains("patch=false"),
+                "prompt must state the restriction: {prompt}"
+            );
+            for banned in [
+                "pick files/blocks for the next step",
+                "\"targets\":[{\"file\"",
+                "non-empty targets",
+            ] {
+                assert!(
+                    !prompt.contains(banned),
+                    "restricted Boss prompt must not offer {banned:?}: {prompt}"
+                );
+            }
+        }
+        assert!(
+            denial.contains("rejected"),
+            "edit plan must be denied, not accepted: {denial}"
+        );
+
+        // Unrestricted twin: the historical prompt, edit step
+        // offered, done accepted in one call, strictly more bytes.
+        let (port, server, bodies) =
+            run_fake_router_capturing(vec![(200, chat_body(r#"{"done":true}"#))]);
+        let (mut planner, _events) = patch_lib_planner(&root, port);
+        planner
+            .config
+            .role_models
+            .insert("boss".to_string(), "boss-model".to_string());
+        planner.boss_plan(&session).expect("unrestricted done");
+        server.join().expect("fake Router thread");
+        let bodies = bodies.lock().expect("request recorder");
+        let unrestricted = user_prompt_of(&bodies[0]);
+        assert!(
+            unrestricted.contains("pick files/blocks for the next step"),
+            "unrestricted prompt keeps the edit step: {unrestricted}"
+        );
+        assert!(
+            restricted.len() < unrestricted.len(),
+            "restricted prompt ({} B) must cost fewer bytes than unrestricted ({} B)",
+            restricted.len(),
+            unrestricted.len()
+        );
+        eprintln!(
+            "ADR-629 fixture Boss prompt bytes: unrestricted {} restricted {}",
+            unrestricted.len(),
+            restricted.len()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The wave-30 failure shape: a coder-added parse test using
     /// an invented clap API, pinned to the test block.
     fn invented_api_failure() -> StepFailure {
@@ -27969,7 +28199,7 @@ mod tests {
         // wave 73's 206 Boss calls; ADR-193 trimmed it to
         // 2,199 B measured. The compressed head must stay under
         // budget and keep every load-bearing rule.
-        let head = boss_plan_head("", 3, 1, StrengthTier::Weak, 8, 4);
+        let head = boss_plan_head("", 3, 1, StrengthTier::Weak, 8, 4, true);
         assert!(
             head.len() <= 2_400,
             "boss head {} bytes exceeds ADR-193 diet budget 2400",
@@ -28001,7 +28231,10 @@ mod tests {
         assert!(!head.contains("BLAST RADIUS"), "{head}");
         assert!(!head.contains("still-missing"), "{head}");
         // Run-constant inputs render byte-identically (prefix cache).
-        assert_eq!(head, boss_plan_head("", 3, 1, StrengthTier::Weak, 8, 4));
+        assert_eq!(
+            head,
+            boss_plan_head("", 3, 1, StrengthTier::Weak, 8, 4, true)
+        );
     }
 
     #[test]
@@ -28156,7 +28389,7 @@ mod tests {
             let inventory = planner.workspace_inventory(&session, InventoryEvidence::Lean);
             let session_context = surface.render_for_write_prompt(&working_set);
             let boss_user = boss_plan_prompt(&BossPlanPromptParts {
-                head: boss_plan_head(task_text, 3, 1, StrengthTier::Weak, 8, 4),
+                head: boss_plan_head(task_text, 3, 1, StrengthTier::Weak, 8, 4, true),
                 completion_missing_section: "",
                 atomic_failure_section: "",
                 checkpoint_restore_section: "",
