@@ -2,7 +2,7 @@
 //!
 //! No arguments starts the MCP server on stdio — the way MCP clients
 //! launch it. Every subcommand is the agent surface: `roles`, `models`,
-//! `recommend`, `run`, `status`, `logs`, `resume`, `cancel`, `doctor`,
+//! `recommend`, `run`, `status`, `logs`, `resume`, `cancel`, `steer`, `doctor`,
 //! plus `init` and `up` for provisioning. The human CLI delegates its
 //! `agent` group and its `mcp` subcommand here, so the two binaries
 //! cannot drift.
@@ -47,7 +47,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Agent surface: roles, models, recommend, run, status, logs,
-    /// resume, cancel, doctor
+    /// resume, cancel, steer, doctor
     #[command(flatten)]
     Agent(AgentCommand),
     /// Create a new Vibe Assembly workspace, or initialise the

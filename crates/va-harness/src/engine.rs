@@ -1208,6 +1208,8 @@ pub struct Engine {
     /// Cancel marker file (`.ai/agent_runs/<id>.cancel`); when it exists
     /// the loop stops at the next step boundary.
     cancel_file: Option<PathBuf>,
+    /// Operator steering inbox (ADR-619), drained at step boundaries.
+    steer_file: Option<PathBuf>,
     /// The planner role that produced the current step's action, refreshed
     /// from the planner after each `next_action` call. Used for tool
     /// scoping; `None` when the planner reports none.
@@ -1275,6 +1277,7 @@ impl Engine {
             event_clock: None,
             tool_scopes: BTreeMap::new(),
             cancel_file: None,
+            steer_file: None,
             current_role: None,
             known_failing_tests: Vec::new(),
             gate_exclude_packages: Vec::new(),
@@ -1783,6 +1786,57 @@ impl Engine {
         self
     }
 
+    /// Operator steering inbox: follow-up and clarification
+    /// messages queued for this run are applied once, in
+    /// sequence order, at the next step boundary (ADR-619).
+    pub fn with_steer_file(mut self, path: PathBuf) -> Self {
+        self.steer_file = Some(path);
+        self
+    }
+
+    fn apply_steering(&mut self, session: &mut Session) -> Result<(), EngineError> {
+        if self.steer_file.is_none() || self.run_id.is_empty() {
+            return Ok(());
+        }
+        let messages = crate::agent_runs::read_steer_messages(&self.repo, &self.run_id)
+            .map_err(|e| EngineError::Aborted(format!("{}; {}", e.message, e.fix)))?;
+        let applied: std::collections::BTreeSet<String> = session
+            .nodes()
+            .filter_map(|node| match &node.kind {
+                NodeKind::Thought { text } => text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("[operator steer id="))
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        for message in messages {
+            if applied.contains(&message.message_id) {
+                continue;
+            }
+            session.push(NodeKind::Thought {
+                text: format!(
+                    "[operator steer id={} seq={} kind={}]\n{}",
+                    message.message_id,
+                    message.seq,
+                    message.kind.as_str(),
+                    message.message
+                ),
+            });
+            // Commit each message before staging the next:
+            // Session::push parents on the committed head, so
+            // a multi-message batch staged at once would mint
+            // sibling roots the trajectory loader refuses.
+            if let Err(error) = session.commit() {
+                session.discard_pending();
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
     /// Emit one event to the sink, if one is attached. Never panics: a
     /// failing sink must not take the run down with it.
     fn emit(&mut self, kind: AgentEventKind, step: u32, session: &Session) {
@@ -1920,6 +1974,7 @@ impl Engine {
                 self.emit(AgentEventKind::CancelRequested, steps, session);
                 return Err(EngineError::Cancelled { steps });
             }
+            self.apply_steering(session)?;
             self.stats.steps += 1;
 
             // Automatic context management: compact the *view* at the model's
@@ -6185,6 +6240,72 @@ mod tests {
             other => panic!("expected Cancelled, got {other:?}"),
         }
         assert_eq!(engine.stats().steps, 1);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn operator_steering_applies_once_in_order_at_step_boundary() {
+        use crate::agent_runs::{queue_steer, save_record, RunRecord, SteerKind};
+        let repo = temp_repo("steer");
+        std::fs::create_dir_all(repo.join(".ai")).unwrap();
+        let record = RunRecord::new("run-steer-engine", "task", "code");
+        save_record(&repo, &record).unwrap();
+        queue_steer(
+            &repo,
+            "run-steer-engine",
+            SteerKind::FollowUp,
+            "prefer the smaller patch",
+            Some("msg-1"),
+        )
+        .unwrap();
+        queue_steer(
+            &repo,
+            "run-steer-engine",
+            SteerKind::Clarification,
+            "the answer is blue",
+            Some("msg-2"),
+        )
+        .unwrap();
+        let mut engine = Engine::new(&repo)
+            .with_max_steps(2)
+            .with_run_id("run-steer-engine")
+            .with_steer_file(crate::agent_runs::steer_path(&repo, "run-steer-engine"));
+        let mut session = Session::new();
+        let mut planner = ScriptedPlanner {
+            script: vec![Action::Done],
+            index: 0,
+        };
+        engine.run(&mut session, &mut planner).unwrap();
+        let thoughts: Vec<String> = session
+            .nodes()
+            .filter_map(|node| match &node.kind {
+                NodeKind::Thought { text } if text.starts_with("[operator steer ") => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thoughts.len(), 2, "{thoughts:?}");
+        assert!(thoughts[0].contains("id=msg-1 seq=1 kind=follow_up"));
+        assert!(thoughts[0].contains("prefer the smaller patch"));
+        assert!(thoughts[1].contains("id=msg-2 seq=2 kind=clarification"));
+        assert!(thoughts[1].contains("the answer is blue"));
+        // A resumed segment over the same session/checkpoint must
+        // not apply either message a second time.
+        let mut resumed = Engine::new(&repo)
+            .with_max_steps(2)
+            .with_run_id("run-steer-engine")
+            .with_steer_file(crate::agent_runs::steer_path(&repo, "run-steer-engine"));
+        let mut planner = ScriptedPlanner {
+            script: vec![Action::Done],
+            index: 0,
+        };
+        resumed.run(&mut session, &mut planner).unwrap();
+        let count = session
+            .nodes()
+            .filter(|node| matches!(&node.kind, NodeKind::Thought { text } if text.starts_with("[operator steer ")))
+            .count();
+        assert_eq!(count, 2);
         let _ = std::fs::remove_dir_all(&repo);
     }
 

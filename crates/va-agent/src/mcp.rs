@@ -107,8 +107,8 @@ use va_harness::agent_run::{
     preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    derive_run_next_action, floored_run_state, load_record, now_ms, read_events, read_run_lock,
-    request_cancel, run_diff, summarize_run, CancelOutcome,
+    derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer, read_events,
+    read_run_lock, request_cancel, run_diff, steer_status, summarize_run, CancelOutcome, SteerKind,
 };
 use va_harness::chat_store::{
     append_message, conversation_path, create_conversation, list_conversations, load_conversation,
@@ -653,11 +653,11 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_agent_runs",
-            "description": "Inspect, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any; a listed record the loader refuses and a stated record file that cannot bind where it sits (one folder down, a case-variant or backup suffix, an unaddressable id) are stated in unreadable_runs with their error code, never dropped, and a registry directory that cannot be listed is stated in registry_error, so an empty runs array beside either is a corrupt registry, not a fresh one); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). cancel: stop a running run (or finalize a stale one as cancelled). Row/status/summary next_action values: resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete; the list-level next_action is run_task | list_runs | inspect_run. resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Inspect, steer, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any; a listed record the loader refuses and a stated record file that cannot bind where it sits (one folder down, a case-variant or backup suffix, an unaddressable id) are stated in unreadable_runs with their error code, never dropped, and a registry directory that cannot be listed is stated in registry_error, so an empty runs array beside either is a corrupt registry, not a fresh one); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, steer_queued/steer_pending/steer_error, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). steer: queue one follow_up or clarification message (message, optional message_id idempotency key) for a running run; it applies once at the next step boundary. cancel: stop a running run (or finalize a stale one as cancelled). Row/status/summary next_action values: resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete; the list-level next_action is run_task | list_runs | inspect_run. resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "status", "logs", "summary", "diff", "cancel", "resume"], "description": "What to do with the run" },
+                    "action": { "type": "string", "enum": ["list", "status", "logs", "summary", "diff", "steer", "cancel", "resume"], "description": "What to do with the run" },
                     "run_id": { "type": "string", "description": "Run id (run-...) — not needed for list" },
                     "failure_category": { "type": "string", "enum": ["transport", "envelope", "protocol", "stagnation_identical", "gate_pressure", "gate_failure", "scope", "slice_coverage", "budget", "review_reject", "criterion_unmet", "cancelled", "unclassified"], "description": "For list: only failed runs in this deterministic failure category (ADR-157)" },
                     "tail": { "type": "integer", "minimum": 0, "description": "For logs: only the last N events (minimum 0; omitted returns every event, 0 returns none)" },
@@ -668,7 +668,10 @@ fn tool_catalog() -> Value {
                     "call_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 600000, "description": "For resume: per-call completion timeout in milliseconds for the resumed segment (10000..=600000; same precedence as run_task call_timeout_ms)" },
                     "router_token": { "type": "string", "description": "For resume: Router bearer token for THIS resume only (same handling as run_task router_token)" },
                     "router_api_key": { "type": "string", "description": "For resume: Router API key for THIS resume only (same handling as run_task router_api_key)" },
-                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "For resume: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" }
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "For resume: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
+                    "kind": { "type": "string", "enum": ["follow_up", "clarification"], "default": "follow_up", "description": "For steer: follow_up or clarification (default follow_up)" },
+                    "message": { "type": "string", "description": "For steer: bounded operator message, at most 4096 bytes" },
+                    "message_id": { "type": "string", "description": "For steer: caller idempotency id; same id and message returns the original sequence" }
                 },
                 "required": ["action"]
             }
@@ -1542,7 +1545,7 @@ fn tool_summary(name: &str) -> &'static str {
             "External-Boss plan: create|run|step|status|cancel|preview. [workspace]"
         }
         "vibe_assembly_agent_runs" => {
-            "Runs: list|status|logs|summary|diff|cancel|resume; switch on next_action. [workspace]"
+            "Runs: list|status|logs|summary|diff|steer|cancel|resume; next_action decides. [workspace]"
         }
         "vibe_assembly_agent_doctor" => {
             "Pre-flight checks with fixes; probe:true also tests models with completions."
@@ -1628,7 +1631,13 @@ fn strip_schema_descriptions(value: &mut Value) {
                     let redundant = (map.get("type").and_then(|v| v.as_str()) == Some("object")
                         && map.contains_key("properties"))
                         || (map.get("type").and_then(|v| v.as_str()) == Some("array")
-                            && map.contains_key("items"));
+                            && map.contains_key("items"))
+                        // ADR-619: a string enum states its
+                        // type in every value; eliding the
+                        // redundant type funds the steer
+                        // action inside the slim budget.
+                        || (map.get("type").and_then(|v| v.as_str()) == Some("string")
+                            && map.contains_key("enum"));
                     if redundant {
                         map.remove("type");
                     }
@@ -3740,10 +3749,10 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             // dropping (list beside run_id filtered nothing).
             if !matches!(
                 action,
-                "list" | "status" | "logs" | "summary" | "diff" | "cancel" | "resume"
+                "list" | "status" | "logs" | "summary" | "diff" | "steer" | "cancel" | "resume"
             ) {
                 return Err(
-                    json!({"code": -32602, "message": "Invalid `action` (expected list|status|logs|summary|diff|cancel|resume)"}),
+                    json!({"code": -32602, "message": "Invalid `action` (expected list|status|logs|summary|diff|steer|cancel|resume)"}),
                 );
             }
             refuse_misplaced_action_args(
@@ -3753,7 +3762,9 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 &[
                     (
                         "run_id",
-                        &["status", "logs", "summary", "diff", "cancel", "resume"],
+                        &[
+                            "status", "logs", "summary", "diff", "steer", "cancel", "resume",
+                        ],
                     ),
                     ("failure_category", &["list"]),
                     ("tail", &["logs"]),
@@ -3765,6 +3776,9 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     ("router_token", &["resume"]),
                     ("router_api_key", &["resume"]),
                     ("wait_ms", &["resume"]),
+                    ("kind", &["steer"]),
+                    ("message", &["steer"]),
+                    ("message_id", &["steer"]),
                 ],
             )?;
             if action == "list" {
@@ -3908,6 +3922,10 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         }
                     }
                     let now = now_ms();
+                    let steering = steer_status(r, &run_id);
+                    doc["steer_queued"] = json!(steering.queued);
+                    doc["steer_pending"] = json!(steering.pending);
+                    doc["steer_error"] = json!(steering.error);
                     doc["effective_status"] = json!(record.effective_status(now).as_str());
                     // ADR-151: status carries the same structured
                     // next move as summary/result — a cold agent
@@ -3956,6 +3974,47 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         &serde_json::to_value(&result).unwrap_or(Value::Null),
                     ))
                 }
+                "steer" => {
+                    let kind = match args.get("kind") {
+                        None => SteerKind::FollowUp,
+                        Some(value) => match value.as_str().and_then(SteerKind::parse) {
+                            Some(kind) => kind,
+                            None => {
+                                return Err(
+                                    json!({"code": -32602, "message": "Invalid `kind` (expected follow_up|clarification)"}),
+                                )
+                            }
+                        },
+                    };
+                    let Some(message) = args.get("message").and_then(|v| v.as_str()) else {
+                        return Err(
+                            json!({"code": -32602, "message": "Missing required argument `message` for steer"}),
+                        );
+                    };
+                    let message_id = match args.get("message_id") {
+                        None => None,
+                        Some(value) => match value.as_str() {
+                            Some(id) => Some(id),
+                            None => {
+                                return Err(
+                                    json!({"code": -32602, "message": "`message_id` must be a string"}),
+                                )
+                            }
+                        },
+                    };
+                    match queue_steer(r, &run_id, kind, message, message_id) {
+                        Ok(outcome) => Ok(tool_text(&json!({
+                            "run_id": run_id,
+                            "status": if outcome.duplicate { "already_queued" } else { "queued" },
+                            "duplicate": outcome.duplicate,
+                            "pending": outcome.pending,
+                            "message": outcome.message,
+                            "next_action": "inspect_run",
+                            "next_action_detail": "the message applies once at the next step boundary; inspect with action status",
+                        }))),
+                        Err(e) => Err(agent_error_json(&e)),
+                    }
+                }
                 "cancel" => match request_cancel(r, &run_id) {
                     Ok(CancelOutcome::Requested) => Ok(tool_text(&json!({
                         "run_id": run_id,
@@ -3997,7 +4056,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     }))
                 }
                 _ => Err(
-                    json!({"code": -32602, "message": "Invalid `action` (expected list|status|logs|summary|diff|cancel|resume)"}),
+                    json!({"code": -32602, "message": "Invalid `action` (expected list|status|logs|summary|diff|steer|cancel|resume)"}),
                 ),
             }
         }
@@ -7569,6 +7628,41 @@ mod tests {
         );
         assert_eq!(unknown["error"]["code"], -32602);
         assert_eq!(unknown["error"]["data"]["code"], "unknown_run");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_agent_runs_steer_is_idempotent_and_scoped() {
+        use va_harness::agent_runs::{save_record, RunRecord};
+        let root = mcp_temp_root("agent-runs-steer");
+        save_record(&root, &RunRecord::new("run-steer-mcp", "task", "code")).unwrap();
+        let args = json!({
+            "action": "steer",
+            "run_id": "run-steer-mcp",
+            "kind": "clarification",
+            "message": "the answer is blue",
+            "message_id": "msg-1"
+        });
+        let first = call_tool(&root, "vibe_assembly_agent_runs", args.clone());
+        let doc = tool_doc(&first);
+        assert_eq!(doc["status"], "queued", "{doc}");
+        assert_eq!(doc["duplicate"], false);
+        assert_eq!(doc["pending"], 1);
+        assert_eq!(doc["message"]["seq"], 1);
+        assert_eq!(doc["next_action"], "inspect_run");
+        let second = call_tool(&root, "vibe_assembly_agent_runs", args);
+        let doc = tool_doc(&second);
+        assert_eq!(doc["status"], "already_queued", "{doc}");
+        assert_eq!(doc["duplicate"], true);
+        assert_eq!(doc["pending"], 1);
+        for bad in [
+            json!({"action": "steer", "run_id": "run-steer-mcp"}),
+            json!({"action": "steer", "run_id": "run-steer-mcp", "kind": "banana", "message": "x"}),
+            json!({"action": "status", "run_id": "run-steer-mcp", "message": "x"}),
+        ] {
+            let resp = call_tool(&root, "vibe_assembly_agent_runs", bad);
+            assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

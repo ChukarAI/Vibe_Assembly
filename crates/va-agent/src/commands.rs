@@ -40,9 +40,9 @@ use va_harness::agent_run::{
     should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    derive_run_next_action, floored_run_state, load_record, now_ms, read_events, read_run_lock,
-    request_cancel, run_diff, savings_meter, scan_run_records, summarize_run, CancelOutcome,
-    RunRecord, RunSummary,
+    derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer, read_events,
+    read_run_lock, request_cancel, run_diff, savings_meter, scan_run_records, steer_status,
+    summarize_run, CancelOutcome, RunRecord, RunSummary, SteerKind,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
@@ -1401,6 +1401,7 @@ pub fn agent_command_requires_workspace(action: &AgentCommand) -> bool {
         | AgentCommand::Logs { .. }
         | AgentCommand::Resume { .. }
         | AgentCommand::Cancel { .. }
+        | AgentCommand::Steer { .. }
         | AgentCommand::Orient { .. }
         | AgentCommand::Explore { .. }
         | AgentCommand::PriorArt { .. }
@@ -1428,6 +1429,7 @@ pub fn agent_command_json(action: &AgentCommand) -> bool {
         | AgentCommand::Logs { json, .. }
         | AgentCommand::Resume { json, .. }
         | AgentCommand::Cancel { json, .. }
+        | AgentCommand::Steer { json, .. }
         | AgentCommand::Doctor { json, .. }
         | AgentCommand::Eval { json, .. }
         | AgentCommand::Recommend { json, .. }
@@ -2085,6 +2087,25 @@ pub enum AgentCommand {
     Cancel {
         /// Run id (run-...)
         run_id: String,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Queue a follow-up or clarification answer for a running run;
+    /// it is applied once at the next step boundary (ADR-619)
+    Steer {
+        /// Run id (run-...)
+        run_id: String,
+        /// follow_up | clarification
+        #[arg(long, default_value = "follow_up")]
+        kind: String,
+        /// Bounded operator message (1..=4096 bytes)
+        #[arg(long)]
+        message: String,
+        /// Caller idempotency id; retrying the same id and message
+        /// returns the original sequence and queues nothing twice
+        #[arg(long)]
+        message_id: Option<String>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -3863,6 +3884,10 @@ pub fn run_agent(
                         }
                     }
                 }
+                let steering = steer_status(root, run_id);
+                doc["steer_queued"] = serde_json::json!(steering.queued);
+                doc["steer_pending"] = serde_json::json!(steering.pending);
+                doc["steer_error"] = serde_json::json!(steering.error);
                 doc["effective_status"] = serde_json::json!(record.effective_status(now).as_str());
                 doc["stop_reason"] = serde_json::json!(stop_reason.as_str());
                 doc["budget_kind"] = serde_json::json!(budget_kind.map(|k| k.as_str()));
@@ -3902,6 +3927,17 @@ pub fn run_agent(
                     ),
                     elapsed
                 );
+                let steering = steer_status(root, run_id);
+                match (steering.pending, &steering.error) {
+                    (_, Some(error)) => println!("   steering: unreadable ({error})"),
+                    (Some(pending), None) if steering.queued > 0 => {
+                        println!(
+                            "   steering: {} queued, {} pending",
+                            steering.queued, pending
+                        );
+                    }
+                    _ => {}
+                }
                 if let Some(action) = &counters.current_action {
                     println!("   current: {action}");
                 }
@@ -4068,6 +4104,45 @@ pub fn run_agent(
                 ExitCode::SUCCESS
             }
             Err(e) => agent_error_structured(&e, *json),
+        },
+        AgentCommand::Steer {
+            run_id,
+            kind,
+            message,
+            message_id,
+            json,
+        } => match SteerKind::parse(kind) {
+            None => agent_error_with_action(
+                "invalid steer kind; pass --kind follow_up or --kind clarification; nothing was queued",
+                *json,
+                "fix_arguments",
+            ),
+            Some(kind) => match queue_steer(root, run_id, kind, message, message_id.as_deref()) {
+                Ok(outcome) => {
+                    if *json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "run_id": run_id,
+                                "status": if outcome.duplicate { "already_queued" } else { "queued" },
+                                "duplicate": outcome.duplicate,
+                                "pending": outcome.pending,
+                                "message": outcome.message,
+                                "next_action": "inspect_run",
+                                "next_action_detail": "the message applies once at the next step boundary; inspect with `agent status <run-id>`",
+                            })
+                        );
+                    } else {
+                        println!(
+                            "✓ Steer {} for {run_id} at seq {} — applies at the next step boundary.",
+                            if outcome.duplicate { "already queued" } else { "queued" },
+                            outcome.message.seq
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => agent_error_structured(&e, *json),
+            },
         },
         AgentCommand::Doctor {
             probe,
@@ -5521,6 +5596,40 @@ mod tests {
     use va_harness::session::Session;
 
     use crate::TEST_RUN_GUARD as RUN_GUARD;
+
+    #[test]
+    fn steer_command_parses_with_exact_defaults() {
+        #[derive(clap::Parser)]
+        struct SteerCli {
+            #[command(subcommand)]
+            cmd: AgentCommand,
+        }
+        let cli = SteerCli::try_parse_from([
+            "vibe-assembly-agent",
+            "steer",
+            "run-1",
+            "--message",
+            "prefer the smaller patch",
+            "--json",
+        ])
+        .unwrap();
+        match cli.cmd {
+            AgentCommand::Steer {
+                run_id,
+                kind,
+                message,
+                message_id,
+                json,
+            } => {
+                assert_eq!(run_id, "run-1");
+                assert_eq!(kind, "follow_up");
+                assert_eq!(message, "prefer the smaller patch");
+                assert_eq!(message_id, None);
+                assert!(json);
+            }
+            _ => panic!("expected steer command"),
+        }
+    }
 
     #[test]
     fn duplicate_role_model_flags_fail_closed() {

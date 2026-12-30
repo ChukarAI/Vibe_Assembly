@@ -3,7 +3,7 @@
 //!
 //! One binary, `vibe-assembly-agent`: no arguments starts the MCP server
 //! on stdio (the way MCP clients launch it); the subcommands (`roles`,
-//! `run`, `status`, `logs`, `resume`, `cancel`, `doctor`, `recommend`,
+//! `run`, `status`, `logs`, `resume`, `cancel`, `steer`, `doctor`, `recommend`,
 //! `models`, `init`, `up`, `mcp`) are the same surface over the CLI.
 //! The human CLI (`va-cli`) delegates its `agent` group and its `mcp`
 //! subcommand here, so the two binaries cannot drift.

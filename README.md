@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1799 tests in the workspace (1797 passing locally; the 2
+**Current status:** 1804 tests in the workspace (1802 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1327,8 +1327,8 @@ vibe-assembly-agent recommend code --json    # ranked per-role recommendations, 
 read-only ask; `code` / `web` / `debug` run the full Boss → Code → Verify →
 Debug → Judge loop with the role map applied. Every run gets a stable id and
 streams JSONL events as it works (`--stream-jsonl`); the record, event log,
-checkpoint, and cancel marker live directly in `.ai/agent_runs/` as
-`<id>.json`, `<id>.events.jsonl`, `<id>.session.jsonl`, and `<id>.cancel`
+checkpoint, cancel marker, and steering inbox live directly in `.ai/agent_runs/` as
+`<id>.json`, `<id>.events.jsonl`, `<id>.session.jsonl`, `<id>.cancel`, and `<id>.steer.jsonl`
 (a stated run file in any other shape is named as misplaced, never dropped),
 so a run that died mid-flight resumes from its last checkpoint instead of restarting.
 A stated input file (`run --file`, `plan-create`/`plan-preview --file`,
@@ -1343,6 +1343,7 @@ vibe-assembly-agent status run-9f2c41ab77     # state, step, cost, elapsed, mode
 vibe-assembly-agent logs run-9f2c41ab77        # the run's event log (--json states malformed_lines_skipped when the log held malformed lines)
 vibe-assembly-agent resume run-9f2c41ab77      # continue an interrupted/cancelled/failed run
 vibe-assembly-agent cancel run-9f2c41ab77      # stop a running run
+vibe-assembly-agent steer run-9f2c41ab77 --kind clarification --message "Use the smaller patch." --message-id msg-1 --json  # applies once at the next step boundary
 vibe-assembly-agent runs summary run-9f2c41ab77  # compact digest: what happened, what failed, what is left open
 vibe-assembly-agent runs diff run-9f2c41ab77     # bounded unified diff of what the run changed
 vibe-assembly-agent runs savings --period 30     # Boss/coder split + labelled savings estimate (7/30/all)
@@ -1388,7 +1389,7 @@ unknown argument refuses even when its value is `null`:
 `stream_events: true` it emits `notifications/message` lines as the run
 works; otherwise it returns the full event log in the result; `dry_run: true`
 returns a side-effect-free preview instead of running),
-`vibe_assembly_agent_runs` (list / status / logs / summary / cancel / resume),
+`vibe_assembly_agent_runs` (list / status / logs / summary / steer / cancel / resume),
 `vibe_assembly_plan` (create / run / step / status / cancel / preview),
 `vibe_assembly_agent_doctor`,
 `vibe_assembly_chat_list` / `vibe_assembly_chat_show` /
@@ -1900,7 +1901,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1799 tests (1797 passing locally; 2 pre-existing sandbox
+Current workspace: **1804 tests (1802 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

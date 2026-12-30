@@ -1,6 +1,6 @@
 //! Durable run records for agent runs (ADR-024).
 //!
-//! One run id owns four files under `.ai/agent_runs/`:
+//! One run id owns five files under `.ai/agent_runs/`:
 //! - `<id>.json` — the run record: status, counters, cost, models, the
 //!   current step, checkpoints, and the limits the run started with.
 //! - `<id>.events.jsonl` — the append-only event log (see
@@ -9,6 +9,8 @@
 //!   checkpoint; `agent resume <id>` restores it.
 //! - `<id>.cancel` — the cancel marker; its existence is what
 //!   `agent cancel <id>` writes and what a running run polls.
+//! - `<id>.steer.jsonl` — bounded operator follow-up and
+//!   clarification messages queued for the next step boundary.
 //!
 //! A run whose process dies without writing a terminal state keeps
 //! `status: "running"` on disk. Readers compute the *effective*
@@ -39,7 +41,7 @@ use crate::receipt::{
     gate_tree_hash_shaped, same_model_as_boss, CostState, QuotaSignal, ReceiptAggregate,
     SavingsEstimate, SliceAccumulator, SliceReceipt,
 };
-use crate::session::Session;
+use crate::session::{NodeKind, Session};
 
 /// Directory (inside `.ai/`) holding run records.
 pub const AGENT_RUNS_DIR: &str = "agent_runs";
@@ -448,6 +450,11 @@ pub fn session_path(root: &Path, run_id: &str) -> PathBuf {
 
 pub fn cancel_path(root: &Path, run_id: &str) -> PathBuf {
     runs_dir(root).join(format!("{run_id}.cancel"))
+}
+
+/// Operator steering inbox for one active run (ADR-619).
+pub fn steer_path(root: &Path, run_id: &str) -> PathBuf {
+    runs_dir(root).join(format!("{run_id}.steer.jsonl"))
 }
 
 /// Whether a cancel marker counts (ADR-218): only a regular
@@ -2302,8 +2309,8 @@ pub fn run_registry_error(root: &Path) -> Option<String> {
 /// regular `<id>.json` record binds, beside the registry's
 /// own `gate-baseline.json` and `graph-cache.json` caches, a
 /// `<plan-id>.plan.json` plan, and the run's own sidecars
-/// (`<id>.events.jsonl`, `<id>.session.jsonl`, and
-/// `<id>.cancel`); directly in `snapshots/` a regular
+/// (`<id>.events.jsonl`, `<id>.session.jsonl`, `<id>.cancel`,
+/// and `<id>.steer.jsonl`); directly in `snapshots/` a regular
 /// `<id>.json` before-image binds. Every other record- or
 /// sidecar-shaped name states run state no loader binds: a
 /// case-variant or backup suffix, an id no caller may
@@ -2311,7 +2318,13 @@ pub fn run_registry_error(root: &Path) -> Option<String> {
 /// (lock, notes) states no run state.
 fn run_record_name_binds(name: &str, top_level: bool, in_snapshots: bool) -> bool {
     if top_level && !in_snapshots {
-        for suffix in [".events.jsonl", ".session.jsonl", ".cancel"] {
+        for suffix in [
+            ".events.jsonl",
+            ".session.jsonl",
+            ".cancel",
+            ".steer.jsonl",
+            ".steer.lock",
+        ] {
             if let Some(stem) = name.strip_suffix(suffix) {
                 return valid_run_id(stem);
             }
@@ -2344,6 +2357,8 @@ fn run_record_file_cannot_bind(name: &str, top_level: bool, in_snapshots: bool) 
         || lower.contains(".session.")
         || lower.ends_with(".cancel")
         || lower.contains(".cancel.")
+        || lower.ends_with(".steer")
+        || lower.contains(".steer.")
 }
 
 /// Stated run-registry files that cannot bind where they sit
@@ -6402,6 +6417,396 @@ pub fn request_cancel(root: &Path, run_id: &str) -> Result<CancelOutcome, AgentE
     Ok(CancelOutcome::Requested)
 }
 
+/// Why an operator is steering an active run (ADR-619). The run
+/// identity is the stable `run_id`; a steering message has its
+/// own idempotency id and is never a model call id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerKind {
+    FollowUp,
+    Clarification,
+}
+
+impl SteerKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FollowUp => "follow_up",
+            Self::Clarification => "clarification",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "follow_up" => Some(Self::FollowUp),
+            "clarification" => Some(Self::Clarification),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerMessage {
+    pub seq: u64,
+    pub message_id: String,
+    pub kind: SteerKind,
+    pub message: String,
+    pub queued_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteerOutcome {
+    pub message: SteerMessage,
+    pub duplicate: bool,
+    pub pending: usize,
+}
+
+pub const STEER_MESSAGE_MAX_BYTES: usize = 4_096;
+pub const STEER_INBOX_MAX_MESSAGES: usize = 64;
+pub const STEER_INBOX_MAX_BYTES: u64 = 256 * 1024;
+
+fn steer_error(code: &'static str, message: String, fix: &'static str) -> AgentError {
+    AgentError::new(code, message, fix)
+}
+
+pub fn read_steer_messages(root: &Path, run_id: &str) -> Result<Vec<SteerMessage>, AgentError> {
+    if !valid_run_id(run_id) {
+        return Err(invalid_run_id_error(run_id));
+    }
+    let path = steer_path(root, run_id);
+    let raw = match read_registry_file(root, &path, STEER_INBOX_MAX_BYTES, "steer inbox") {
+        Ok(raw) => raw,
+        Err(RegistryReadError::Missing) => return Ok(Vec::new()),
+        Err(RegistryReadError::Refused(reason)) => {
+            return Err(steer_error(
+                "steer_inbox_unreadable",
+                reason,
+                "replace the steer inbox with a regular file inside .ai/agent_runs, or remove it and queue the message again; nothing was applied",
+            ))
+        }
+    };
+    let mut messages = Vec::new();
+    for (index, line) in raw.lines().enumerate() {
+        if line.trim().is_empty() || has_duplicate_keys(line) {
+            return Err(steer_error(
+                "steer_inbox_invalid",
+                format!(
+                    "steer inbox line {} is blank or has duplicate keys",
+                    index + 1
+                ),
+                "remove the malformed steer inbox and queue the message again; nothing was applied",
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+            steer_error(
+                "steer_inbox_invalid",
+                format!("steer inbox line {} is not valid JSON: {e}", index + 1),
+                "remove the malformed steer inbox and queue the message again; nothing was applied",
+            )
+        })?;
+        let keys: std::collections::BTreeSet<&str> = value
+            .as_object()
+            .map(|object| object.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        if keys
+            != ["kind", "message", "message_id", "queued_at_ms", "seq"]
+                .into_iter()
+                .collect()
+        {
+            return Err(steer_error(
+                "steer_inbox_invalid",
+                format!("steer inbox line {} does not state exactly seq/message_id/kind/message/queued_at_ms", index + 1),
+                "remove the malformed steer inbox and queue the message again; nothing was applied",
+            ));
+        }
+        let message: SteerMessage = serde_json::from_value(value).map_err(|e| {
+            steer_error(
+                "steer_inbox_invalid",
+                format!("steer inbox line {} has an invalid shape: {e}", index + 1),
+                "remove the malformed steer inbox and queue the message again; nothing was applied",
+            )
+        })?;
+        if message.seq != index as u64 + 1
+            || !valid_run_id(&message.message_id)
+            || message.message.trim().is_empty()
+            || message.message.len() > STEER_MESSAGE_MAX_BYTES
+            || messages
+                .iter()
+                .any(|prior: &SteerMessage| prior.message_id == message.message_id)
+        {
+            return Err(steer_error(
+                "steer_inbox_invalid",
+                format!(
+                    "steer inbox line {} breaks sequence, id, or message bounds",
+                    index + 1
+                ),
+                "remove the malformed steer inbox and queue the message again; nothing was applied",
+            ));
+        }
+        messages.push(message);
+        if messages.len() > STEER_INBOX_MAX_MESSAGES {
+            return Err(steer_error(
+                "steer_inbox_invalid",
+                format!("steer inbox states more than {STEER_INBOX_MAX_MESSAGES} messages"),
+                "let the run reach a step boundary or cancel it before steering again; nothing was applied",
+            ));
+        }
+    }
+    Ok(messages)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteerStatus {
+    pub queued: usize,
+    pub pending: Option<usize>,
+    pub error: Option<String>,
+}
+
+fn applied_steer_ids(session: &Session) -> std::collections::BTreeSet<String> {
+    session
+        .nodes()
+        .filter_map(|node| match &node.kind {
+            NodeKind::Thought { text } => text
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("[operator steer id="))
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(str::to_string),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pending_steer_count(root: &Path, run_id: &str, messages: &[SteerMessage]) -> usize {
+    let applied = load_checkpoint_session(root, run_id)
+        .map(|session| applied_steer_ids(&session))
+        .unwrap_or_default();
+    messages
+        .iter()
+        .filter(|message| !applied.contains(&message.message_id))
+        .count()
+}
+
+/// Steering state for status surfaces. `pending` is `None`
+/// when the inbox itself cannot be read; the error is stated
+/// instead of inventing a zero.
+pub fn steer_status(root: &Path, run_id: &str) -> SteerStatus {
+    match read_steer_messages(root, run_id) {
+        Ok(messages) => SteerStatus {
+            queued: messages.len(),
+            pending: Some(pending_steer_count(root, run_id, &messages)),
+            error: None,
+        },
+        Err(error) => SteerStatus {
+            queued: 0,
+            pending: None,
+            error: Some(format!("{}: {}", error.code, error.message)),
+        },
+    }
+}
+
+/// Queue one follow-up or clarification answer for an active run.
+/// The same caller-supplied `message_id` is idempotent: a retry
+/// returns the original sequence and appends nothing.
+pub fn queue_steer(
+    root: &Path,
+    run_id: &str,
+    kind: SteerKind,
+    message: &str,
+    message_id: Option<&str>,
+) -> Result<SteerOutcome, AgentError> {
+    let record = load_record(root, run_id)?;
+    let now = now_ms();
+    if record.status.is_terminal()
+        || record.effective_status(now) == RunStatus::Interrupted
+        || record.dead_owner_reason().is_some()
+    {
+        return Err(steer_error(
+            "run_not_running",
+            format!(
+                "run `{run_id}` is {} and cannot receive steering",
+                record.effective_status(now).as_str()
+            ),
+            "inspect it with `agent status`; resume a resumable run first, then steer the resumed run",
+        ));
+    }
+    if record.mode == "chat" {
+        return Err(steer_error(
+            "steer_not_supported_for_chat",
+            format!(
+                "run `{run_id}` is a single read-only chat ask and has no step boundary where steering can apply"
+            ),
+            "wait for the chat answer, then start a new chat or code run with the follow-up; nothing was queued",
+        ));
+    }
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(steer_error(
+            "steer_message_empty",
+            "steer message is empty".to_string(),
+            "state one bounded follow-up or clarification answer and retry; nothing was queued",
+        ));
+    }
+    if message.len() > STEER_MESSAGE_MAX_BYTES {
+        return Err(steer_error(
+            "steer_message_too_large",
+            format!(
+                "steer message is {} bytes, above the {STEER_MESSAGE_MAX_BYTES}-byte bound",
+                message.len()
+            ),
+            "shorten the follow-up or clarification answer and retry; nothing was queued",
+        ));
+    }
+    if message
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(steer_error(
+            "steer_message_control_character",
+            "steer message contains control characters".to_string(),
+            "remove control characters and retry; nothing was queued",
+        ));
+    }
+    if let Some(id) = message_id {
+        if !valid_run_id(id) {
+            return Err(steer_error(
+                "invalid_steer_message_id",
+                format!("invalid steer message id `{id}`"),
+                "pass a message id of 1..=80 letters, digits, `-` or `_`, or omit it; nothing was queued",
+            ));
+        }
+    }
+    refuse_symlinked_registry_dirs(root, None).map_err(|e| {
+        steer_error(
+            "steer_inbox_unreadable",
+            e,
+            "replace the symlinked .ai/agent_runs directory with a real directory inside the workspace, then retry; nothing was queued",
+        )
+    })?;
+    let dir = runs_dir(root);
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        steer_error(
+            "steer_inbox_unreadable",
+            format!("cannot create {}: {e}", dir.display()),
+            "check the workspace .ai directory is writable; nothing was queued",
+        )
+    })?;
+    let lock_path = dir.join(format!("{run_id}.steer.lock"));
+    let mut token = None;
+    for _ in 0..100 {
+        match va_core::lock::publish_lock_file(
+            &lock_path,
+            &serde_json::json!({"pid": std::process::id(), "holder": "steer", "acquired_at": now.to_string()}),
+        ) {
+            Ok(value) => {
+                token = Some(value);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(steer_error(
+                    "steer_inbox_unreadable",
+                    format!("cannot lock steer inbox: {e}"),
+                    "retry steering; nothing was queued",
+                ))
+            }
+        }
+    }
+    let Some(token) = token else {
+        return Err(steer_error(
+            "steer_inbox_busy",
+            format!("steer inbox for run `{run_id}` stayed locked"),
+            "retry steering; nothing was queued",
+        ));
+    };
+    let result = (|| {
+        let mut messages = read_steer_messages(root, run_id)?;
+        if let Some(id) = message_id {
+            if let Some(existing) = messages.iter().find(|item| item.message_id == id) {
+                if existing.kind != kind || existing.message != message {
+                    return Err(steer_error(
+                        "steer_message_id_conflict",
+                        format!("steer message id `{id}` already names a different message"),
+                        "retry with a new message id; the original queued message is unchanged",
+                    ));
+                }
+                return Ok(SteerOutcome {
+                    message: existing.clone(),
+                    duplicate: true,
+                    pending: pending_steer_count(root, run_id, &messages),
+                });
+            }
+        }
+        if messages.len() >= STEER_INBOX_MAX_MESSAGES {
+            return Err(steer_error(
+                "steer_inbox_full",
+                format!("steer inbox already holds {STEER_INBOX_MAX_MESSAGES} messages"),
+                "let the run reach a step boundary or cancel it before steering again; nothing was queued",
+            ));
+        }
+        let seq = messages.len() as u64 + 1;
+        let queued = SteerMessage {
+            seq,
+            message_id: message_id
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("steer-{now}-{}-{seq}", std::process::id())),
+            kind,
+            message: message.to_string(),
+            queued_at_ms: now,
+        };
+        let path = steer_path(root, run_id);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(steer_error(
+                    "steer_inbox_unreadable",
+                    format!(
+                        "steer inbox {} is a symlink or not a regular file",
+                        path.display()
+                    ),
+                    "remove it and retry steering; nothing was queued",
+                ));
+            }
+        }
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).map_err(|e| {
+            steer_error(
+                "steer_inbox_unreadable",
+                format!("cannot append steer inbox: {e}"),
+                "check the workspace .ai directory is writable; nothing was queued",
+            )
+        })?;
+        writeln!(file, "{}", serde_json::to_string(&queued).unwrap()).map_err(|e| {
+            steer_error(
+                "steer_inbox_unreadable",
+                format!("cannot append steer inbox: {e}"),
+                "check the workspace .ai directory is writable; nothing was queued",
+            )
+        })?;
+        file.sync_all().map_err(|e| {
+            steer_error(
+                "steer_inbox_unreadable",
+                format!("cannot sync steer inbox: {e}"),
+                "retry steering with the same message id; it is idempotent",
+            )
+        })?;
+        messages.push(queued.clone());
+        Ok(SteerOutcome {
+            message: queued,
+            duplicate: false,
+            pending: pending_steer_count(root, run_id, &messages),
+        })
+    })();
+    va_core::lock::release_lock_file(&lock_path, &token);
+    result
+}
+
 /// One active agent run per workspace (ADR-026).
 ///
 /// The engine and the planner share mutable workspace state (`.ai/`
@@ -8479,6 +8884,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".ai")).unwrap();
         dir
+    }
+
+    #[test]
+    fn steer_queue_is_idempotent_bounded_and_refuses_non_running_runs() {
+        let root = temp_root("steer-queue");
+        let record = RunRecord::new("run-steer", "task", "code");
+        save_record(&root, &record).unwrap();
+        let first = queue_steer(
+            &root,
+            "run-steer",
+            SteerKind::FollowUp,
+            "  prefer the smaller patch  ",
+            Some("msg-1"),
+        )
+        .unwrap();
+        assert!(!first.duplicate);
+        assert_eq!(first.pending, 1);
+        assert_eq!(first.message.seq, 1);
+        assert_eq!(first.message.message, "prefer the smaller patch");
+        let duplicate = queue_steer(
+            &root,
+            "run-steer",
+            SteerKind::FollowUp,
+            "prefer the smaller patch",
+            Some("msg-1"),
+        )
+        .unwrap();
+        assert!(duplicate.duplicate);
+        assert_eq!(duplicate.message, first.message);
+        assert_eq!(read_steer_messages(&root, "run-steer").unwrap().len(), 1);
+        let conflict = queue_steer(
+            &root,
+            "run-steer",
+            SteerKind::Clarification,
+            "different",
+            Some("msg-1"),
+        )
+        .unwrap_err();
+        assert_eq!(conflict.code, "steer_message_id_conflict");
+        let second = queue_steer(
+            &root,
+            "run-steer",
+            SteerKind::Clarification,
+            "the answer is blue",
+            None,
+        )
+        .unwrap();
+        assert_eq!(second.message.seq, 2);
+        assert_eq!(second.pending, 2);
+        for (message, code) in [
+            ("   ".to_string(), "steer_message_empty"),
+            (
+                "bad\u{7}bell".to_string(),
+                "steer_message_control_character",
+            ),
+            (
+                "x".repeat(STEER_MESSAGE_MAX_BYTES + 1),
+                "steer_message_too_large",
+            ),
+        ] {
+            let error =
+                queue_steer(&root, "run-steer", SteerKind::FollowUp, &message, None).unwrap_err();
+            assert_eq!(error.code, code);
+        }
+        let bad_id = queue_steer(
+            &root,
+            "run-steer",
+            SteerKind::FollowUp,
+            "hello",
+            Some("bad id"),
+        )
+        .unwrap_err();
+        assert_eq!(bad_id.code, "invalid_steer_message_id");
+        let mut done = record;
+        done.status = RunStatus::Ok;
+        done.finished_at_ms = Some(now_ms());
+        save_record(&root, &done).unwrap();
+        let refused =
+            queue_steer(&root, "run-steer", SteerKind::FollowUp, "late", None).unwrap_err();
+        assert_eq!(refused.code, "run_not_running");
+        assert!(refused.fix.contains("resume"), "{}", refused.fix);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn steer_inbox_shape_is_fail_closed() {
+        let root = temp_root("steer-shape");
+        let record = RunRecord::new("run-shape-steer", "task", "code");
+        save_record(&root, &record).unwrap();
+        queue_steer(
+            &root,
+            "run-shape-steer",
+            SteerKind::FollowUp,
+            "hello",
+            Some("msg-1"),
+        )
+        .unwrap();
+        let path = steer_path(&root, "run-shape-steer");
+        let good = std::fs::read_to_string(&path).unwrap();
+        for bad in [
+            format!("{good}\n"),
+            good.replace("\"seq\":1", "\"seq\":1,\"seq\":1"),
+            good.replace("\"seq\":1", "\"seq\":2"),
+            good.replace("\"kind\":\"follow_up\"", "\"kind\":\"unknown\""),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let error = read_steer_messages(&root, "run-shape-steer").unwrap_err();
+            assert_eq!(error.code, "steer_inbox_invalid", "{}", error.message);
+        }
+        std::fs::write(&path, good).unwrap();
+        assert_eq!(
+            read_steer_messages(&root, "run-shape-steer").unwrap().len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

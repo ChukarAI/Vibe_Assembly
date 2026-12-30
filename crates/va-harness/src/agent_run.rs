@@ -57,8 +57,8 @@ use va_core::router_client::{
 use crate::agent_events::{AgentEvent, AgentEventKind, EventSink};
 use crate::agent_runs::{
     acquire_run_lock, append_event, cancel_path, dead_lock_owner_reason, load_record, new_run_id,
-    now_ms, record_path, save_checkpoint_session, save_record, summarize_run, touch_lock_file,
-    FileLockGuard, RunCheckpoint, RunRecord, RunStatus, SnapshotStore,
+    now_ms, record_path, save_checkpoint_session, save_record, steer_path, summarize_run,
+    touch_lock_file, FileLockGuard, RunCheckpoint, RunRecord, RunStatus, SnapshotStore,
 };
 use crate::baseline::{BaselineSource, GateBaseline, GateBaselineSetting};
 use crate::engine::{
@@ -3113,7 +3113,8 @@ fn execute_run(
         .with_snapshot_sink(make_snapshot_sink(state.clone()))
         .with_run_id(run_id.clone())
         .with_tool_scopes(scopes)
-        .with_cancel_file(cancel_path(root, &run_id));
+        .with_cancel_file(cancel_path(root, &run_id))
+        .with_steer_file(steer_path(root, &run_id));
     let result = engine.run(&mut session, &mut planner);
     let stats = engine.stats().clone();
     let mut files_touched: Vec<String> = base.files_touched.clone();
