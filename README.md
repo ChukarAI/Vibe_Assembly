@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1808 tests in the workspace (1806 passing locally; the 2
+**Current status:** 1809 tests in the workspace (1807 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1347,6 +1347,7 @@ vibe-assembly-agent resume run-9f2c41ab77      # continue an interrupted/cancell
 vibe-assembly-agent cancel run-9f2c41ab77      # stop a running run
 vibe-assembly-agent steer run-9f2c41ab77 --kind clarification --message "Use the smaller patch." --message-id msg-1 --json  # applies once at the next step boundary
 vibe-assembly-agent runs summary run-9f2c41ab77  # compact digest: what happened, what failed, what is left open
+vibe-assembly-agent runs summary run-9f2c41ab77 --boss  # Boss backfill: at most 2048 bytes, dropped detail counted, full receipt named (ADR-622)
 vibe-assembly-agent runs diff run-9f2c41ab77     # bounded unified diff of what the run changed
 vibe-assembly-agent runs savings --period 30     # Boss/coder split + labelled savings estimate (7/30/all)
 vibe-assembly-agent doctor --probe               # prove each mapped (or, unmapped, assignment-resolved) model answers
@@ -1906,7 +1907,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1808 tests (1806 passing locally; 2 pre-existing sandbox
+Current workspace: **1809 tests (1807 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

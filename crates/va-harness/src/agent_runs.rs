@@ -8059,6 +8059,144 @@ pub fn floor_record_at_stated_sources(root: &Path, record: &mut RunRecord) {
 
 /// Build the digest for a finished (or in-flight) run. The record is
 /// required; a missing event log is reported, not fatal.
+/// Boss-facing backfill budget (ADR-622): the compact
+/// status/result document an outer agent reads instead of
+/// the full summary. Bounded to this many bytes in its
+/// pretty-printed form, the form both CLI and MCP emit.
+pub const BOSS_BACKFILL_MAX_BYTES: usize = 2048;
+
+fn truncate_counted(text: &str, max_bytes: usize, dropped_bytes: &mut usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    *dropped_bytes += text.len() - cut;
+    text[..cut].to_string()
+}
+
+/// Render the Boss backfill for one run summary (ADR-622):
+/// run identity, status, stop reason, resumable,
+/// `next_action` and its fix, counters, cost honesty
+/// (unknown stays unknown, never $0), and as much
+/// open-item/file/model detail as fits the byte budget.
+/// Nothing is truncated silently: every omitted category
+/// is counted in `dropped`, truncated strings count their
+/// dropped bytes, and the full receipt is named with the
+/// real run id. The final pretty-printed form is measured,
+/// never estimated, and optional detail is shed until it
+/// fits; the core fields are never shed.
+pub fn boss_backfill(summary: &RunSummary) -> serde_json::Value {
+    let mut truncated_bytes = 0usize;
+    let next_action_detail =
+        truncate_counted(&summary.next_action_detail, 320, &mut truncated_bytes);
+    let error = summary
+        .error
+        .as_deref()
+        .map(|e| truncate_counted(e, 320, &mut truncated_bytes));
+    let mut open_items: Vec<String> = Vec::new();
+    for item in summary.open_items.iter().take(3) {
+        open_items.push(truncate_counted(item, 160, &mut truncated_bytes));
+    }
+    let mut files: Vec<String> = Vec::new();
+    for file in summary.files_touched.iter().take(5) {
+        files.push(truncate_counted(file, 120, &mut truncated_bytes));
+    }
+    let mut models: Vec<String> = Vec::new();
+    for (role, model) in summary.models_used.iter().take(4) {
+        models.push(truncate_counted(
+            &format!("{role}:{model}"),
+            120,
+            &mut truncated_bytes,
+        ));
+    }
+    let mut dropped = serde_json::json!({
+        "lines": summary.lines.len(),
+        "open_items": summary.open_items.len() - open_items.len(),
+        "files_touched": summary.files_touched.len() - files.len(),
+        "models_used": summary.models_used.len() - models.len(),
+        "fallback_detail": summary.fallback_detail.len(),
+        "slice_receipts": summary.slice_receipts.len(),
+        "quota_signals": summary.quota_signals.len(),
+        "baseline_fixed_tests": summary.baseline_fixed_tests.len(),
+        "truncated_bytes": truncated_bytes,
+    });
+    let build = |open_items: &[String],
+                 files: &[String],
+                 models: &[String],
+                 dropped: &serde_json::Value|
+     -> serde_json::Value {
+        serde_json::json!({
+            "run_id": summary.run_id,
+            "status": summary.status,
+            "stop_reason": summary.stop_reason,
+            "failure_category": summary.failure_category,
+            "resumable": summary.resumable,
+            "next_action": summary.next_action,
+            "next_action_detail": next_action_detail,
+            "steps": summary.steps,
+            "patches": summary.patches,
+            "verifications": summary.verifications,
+            "judge_rejections": summary.judge_rejections,
+            "scope_denials": summary.scope_denials,
+            "fallbacks_used": summary.fallbacks_used,
+            "model_calls": summary.model_calls,
+            "cost_state": summary.cost_state,
+            "measured_cost_micros": summary.measured_cost_micros,
+            "unknown_cost_calls": summary.unknown_cost_calls,
+            "duration_ms": if summary.duration_ms == 0 {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(summary.duration_ms)
+            },
+            "resumes": summary.resumes,
+            "events_seen": summary.events_seen,
+            "events_skipped": summary.events_skipped,
+            "error_kind": summary.error_kind,
+            "error": error,
+            "open_items": open_items,
+            "files_touched": files,
+            "models_used": models,
+            "dropped": dropped,
+            "full_receipt": {
+                "record": format!(".ai/agent_runs/{}.json", summary.run_id),
+                "events": format!(".ai/agent_runs/{}.events.jsonl", summary.run_id),
+                "command": format!(
+                    "vibe-assembly-agent runs summary {} --json",
+                    summary.run_id
+                ),
+            },
+            "budget_bytes": BOSS_BACKFILL_MAX_BYTES,
+        })
+    };
+    let fits = |doc: &serde_json::Value| {
+        serde_json::to_string_pretty(doc)
+            .map(|text| text.len() <= BOSS_BACKFILL_MAX_BYTES)
+            .unwrap_or(false)
+    };
+    let mut doc = build(&open_items, &files, &models, &dropped);
+    // Shed optional detail, least decision-relevant first,
+    // counting every shed item in `dropped`.
+    while !fits(&doc) && !models.is_empty() {
+        models.pop();
+        dropped["models_used"] = serde_json::json!(summary.models_used.len() - models.len());
+        doc = build(&open_items, &files, &models, &dropped);
+    }
+    while !fits(&doc) && !files.is_empty() {
+        files.pop();
+        dropped["files_touched"] = serde_json::json!(summary.files_touched.len() - files.len());
+        doc = build(&open_items, &files, &models, &dropped);
+    }
+    while !fits(&doc) && !open_items.is_empty() {
+        open_items.pop();
+        dropped["open_items"] = serde_json::json!(summary.open_items.len() - open_items.len());
+        doc = build(&open_items, &files, &models, &dropped);
+    }
+    doc
+}
+
 pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError> {
     let now = now_ms();
     let record = load_record(root, run_id)?;
@@ -20163,6 +20301,89 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("no event log")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boss_backfill_fits_budget_counts_dropped_and_names_full_receipt() {
+        // ADR-622: the full summary grows without bound
+        // (files, models, error, open items); the Boss
+        // backfill stays inside 2048 pretty-printed bytes,
+        // counts every dropped category, keeps next_action
+        // and the failure fix, and names the full receipt
+        // with the real run id.
+        let root = temp_root("boss-backfill");
+        let mut record = RunRecord::new("run-backfill", "do a thing", "code");
+        record.status = RunStatus::Error;
+        record.steps = 9;
+        record.error = Some("x".repeat(4000));
+        record.finished_at_ms = Some(record.started_at_ms);
+        save_record(&root, &record).unwrap();
+        let mut summary = summarize_run(&root, "run-backfill").unwrap();
+        summary.files_touched = (0..200)
+            .map(|n| format!("src/very/long/path/component/file-{n}.rs"))
+            .collect();
+        summary.models_used = (0..40)
+            .map(|n| (format!("role{n}"), format!("model-with-a-long-name-{n}")))
+            .collect();
+        summary.open_items = (0..30)
+            .map(|n| format!("open item {n} {}", "detail ".repeat(20)))
+            .collect();
+        summary.cost_state = CostState::Unknown;
+        summary.measured_cost_micros = None;
+        summary.next_action_detail = format!(
+            "fix the task, then resume: {}",
+            "exact command detail ".repeat(40)
+        );
+        let full_bytes = serde_json::to_string_pretty(&summary).unwrap().len();
+        assert!(
+            full_bytes > BOSS_BACKFILL_MAX_BYTES * 4,
+            "fixture must dwarf the budget: {full_bytes}"
+        );
+        let doc = boss_backfill(&summary);
+        let rendered = serde_json::to_string_pretty(&doc).unwrap();
+        assert!(
+            rendered.len() <= BOSS_BACKFILL_MAX_BYTES,
+            "backfill {} bytes over budget",
+            rendered.len()
+        );
+        eprintln!(
+            "boss backfill fixture: full summary {full_bytes} bytes, backfill {} bytes",
+            rendered.len()
+        );
+        assert_eq!(doc["run_id"], "run-backfill");
+        assert!(doc["next_action"].is_string());
+        assert!(
+            doc["next_action_detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("fix the task, then resume"),
+            "failure fix stays inside the budget: {doc}"
+        );
+        assert_eq!(doc["dropped"]["lines"], summary.lines.len());
+        assert!(
+            doc["dropped"]["files_touched"].as_u64().unwrap() >= 195,
+            "{doc}"
+        );
+        assert!(
+            doc["dropped"]["models_used"].as_u64().unwrap() >= 36,
+            "{doc}"
+        );
+        assert!(
+            doc["dropped"]["truncated_bytes"].as_u64().unwrap() > 0,
+            "{doc}"
+        );
+        assert_eq!(
+            doc["full_receipt"]["record"],
+            ".ai/agent_runs/run-backfill.json"
+        );
+        assert_eq!(
+            doc["full_receipt"]["command"],
+            "vibe-assembly-agent runs summary run-backfill --json"
+        );
+        // Unknown cost stays unknown, never $0.
+        assert_eq!(doc["cost_state"], "unknown");
+        assert!(doc["measured_cost_micros"].is_null());
         let _ = std::fs::remove_dir_all(&root);
     }
 

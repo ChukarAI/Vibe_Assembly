@@ -40,9 +40,9 @@ use va_harness::agent_run::{
     should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer, read_events,
-    read_run_lock, request_cancel, run_diff, savings_meter, scan_run_records, steer_status,
-    summarize_run, CancelOutcome, RunRecord, RunSummary, SteerKind,
+    boss_backfill, derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer,
+    read_events, read_run_lock, request_cancel, run_diff, savings_meter, scan_run_records,
+    steer_status, summarize_run, CancelOutcome, RunRecord, RunSummary, SteerKind,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
@@ -1616,6 +1616,11 @@ pub enum RunsCommand {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Emit the Boss backfill instead: compact JSON
+        /// bounded to 2048 bytes, dropped detail counted,
+        /// full receipt named (ADR-622)
+        #[arg(long)]
+        boss: bool,
     },
     /// Show one run as a one-page human receipt (at most 40
     /// lines / 4096 bytes, omissions counted, ADR-493):
@@ -3646,11 +3651,18 @@ pub fn run_agent(
             if let Some(RunsCommand::Summary {
                 run_id,
                 json: summary_json,
+                boss,
             }) = action
             {
                 return match summarize_run(root, run_id) {
                     Ok(summary) => {
-                        if *summary_json || *json {
+                        if *boss {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&boss_backfill(&summary))
+                                    .unwrap_or_default()
+                            );
+                        } else if *summary_json || *json {
                             println!(
                                 "{}",
                                 serde_json::to_string_pretty(&summary).unwrap_or_default()

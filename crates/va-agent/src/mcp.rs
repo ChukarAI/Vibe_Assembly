@@ -107,8 +107,9 @@ use va_harness::agent_run::{
     preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer, read_events,
-    read_run_lock, request_cancel, run_diff, steer_status, summarize_run, CancelOutcome, SteerKind,
+    boss_backfill, derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer,
+    read_events, read_run_lock, request_cancel, run_diff, steer_status, summarize_run,
+    CancelOutcome, SteerKind,
 };
 use va_harness::chat_store::{
     append_message, conversation_path, create_conversation, list_conversations, load_conversation,
@@ -653,7 +654,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_agent_runs",
-            "description": "Inspect, steer, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any; a listed record the loader refuses and a stated record file that cannot bind where it sits (one folder down, a case-variant or backup suffix, an unaddressable id) are stated in unreadable_runs with their error code, never dropped, and a registry directory that cannot be listed is stated in registry_error, so an empty runs array beside either is a corrupt registry, not a fresh one); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, steer_queued/steer_pending/steer_error, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). steer: queue one follow_up or clarification message (message, optional message_id idempotency key) for a running run; it applies once at the next step boundary. cancel: stop a running run (or finalize a stale one as cancelled). Row/status/summary next_action values: resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete; the list-level next_action is run_task | list_runs | inspect_run. resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Inspect, steer, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any; a listed record the loader refuses and a stated record file that cannot bind where it sits (one folder down, a case-variant or backup suffix, an unaddressable id) are stated in unreadable_runs with their error code, never dropped, and a registry directory that cannot be listed is stated in registry_error, so an empty runs array beside either is a corrupt registry, not a fresh one); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, steer_queued/steer_pending/steer_error, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields); compact:true returns the Boss backfill bounded to 2048 bytes with dropped detail counted and the full receipt named. diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). steer: queue one follow_up or clarification message (message, optional message_id idempotency key) for a running run; it applies once at the next step boundary. cancel: stop a running run (or finalize a stale one as cancelled). Row/status/summary next_action values: resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete; the list-level next_action is run_task | list_runs | inspect_run. resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -671,7 +672,8 @@ fn tool_catalog() -> Value {
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "default": 0, "description": "For resume: how long to wait in milliseconds (0..=3600000) for the workspace run lock (default 0)" },
                     "kind": { "type": "string", "enum": ["follow_up", "clarification"], "default": "follow_up", "description": "For steer: follow_up or clarification (default follow_up)" },
                     "message": { "type": "string", "description": "For steer: bounded operator message, at most 4096 bytes" },
-                    "message_id": { "type": "string", "description": "For steer: caller idempotency id; same id and message returns the original sequence" }
+                    "message_id": { "type": "string", "description": "For steer: caller idempotency id; same id and message returns the original sequence" },
+                    "compact": { "type": "boolean", "default": false, "description": "For summary: return the Boss backfill bounded to 2048 bytes with dropped detail counted and the full receipt named (default false)" }
                 },
                 "required": ["action"]
             }
@@ -3865,6 +3867,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     ("kind", &["steer"]),
                     ("message", &["steer"]),
                     ("message_id", &["steer"]),
+                    ("compact", &["summary"]),
                 ],
             )?;
             if action == "list" {
@@ -4050,9 +4053,13 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 }
                 "summary" => {
                     let summary = summarize_run(r, &run_id).map_err(|e| agent_error_json(&e))?;
-                    Ok(tool_text(
-                        &serde_json::to_value(&summary).unwrap_or(Value::Null),
-                    ))
+                    if args.get("compact").and_then(|v| v.as_bool()) == Some(true) {
+                        Ok(tool_text(&boss_backfill(&summary)))
+                    } else {
+                        Ok(tool_text(
+                            &serde_json::to_value(&summary).unwrap_or(Value::Null),
+                        ))
+                    }
                 }
                 "diff" => {
                     let result = run_diff(r, &run_id).map_err(|e| agent_error_json(&e))?;
