@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1807 tests in the workspace (1805 passing locally; the 2
+**Current status:** 1808 tests in the workspace (1806 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1380,6 +1380,9 @@ next plan through a run-experience section in the Boss prompt.
 The same surface exists as 31 MCP tools over stdio (`vibe-assembly-agent` with
 no args, or `vibe-assembly mcp`); `tools/list` is a slim catalog (schema shape with machine-readable
 `minimum`/`maximum`/`default` kept, prose descriptions stripped) and
+every tool states its risk class (`readOnlyHint` / `destructiveHint` /
+`idempotentHint` / `openWorldHint`, worst-case for action-dependent tools,
+ADR-621) so a client's approval UI never parses prose;
 `vibe_assembly_tool_detail` loads any tool's full description on demand
 (ADR-166) instead of guessing argument semantics. A top-level argument
 given as `null` counts as omitted; a nested `null` (inside an object, map,
@@ -1903,7 +1906,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1807 tests (1805 passing locally; 2 pre-existing sandbox
+Current workspace: **1808 tests (1806 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

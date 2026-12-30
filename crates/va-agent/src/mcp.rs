@@ -1166,14 +1166,82 @@ fn tool_catalog() -> Value {
     }
     // ADR-179: unknown arguments are refused server-side
     // (`validate_tool_args`), so the advertised schema says so.
+    // ADR-621: registration, approval, and visibility are
+    // separate decisions; every registered tool states its
+    // machine-readable risk class from one table, so a
+    // client's approval UI never has to parse prose to tell
+    // a read-only tool from a destructive one.
     if let Some(entries) = catalog.as_array_mut() {
         for entry in entries {
             if let Some(schema) = entry.get_mut("inputSchema") {
                 schema["additionalProperties"] = json!(false);
             }
+            let name = entry["name"].as_str().unwrap_or("").to_string();
+            entry["annotations"] = tool_annotations(&name);
         }
     }
     catalog
+}
+
+/// The one risk-class table (ADR-621): read-only, destructive,
+/// idempotent, and open-world hints per registered tool.
+/// Action-dependent tools carry their worst case
+/// (`agent_roles` set, `agent_runs` cancel/resume,
+/// `plan` run/step, `session_dag` rollback). An unknown or
+/// newly registered tool defaults to non-read-only and
+/// destructive, so registration can never silently claim
+/// safety; the census test pins the read-only set by name.
+fn tool_annotations(name: &str) -> Value {
+    let (read_only, destructive, idempotent, open_world) = match name {
+        // Pure workspace reads: no write, no shell, no network.
+        "vibe_assembly_list_blocks"
+        | "vibe_assembly_judge_diff"
+        | "vibe_assembly_diagnose_blocks"
+        | "vibe_assembly_explore"
+        | "vibe_assembly_graph_health"
+        | "vibe_assembly_orient"
+        | "vibe_assembly_prior_art"
+        | "vibe_assembly_query_experience"
+        | "vibe_assembly_repomap"
+        | "vibe_assembly_tool_detail"
+        | "vibe_assembly_chat_list"
+        | "vibe_assembly_chat_show"
+        | "vibe_assembly_sync_inspect"
+        | "vibe_assembly_computer_use_dry_run" => (true, false, true, false),
+        // Reads that consult the live Router pool.
+        "vibe_assembly_auto_combo"
+        | "vibe_assembly_router_models"
+        | "vibe_assembly_recommend_models" => (true, false, true, true),
+        // Doctor writes nothing, but probe:true spends real
+        // completions, so it is not idempotent.
+        "vibe_assembly_agent_doctor" => (true, false, false, true),
+        // Appends to the conversation and calls a model;
+        // never writes workspace files.
+        "vibe_assembly_chat_ask" => (false, false, false, true),
+        // Append-only incident record.
+        "vibe_assembly_record_incident" => (false, false, false, false),
+        // Destructive workspace writes, closed world.
+        "vibe_assembly_patch_block"
+        | "vibe_assembly_session_dag"
+        | "vibe_assembly_agent_roles"
+        | "vibe_assembly_tournament_step"
+        | "vibe_assembly_propose_probe_compose"
+        | "vibe_assembly_sync_export"
+        | "vibe_assembly_sync_import" => (false, true, false, false),
+        // Destructive and open world: model spend, shell, or
+        // real OS input.
+        "vibe_assembly_run_task"
+        | "vibe_assembly_plan"
+        | "vibe_assembly_agent_runs"
+        | "vibe_assembly_computer_use_live" => (false, true, false, true),
+        _ => (false, true, false, true),
+    };
+    json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    })
 }
 
 /// Fail-closed argument validation against the catalog schema
@@ -1667,6 +1735,24 @@ fn slim_tool_catalog() -> Value {
         for entry in entries {
             let name = entry["name"].as_str().unwrap_or("").to_string();
             entry["description"] = json!(tool_summary(&name));
+            // ADR-621: the slim projection keeps every
+            // non-default risk hint and elides the MCP
+            // defaults (readOnly false, destructive true,
+            // idempotent false, openWorld true), which state
+            // nothing a client does not already assume.
+            if let Some(annotations) = entry.get_mut("annotations").and_then(|a| a.as_object_mut())
+            {
+                for (key, default) in [
+                    ("readOnlyHint", false),
+                    ("destructiveHint", true),
+                    ("idempotentHint", false),
+                    ("openWorldHint", true),
+                ] {
+                    if annotations.get(key).and_then(|v| v.as_bool()) == Some(default) {
+                        annotations.remove(key);
+                    }
+                }
+            }
             if let Some(schema) = entry.get_mut("inputSchema") {
                 strip_schema_descriptions(schema);
             }
@@ -5803,6 +5889,121 @@ mod tests {
         assert!(names.contains(&"vibe_assembly_record_incident"));
     }
 
+    #[test]
+    fn every_tool_states_its_risk_class_and_read_only_set_is_pinned() {
+        // ADR-621: registration, approval, and visibility are
+        // separate decisions. Every registered tool carries
+        // all four risk hints from the one table; the
+        // read-only set is pinned by name so a new tool
+        // cannot silently claim safety, and an unknown name
+        // defaults destructive.
+        let catalog = tool_catalog();
+        let tools = catalog.as_array().unwrap();
+        assert_eq!(tools.len(), 31);
+        let mut read_only: Vec<&str> = Vec::new();
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            let annotations = &tool["annotations"];
+            for key in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(
+                    annotations[key].is_boolean(),
+                    "{name} lacks boolean {key}: {annotations}"
+                );
+            }
+            if annotations["readOnlyHint"] == json!(true) {
+                assert_eq!(
+                    annotations["destructiveHint"],
+                    json!(false),
+                    "{name} is read-only and destructive"
+                );
+                read_only.push(name);
+            }
+        }
+        read_only.sort_unstable();
+        assert_eq!(
+            read_only,
+            [
+                "vibe_assembly_agent_doctor",
+                "vibe_assembly_auto_combo",
+                "vibe_assembly_chat_list",
+                "vibe_assembly_chat_show",
+                "vibe_assembly_computer_use_dry_run",
+                "vibe_assembly_diagnose_blocks",
+                "vibe_assembly_explore",
+                "vibe_assembly_graph_health",
+                "vibe_assembly_judge_diff",
+                "vibe_assembly_list_blocks",
+                "vibe_assembly_orient",
+                "vibe_assembly_prior_art",
+                "vibe_assembly_query_experience",
+                "vibe_assembly_recommend_models",
+                "vibe_assembly_repomap",
+                "vibe_assembly_router_models",
+                "vibe_assembly_sync_inspect",
+                "vibe_assembly_tool_detail",
+            ]
+        );
+        for destructive in [
+            "vibe_assembly_patch_block",
+            "vibe_assembly_session_dag",
+            "vibe_assembly_agent_roles",
+            "vibe_assembly_agent_runs",
+            "vibe_assembly_plan",
+            "vibe_assembly_run_task",
+            "vibe_assembly_tournament_step",
+            "vibe_assembly_computer_use_live",
+            "vibe_assembly_sync_import",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == json!(destructive))
+                .unwrap();
+            assert_eq!(
+                tool["annotations"]["destructiveHint"],
+                json!(true),
+                "{destructive} must state destructive"
+            );
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"],
+                json!(false),
+                "{destructive} must not claim read-only"
+            );
+        }
+        assert_eq!(
+            tool_annotations("vibe_assembly_not_a_tool"),
+            json!({
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true,
+            })
+        );
+        // The slim projection keeps the non-default hints a
+        // client approval UI switches on.
+        let slim = slim_tool_catalog();
+        let slim_tools = slim.as_array().unwrap();
+        let judge = slim_tools
+            .iter()
+            .find(|t| t["name"] == json!("vibe_assembly_judge_diff"))
+            .unwrap();
+        assert_eq!(judge["annotations"]["readOnlyHint"], json!(true));
+        assert_eq!(judge["annotations"]["destructiveHint"], json!(false));
+        let live = slim_tools
+            .iter()
+            .find(|t| t["name"] == json!("vibe_assembly_computer_use_live"))
+            .unwrap();
+        assert!(
+            live["annotations"].get("readOnlyHint").is_none(),
+            "default hints are elided in slim: {}",
+            live["annotations"]
+        );
+    }
+
     /// ADR-166: `tools/list` is a slim catalog under a byte
     /// budget, and the detail it strips loads verbatim on demand
     /// through `vibe_assembly_tool_detail` — outside a workspace
@@ -5835,10 +6036,19 @@ mod tests {
         // gate, never a tool per verb. Raised 19,500 -> 20,000
         // in ADR-427, measured 19,592: record-incident is the
         // third lean gate tool; listing incidents rides
-        // prior-art search instead of a fourth.
+        // prior-art search instead of a fourth. Raised
+        // 20,000 -> 22,500 in ADR-621, measured 21,957: every
+        // tool now states its machine-readable risk class
+        // (read-only/destructive/idempotent/open-world) so a
+        // client's approval decision never parses prose;
+        // default-valued hints are elided in the slim
+        // projection, and the closed-schema
+        // additionalProperties:false stays, because a slim
+        // schema that diverges from the enforced one is a
+        // guess factory.
         assert!(
-            resp_str.len() < 20_000,
-            "slim tools/list is {} bytes, budget 20000",
+            resp_str.len() < 22_500,
+            "slim tools/list is {} bytes, budget 22500",
             resp_str.len()
         );
         let resp: Value = serde_json::from_str(&resp_str).unwrap();
