@@ -2154,6 +2154,7 @@ pub fn preview_agent_run(
                         let ctx = RequestContext {
                             role: None,
                             node_id: None,
+                            call_id: None,
                             profile: Some(mode.as_str().to_string()),
                             is_retry: false,
                             reasoning_effort: ReasoningEffort::Auto,
@@ -2912,6 +2913,7 @@ fn execute_run(
         let ctx = RequestContext {
             role: None,
             node_id: None,
+            call_id: None,
             profile: Some(mode.as_str().to_string()),
             is_retry: false,
             reasoning_effort: ReasoningEffort::Auto,
@@ -3752,6 +3754,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: "code".into(),
                     model: "coder:free".into(),
                     system_bytes: 100,
@@ -4626,6 +4629,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: "code".to_string(),
                     model: "coder:free".to_string(),
                     system_bytes: 100,

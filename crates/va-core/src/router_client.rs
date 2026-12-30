@@ -496,10 +496,35 @@ pub fn anthropic_headers(api_key: &str) -> Vec<(String, String)> {
 pub struct RequestContext {
     pub role: Option<String>,
     pub node_id: Option<u64>,
+    /// Per-wire-attempt call identity (ADR-624), distinct
+    /// from `node_id`, which names the session node and is
+    /// legitimately reused while the head is unchanged.
+    pub call_id: Option<String>,
     pub profile: Option<String>,
     pub is_retry: bool,
     /// Requested reasoning effort; resolved per model before emission.
     pub reasoning_effort: ReasoningEffort,
+}
+
+/// Mint a fresh call identity for one wire attempt
+/// (ADR-624): a per-process nonce (pid mixed with the
+/// first mint's nanosecond clock) plus a monotonic
+/// sequence, so retries, fallbacks, resumes, and chat
+/// continuations never reuse an earlier attempt's id.
+/// Gaps are fine; reuse is not.
+pub fn next_call_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    static NONCE: OnceLock<u64> = OnceLock::new();
+    let nonce = *NONCE.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ ((std::process::id() as u64) << 32)
+    });
+    format!("call-{nonce:x}-{}", SEQ.fetch_add(1, Ordering::SeqCst))
 }
 
 impl RequestContext {
@@ -510,6 +535,9 @@ impl RequestContext {
         }
         if let Some(id) = self.node_id {
             h.push(("X-Vibe-Node-Id".to_string(), id.to_string()));
+        }
+        if let Some(id) = &self.call_id {
+            h.push(("X-Vibe-Call-Id".to_string(), id.clone()));
         }
         if let Some(p) = &self.profile {
             h.push(("X-Vibe-Profile".to_string(), p.clone()));
@@ -5874,6 +5902,7 @@ mod tests {
         let ctx = RequestContext {
             role: Some("code".into()),
             node_id: Some(42),
+            call_id: None,
             profile: Some("portable".into()),
             is_retry: true,
             reasoning_effort: ReasoningEffort::Auto,
@@ -5884,6 +5913,25 @@ mod tests {
         assert!(headers.contains(&("X-Vibe-Profile".into(), "portable".into())));
         assert!(headers.contains(&("X-Vibe-Retry".into(), "1".into())));
         assert!(headers.contains(&("Cache-Control".into(), "no-cache".into())));
+    }
+
+    #[test]
+    fn call_ids_are_never_reused_and_travel_as_their_own_header() {
+        // ADR-624: node id names the session node and is
+        // reused while the head is unchanged; call id is
+        // per wire attempt and must never repeat.
+        let ids: Vec<String> = (0..1000).map(|_| next_call_id()).collect();
+        let unique: std::collections::BTreeSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len());
+        assert!(ids.iter().all(|id| id.starts_with("call-")));
+        let ctx = RequestContext {
+            node_id: Some(42),
+            call_id: Some(ids[0].clone()),
+            ..Default::default()
+        };
+        let headers = ctx.headers();
+        assert!(headers.contains(&("X-Vibe-Node-Id".into(), "42".into())));
+        assert!(headers.contains(&("X-Vibe-Call-Id".into(), ids[0].clone())));
     }
 
     #[test]

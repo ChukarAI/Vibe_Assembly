@@ -2930,6 +2930,7 @@ impl LiveRouterPlanner {
         let ctx = RequestContext {
             role: Some(role.to_string()),
             node_id: None,
+            call_id: None,
             profile: Some(self.config.mode.as_str().to_string()),
             is_retry: false,
             reasoning_effort: ReasoningEffort::Auto,
@@ -3621,9 +3622,15 @@ impl LiveRouterPlanner {
                     }
                     attempt_number += 1;
                     let attempt_started = std::time::Instant::now();
+                    // ADR-624: every wire attempt mints a
+                    // fresh call id, reserved before the
+                    // send; the node id keeps naming the
+                    // session node.
+                    let call_id = va_core::router_client::next_call_id();
                     let ctx = RequestContext {
                         role: Some(role.to_string()),
                         node_id: session.head(),
+                        call_id: Some(call_id.clone()),
                         profile: Some(self.config.mode.as_str().to_string()),
                         is_retry: retried
                             || !self.last_diagnostics.is_empty()
@@ -3875,6 +3882,7 @@ impl LiveRouterPlanner {
                         usage.latency_ms_max = usage.latency_ms_max.max(attempt_latency_ms);
                     }
                     let call = ChatCall {
+                        call_id: Some(call_id),
                         role: role.to_string(),
                         model: model.clone(),
                         system_bytes: messages[0].content.len() as u64,

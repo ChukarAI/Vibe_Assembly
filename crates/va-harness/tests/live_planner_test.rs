@@ -36,6 +36,7 @@ fn test_live_planner_context_headers_and_retries() {
     let boss_ctx = RequestContext {
         role: Some("boss".into()),
         node_id: Some(1),
+        call_id: None,
         profile: Some("workstation".into()),
         is_retry: false,
         ..RequestContext::default()
@@ -49,6 +50,7 @@ fn test_live_planner_context_headers_and_retries() {
     let retry_ctx = RequestContext {
         role: Some("code".into()),
         node_id: Some(2),
+        call_id: None,
         profile: None,
         is_retry: true,
         ..RequestContext::default()

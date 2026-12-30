@@ -17633,6 +17633,7 @@ mod tests {
         let measured = ReplyTurn {
             text: "done".to_string(),
             call: Some(ChatCall {
+                call_id: None,
                 role: "chat".to_string(),
                 model: "m1".to_string(),
                 system_bytes: 100,

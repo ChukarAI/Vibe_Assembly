@@ -1,4 +1,5 @@
 # Current Operational State
+- 2026-12-30 wave 539 (ADR-624): per-attempt call ids never reused, steer state in summary/backfill handoff. 1 new test; suite 1811 total, 1807 passing env-isolated (4 known); fmt/clippy clean.
 - 2026-12-30 wave 538 (ADR-623): timing breakdown in summary and backfill; model/gate measured, routing/tool/delivery unknown null. 1 new test; suite 1810 total, 1806 passing env-isolated (4 known); fmt/clippy clean.
 - 2026-12-30 wave 537 (ADR-622): Boss backfill 2048-byte bounded summary on CLI --boss and MCP compact:true, dropped counted, full receipt named. 1 new test; suite 1809 total, 1805 passing env-isolated (4 known); fixture 22,561 to 2,038 bytes; fmt/clippy clean. Residual: status/logs/run results still unbounded, opt-in only.
 - 2026-12-30 wave 536 (ADR-621): MCP risk-class annotations on all 31 tools from one table, worst-case action-dependent, unknown defaults destructive, slim keeps non-default hints, budget 22,500 measured 21,957. 1 new census test; suite 1808 total, 1803 passing env-isolated (4 known plus 1 timing under load); fmt clean, clippy va-agent clean. Residual: no server-side visibility filter yet.

@@ -93,6 +93,11 @@ impl ChatRole {
 /// fabricated zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatCall {
+    /// Per-wire-attempt identity (ADR-624). Absent in
+    /// records written before it existed: unknown, never
+    /// fabricated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     pub role: String,
     pub model: String,
     pub system_bytes: u64,
@@ -111,6 +116,7 @@ impl ChatCall {
     /// The ADR-111 event this record mirrors.
     pub fn to_event_kind(&self) -> AgentEventKind {
         AgentEventKind::ModelCall {
+            call_id: self.call_id.clone(),
             role: self.role.clone(),
             model: self.model.clone(),
             system_bytes: self.system_bytes,
@@ -126,6 +132,7 @@ impl ChatCall {
     pub fn from_event_kind(kind: &AgentEventKind) -> Option<ChatCall> {
         match kind {
             AgentEventKind::ModelCall {
+                call_id,
                 role,
                 model,
                 system_bytes,
@@ -134,6 +141,7 @@ impl ChatCall {
                 latency_ms,
                 succeeded,
             } => Some(ChatCall {
+                call_id: call_id.clone(),
                 role: role.clone(),
                 model: model.clone(),
                 system_bytes: *system_bytes,
@@ -1295,6 +1303,7 @@ mod tests {
 
     fn sample_call() -> ChatCall {
         ChatCall {
+            call_id: None,
             role: "chat".to_string(),
             model: "deepseek-flash-free".to_string(),
             system_bytes: 1_024,

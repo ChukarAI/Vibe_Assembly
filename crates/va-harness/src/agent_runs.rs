@@ -7442,6 +7442,16 @@ pub struct RunSummary {
     /// serialized before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<TimingBreakdown>,
+    /// Operator steering state (ADR-619/624): queued and
+    /// pending counts, so a bounded handoff preserves
+    /// outstanding operator messages. Pending is `None`
+    /// when the inbox cannot be read, never invented zero.
+    #[serde(default)]
+    pub steer_queued: usize,
+    #[serde(default)]
+    pub steer_pending: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_error: Option<String>,
 }
 
 /// `skip_serializing_if` for the new summary counters: a zero count
@@ -8210,6 +8220,9 @@ pub fn boss_backfill(summary: &RunSummary) -> serde_json::Value {
                 serde_json::json!(summary.duration_ms)
             },
             "resumes": summary.resumes,
+            "steer_queued": summary.steer_queued,
+            "steer_pending": summary.steer_pending,
+            "steer_error": summary.steer_error,
             "events_seen": summary.events_seen,
             "events_skipped": summary.events_skipped,
             "error_kind": summary.error_kind,
@@ -8798,6 +8811,7 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
     // The digest stays compact: at most 20 lines; the struct fields
     // keep the full data.
     lines.truncate(20);
+    let steer = steer_status(root, run_id);
     // ADR-623: timing breakdown from measured sources
     // only. Model inference is the summed wire-attempt
     // latency; gate verification sums the sandbox
@@ -8941,6 +8955,9 @@ pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError
         savings,
         same_model_roles,
         timing: Some(timing),
+        steer_queued: steer.queued,
+        steer_pending: steer.pending,
+        steer_error: steer.error,
     })
 }
 
@@ -11685,6 +11702,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: role.to_string(),
                     model: model.to_string(),
                     system_bytes: 100,
@@ -12193,6 +12211,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: role.to_string(),
                     model: "model-x".to_string(),
                     system_bytes,
@@ -12735,6 +12754,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: "code".to_string(),
                     model: "coder:free".to_string(),
                     system_bytes: 100,
@@ -13598,6 +13618,7 @@ mod tests {
                 1,
                 11,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: role.to_string(),
                     model: model.to_string(),
                     system_bytes: 100,
@@ -15718,6 +15739,7 @@ mod tests {
                 role_total_cost_micros: 5,
             },
             AgentEventKind::ModelCall {
+                call_id: None,
                 role: "code".to_string(),
                 model: "model-x".to_string(),
                 system_bytes: 100,
@@ -16578,6 +16600,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: "code".to_string(),
                     model: "m1".to_string(),
                     system_bytes: system,
@@ -16644,6 +16667,7 @@ mod tests {
         let message =
             crate::chat_store::ChatMessage::new(crate::chat_store::ChatRole::Assistant, "hi")
                 .with_call(Some(crate::chat_store::ChatCall {
+                    call_id: None,
                     role: "chat".to_string(),
                     model: "m1".to_string(),
                     system_bytes: 0,
@@ -20665,6 +20689,7 @@ mod tests {
                     1,
                     10,
                     AgentEventKind::ModelCall {
+                        call_id: None,
                         role: role.to_string(),
                         model: "m".to_string(),
                         system_bytes: system,
@@ -20790,6 +20815,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: "boss".into(),
                     model: "boss".into(),
                     system_bytes: 100,
@@ -20834,6 +20860,7 @@ mod tests {
                 2,
                 20,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: "code".into(),
                     model: "coder:free".into(),
                     system_bytes: 100,
@@ -20891,6 +20918,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: "code".into(),
                     model: "coder:free".into(),
                     system_bytes: 100,
@@ -21120,6 +21148,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: "coder".to_string(),
                     model: "coder".to_string(),
                     system_bytes: 900_000,
@@ -21989,6 +22018,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: role.to_string(),
                     model: "model-x".to_string(),
                     system_bytes: prompt_bytes,

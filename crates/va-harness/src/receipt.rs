@@ -1212,6 +1212,7 @@ mod tests {
 
     fn model_call(model: &str, succeeded: bool) -> AgentEventKind {
         AgentEventKind::ModelCall {
+            call_id: None,
             role: "code".to_string(),
             model: model.to_string(),
             system_bytes: 100,
@@ -1427,6 +1428,7 @@ mod tests {
     fn receipt_splits_boss_and_coder_bytes() {
         let mut acc = SliceAccumulator::new();
         acc.observe(&AgentEventKind::ModelCall {
+            call_id: None,
             role: "boss".to_string(),
             model: "boss-model".to_string(),
             system_bytes: 100,
@@ -1437,6 +1439,7 @@ mod tests {
         });
         acc.observe(&model_call("coder:free", true));
         acc.observe(&AgentEventKind::ModelCall {
+            call_id: None,
             role: "judge".to_string(),
             model: "judge-model".to_string(),
             system_bytes: 50,

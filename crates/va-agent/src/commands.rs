@@ -6385,6 +6385,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: "code".into(),
                     model: "coder:free".into(),
                     system_bytes: 100,

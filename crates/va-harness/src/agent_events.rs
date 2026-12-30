@@ -193,6 +193,12 @@ pub enum AgentEventKind {
     /// before ADR-111 have no such events; summaries read that
     /// as unknown, never as zero calls.
     ModelCall {
+        /// Per-wire-attempt identity (ADR-624), reserved
+        /// before the send and never reused across
+        /// retries, fallbacks, resumes, or continuations.
+        /// Absent in old logs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
         role: String,
         model: String,
         system_bytes: u64,

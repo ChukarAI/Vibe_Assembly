@@ -1689,6 +1689,7 @@ fn probe_roles_at(
             let ctx = RequestContext {
                 role: Some(role.clone()),
                 node_id: None,
+                call_id: None,
                 profile: Some("doctor-probe".to_string()),
                 is_retry: false,
                 // ADR-141: the effort a run resolves (ADR-109 role

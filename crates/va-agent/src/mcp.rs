@@ -8171,6 +8171,7 @@ mod tests {
                 1,
                 10,
                 AgentEventKind::ModelCall {
+                    call_id: None,
                     role: "code".to_string(),
                     model: "coder:free".to_string(),
                     system_bytes: 100,
@@ -8879,6 +8880,7 @@ mod tests {
             root,
             id,
             &ChatMessage::new(ChatRole::Assistant, "compile dominates").with_call(Some(ChatCall {
+                call_id: None,
                 role: "chat".to_string(),
                 model: "deepseek-flash-free".to_string(),
                 system_bytes: 1_024,
