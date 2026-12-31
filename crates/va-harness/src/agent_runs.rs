@@ -8274,6 +8274,70 @@ pub fn boss_backfill(summary: &RunSummary) -> serde_json::Value {
     doc
 }
 
+/// Event-tail budget (ADR-630): the most recent events a
+/// surface states by default, in pretty-printed bytes of
+/// the standalone events array. The log file itself may
+/// hold 64 MiB (RUN_EVENTS_MAX_BYTES); a default read must
+/// not tax an outer agent's context with all of it. An
+/// explicit tail is the caller's own budget decision and
+/// is honoured exactly, unbounded.
+pub const EVENT_TAIL_MAX_BYTES: usize = 8192;
+
+/// The bounded tail of one run's event log (ADR-630):
+/// the newest events that fit EVENT_TAIL_MAX_BYTES, with
+/// the omission counted, never silent.
+pub struct BoundedEventTail {
+    pub events: Vec<AgentEvent>,
+    pub total: usize,
+    pub dropped: usize,
+}
+
+/// Keep the newest events whose standalone pretty-printed
+/// array fits EVENT_TAIL_MAX_BYTES (ADR-630). A single
+/// event larger than the budget is never truncated into
+/// a shape no writer made: it is dropped and counted, and
+/// an explicit tail still returns it whole.
+pub fn bounded_event_tail(events: Vec<AgentEvent>) -> BoundedEventTail {
+    let total = events.len();
+    // Exact pretty-array accounting: "[\n" + each event
+    // indented two spaces, joined by ",\n", + "\n]".
+    let mut start = total;
+    let mut bytes = 4usize;
+    for index in (0..total).rev() {
+        let pretty = serde_json::to_string_pretty(&events[index]).unwrap_or_default();
+        let lines = pretty.matches('\n').count() + 1;
+        let cost = pretty.len() + 2 * lines + if start == total { 0 } else { 2 };
+        if bytes + cost > EVENT_TAIL_MAX_BYTES {
+            break;
+        }
+        bytes += cost;
+        start = index;
+    }
+    let shown: Vec<AgentEvent> = events.into_iter().skip(start).collect();
+    let dropped = total - shown.len();
+    BoundedEventTail {
+        events: shown,
+        total,
+        dropped,
+    }
+}
+
+/// State a bounded tail's omission in its document
+/// (ADR-630): counts, budget, and the exact full-log
+/// retrieval, so a cold agent never reads a tail as the
+/// whole log or guesses how to get the rest. A complete
+/// log states nothing extra and stays byte-identical.
+pub fn state_bounded_events(doc: &mut serde_json::Value, tail: &BoundedEventTail, full_log: &str) {
+    if tail.dropped == 0 {
+        return;
+    }
+    doc["events_total"] = serde_json::json!(tail.total);
+    doc["events_shown"] = serde_json::json!(tail.events.len());
+    doc["events_dropped"] = serde_json::json!(tail.dropped);
+    doc["events_budget_bytes"] = serde_json::json!(EVENT_TAIL_MAX_BYTES);
+    doc["events_full_log"] = serde_json::json!(full_log);
+}
+
 pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError> {
     let now = now_ms();
     let record = load_record(root, run_id)?;
@@ -20546,6 +20610,96 @@ mod tests {
         assert_eq!(doc["cost_state"], "unknown");
         assert!(doc["measured_cost_micros"].is_null());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_event_tail_fits_budget_counts_dropped_and_keeps_newest() {
+        // ADR-630: a default log read returned the whole
+        // log (404-event fixture: 99,004 MCP bytes; the
+        // file cap is 64 MiB). The bounded tail keeps the
+        // newest events inside 8192 pretty-printed bytes,
+        // counts the omission, and states it in the
+        // document; a short log is whole and states
+        // nothing extra.
+        let events: Vec<AgentEvent> = (0..404u32)
+            .map(|step| {
+                AgentEvent::new(
+                    "run-tail",
+                    step,
+                    u64::from(step) * 1000,
+                    AgentEventKind::Verification {
+                        command: "cargo test --workspace --no-fail-fast".to_string(),
+                        passed: true,
+                        excluded_baseline_failures: Vec::new(),
+                        duration_ms: Some(1200),
+                    },
+                )
+            })
+            .collect();
+        let full_bytes = serde_json::to_string_pretty(&events).unwrap().len();
+        assert!(
+            full_bytes > EVENT_TAIL_MAX_BYTES * 8,
+            "fixture must dwarf the budget: {full_bytes}"
+        );
+        let tail = bounded_event_tail(events);
+        let shown_bytes = serde_json::to_string_pretty(&tail.events).unwrap().len();
+        assert!(
+            shown_bytes <= EVENT_TAIL_MAX_BYTES,
+            "tail {shown_bytes} bytes over budget"
+        );
+        eprintln!(
+            "bounded event tail fixture: full log {full_bytes} bytes, tail {shown_bytes} bytes, {} of {} shown",
+            tail.events.len(),
+            tail.total
+        );
+        assert_eq!(tail.total, 404);
+        assert_eq!(tail.dropped, 404 - tail.events.len());
+        assert!(tail.dropped > 0);
+        assert_eq!(tail.events.last().unwrap().step, 403, "newest event kept");
+        assert!(
+            tail.events.first().unwrap().step > 0,
+            "oldest events are the dropped ones"
+        );
+        let mut doc = serde_json::json!({ "events": tail.events });
+        state_bounded_events(&mut doc, &tail, "explicit tail");
+        assert_eq!(doc["events_total"], 404);
+        assert_eq!(doc["events_dropped"], tail.dropped);
+        assert_eq!(doc["events_budget_bytes"], EVENT_TAIL_MAX_BYTES);
+        assert_eq!(doc["events_full_log"], "explicit tail");
+        // A single event larger than the budget is dropped
+        // and counted whole, never truncated into a shape
+        // no writer made.
+        let giant = vec![AgentEvent::new(
+            "run-tail",
+            0,
+            0,
+            AgentEventKind::Verification {
+                command: "x".repeat(EVENT_TAIL_MAX_BYTES * 2),
+                passed: false,
+                excluded_baseline_failures: Vec::new(),
+                duration_ms: None,
+            },
+        )];
+        let tail = bounded_event_tail(giant);
+        assert!(tail.events.is_empty());
+        assert_eq!(tail.dropped, 1);
+        // A short log is whole and states nothing extra.
+        let short = bounded_event_tail(vec![AgentEvent::new(
+            "run-tail",
+            0,
+            0,
+            AgentEventKind::Verification {
+                command: "cargo test".to_string(),
+                passed: true,
+                excluded_baseline_failures: Vec::new(),
+                duration_ms: None,
+            },
+        )]);
+        assert_eq!(short.events.len(), 1);
+        assert_eq!(short.dropped, 0);
+        let mut doc = serde_json::json!({ "events": short.events });
+        state_bounded_events(&mut doc, &short, "explicit tail");
+        assert!(doc.get("events_dropped").is_none(), "{doc}");
     }
 
     #[test]

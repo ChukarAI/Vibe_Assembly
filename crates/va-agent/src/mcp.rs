@@ -9,8 +9,9 @@
 //! invented ids) and `vibe_assembly_repomap` (`format: "json"`).
 //!
 //! ADR-024 additions: `run_task` streams events as `notifications/message`
-//! when `stream_events` is true and otherwise returns the full event log
-//! in the result; `vibe_assembly_agent_runs` (status / logs / cancel /
+//! when `stream_events` is true and otherwise returns the event log
+//! in the result, bounded to the newest 8192 pretty-printed bytes
+//! with any omission counted (ADR-630); `vibe_assembly_agent_runs` (status / logs / cancel /
 //! resume by run id), `vibe_assembly_agent_doctor` (the pre-flight
 //! check), and `vibe_assembly_recommend_models` (per-role picks from the
 //! live pool).
@@ -107,9 +108,9 @@ use va_harness::agent_run::{
     preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    boss_backfill, derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer,
-    read_events, read_run_lock, request_cancel, run_diff, steer_status, summarize_run,
-    CancelOutcome, SteerKind,
+    boss_backfill, bounded_event_tail, derive_run_next_action, floored_run_state, load_record,
+    now_ms, queue_steer, read_events, read_run_lock, request_cancel, run_diff,
+    state_bounded_events, steer_status, summarize_run, CancelOutcome, SteerKind,
 };
 use va_harness::chat_store::{
     append_message, conversation_path, create_conversation, list_conversations, load_conversation,
@@ -586,7 +587,7 @@ fn tool_catalog() -> Value {
                         "additionalProperties": { "type": "string", "enum": ["auto", "minimal", "low", "fast", "medium", "balanced", "high", "deep", "xhigh", "x-high", "max"] }
                     },
                     "run_id": { "type": "string", "description": "Caller-supplied run id: 1..=80 letters, digits, `-` or `_` (refused when invalid or already exists; otherwise one is assigned and returned)" },
-                    "stream_events": { "type": "boolean", "default": false, "description": "Stream run events as notifications/message lines while the run executes (default false; without it the full event log is returned in the result)" },
+                    "stream_events": { "type": "boolean", "default": false, "description": "Stream run events as notifications/message lines while the run executes (default false; without it the event log is returned in the result, bounded to the newest 8192 pretty-printed bytes with any omission counted)" },
                     "dry_run": { "type": "boolean", "default": false, "description": "Preview only: return what the run WOULD do (roles, models incl. fallbacks, cost estimate, files) without executing anything, writing anything, or calling any model (default false)" },
                     "router_token": { "type": "string", "description": "Router bearer token for THIS call only (sent as Authorization: Bearer). Overrides the environment-discovered auth; never written to disk, logs, or the registry; refuses beside offline_mock, which never calls the Router" },
                     "router_api_key": { "type": "string", "description": "Router API key for THIS call only (sent as X-API-Key). Same handling as router_token" },
@@ -654,14 +655,14 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_agent_runs",
-            "description": "Inspect, steer, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any; a listed record the loader refuses and a stated record file that cannot bind where it sits (one folder down, a case-variant or backup suffix, an unaddressable id) are stated in unreadable_runs with their error code, never dropped, and a registry directory that cannot be listed is stated in registry_error, so an empty runs array beside either is a corrupt registry, not a fresh one); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, steer_queued/steer_pending/steer_error, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log (optionally the last N). summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields); compact:true returns the Boss backfill bounded to 2048 bytes with dropped detail counted and the full receipt named. diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). steer: queue one follow_up or clarification message (message, optional message_id idempotency key) for a running run; it applies once at the next step boundary. cancel: stop a running run (or finalize a stale one as cancelled). Row/status/summary next_action values: resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete; the list-level next_action is run_task | list_runs | inspect_run. resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Inspect, steer, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any; a listed record the loader refuses and a stated record file that cannot bind where it sits (one folder down, a case-variant or backup suffix, an unaddressable id) are stated in unreadable_runs with their error code, never dropped, and a registry directory that cannot be listed is stated in registry_error, so an empty runs array beside either is a corrupt registry, not a fresh one); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, steer_queued/steer_pending/steer_error, plus the same stop_reason/resumable/next_action/next_action_detail fields. logs: the run's event log, bounded by default to the newest events fitting 8192 pretty-printed bytes with events_total/events_shown/events_dropped stated when older events are omitted; an explicit tail returns exactly that many events, unbounded. summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields); compact:true returns the Boss backfill bounded to 2048 bytes with dropped detail counted and the full receipt named. diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). steer: queue one follow_up or clarification message (message, optional message_id idempotency key) for a running run; it applies once at the next step boundary. cancel: stop a running run (or finalize a stale one as cancelled). Row/status/summary next_action values: resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete; the list-level next_action is run_task | list_runs | inspect_run. resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "status", "logs", "summary", "diff", "steer", "cancel", "resume"], "description": "What to do with the run" },
                     "run_id": { "type": "string", "description": "Run id (run-...) — not needed for list" },
                     "failure_category": { "type": "string", "enum": ["transport", "envelope", "protocol", "stagnation_identical", "gate_pressure", "gate_failure", "scope", "slice_coverage", "budget", "review_reject", "criterion_unmet", "cancelled", "unclassified"], "description": "For list: only failed runs in this deterministic failure category (ADR-157)" },
-                    "tail": { "type": "integer", "minimum": 0, "description": "For logs: only the last N events (minimum 0; omitted returns every event, 0 returns none)" },
+                    "tail": { "type": "integer", "minimum": 0, "description": "For logs: only the last N events, exactly, unbounded (minimum 0; omitted returns the newest events fitting 8192 pretty-printed bytes with the omission counted, 0 returns none)" },
                     "max_steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "For resume: step cap for the resumed segment (1..=1000; overrides the role-map limit, whose default is 50)" },
                     "run_timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 3600000, "description": "For resume: wall-clock deadline in milliseconds (1000..=3600000; overrides the role-map limit, whose default is 900000)" },
                     "max_cost_micros": { "type": "integer", "minimum": 0, "description": "For resume: spend cap in micro-dollars (minimum 0; 0 = no cap; overrides the role-map limit, whose default is 1000000)" },
@@ -3814,12 +3815,21 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             };
             let result = run_agent_task_with_sink(r, req, sink);
             let is_error = result.status != "ok";
-            // Without streaming the caller still gets the whole story:
-            // the result plus the run's event log.
+            // Without streaming the caller still gets the story:
+            // the result plus the run's event log, bounded to
+            // the newest events that fit the byte budget
+            // (ADR-630) with any omission counted and the
+            // full-log retrieval named; a short log is whole.
             let mut doc = serde_json::to_value(&result).unwrap_or(Value::Null);
             if !stream {
                 if let Ok((events, _)) = read_events(r, &result.run_id) {
-                    doc["events"] = serde_json::to_value(&events).unwrap_or(Value::Null);
+                    let tail = bounded_event_tail(events);
+                    doc["events"] = serde_json::to_value(&tail.events).unwrap_or(Value::Null);
+                    state_bounded_events(
+                        &mut doc,
+                        &tail,
+                        "vibe_assembly_agent_runs action logs with an explicit tail returns exactly that many events; action summary with compact:true is the bounded digest",
+                    );
                 }
             }
             let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
@@ -4033,23 +4043,40 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 "logs" => {
                     let (events, skipped) =
                         read_events(r, &run_id).map_err(|e| agent_error_json(&e))?;
-                    let events: Vec<AgentEvent> = match args.get("tail").and_then(|v| v.as_u64()) {
+                    // ADR-630: an explicit tail is honoured
+                    // exactly; the default read is bounded to
+                    // the newest events that fit the byte
+                    // budget, omission counted in the document.
+                    match args.get("tail").and_then(|v| v.as_u64()) {
                         Some(n) => {
                             let total = events.len();
-                            events
+                            let events: Vec<AgentEvent> = events
                                 .into_iter()
                                 .skip(
                                     total.saturating_sub(usize::try_from(n).unwrap_or(usize::MAX)),
                                 )
-                                .collect()
+                                .collect();
+                            Ok(tool_text(&json!({
+                                "run_id": run_id,
+                                "events": events,
+                                "malformed_lines_skipped": skipped,
+                            })))
                         }
-                        None => events,
-                    };
-                    Ok(tool_text(&json!({
-                        "run_id": run_id,
-                        "events": events,
-                        "malformed_lines_skipped": skipped,
-                    })))
+                        None => {
+                            let tail = bounded_event_tail(events);
+                            let mut doc = json!({
+                                "run_id": run_id,
+                                "events": tail.events,
+                                "malformed_lines_skipped": skipped,
+                            });
+                            state_bounded_events(
+                                &mut doc,
+                                &tail,
+                                "pass an explicit tail for exactly that many events",
+                            );
+                            Ok(tool_text(&doc))
+                        }
+                    }
                 }
                 "summary" => {
                     let summary = summarize_run(r, &run_id).map_err(|e| agent_error_json(&e))?;
@@ -4140,8 +4167,16 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     );
                     let is_error = result.status != "ok";
                     let mut doc = serde_json::to_value(&result).unwrap_or(Value::Null);
+                    // ADR-630: the embedded log is bounded
+                    // like run_task's, omission counted.
                     if let Ok((events, _)) = read_events(r, &result.run_id) {
-                        doc["events"] = serde_json::to_value(&events).unwrap_or(Value::Null);
+                        let tail = bounded_event_tail(events);
+                        doc["events"] = serde_json::to_value(&tail.events).unwrap_or(Value::Null);
+                        state_bounded_events(
+                            &mut doc,
+                            &tail,
+                            "vibe_assembly_agent_runs action logs with an explicit tail returns exactly that many events; action summary with compact:true is the bounded digest",
+                        );
                     }
                     Ok(json!({
                         "content": [{ "type": "text", "text": serde_json::to_string_pretty(&doc).unwrap_or_default() }],
@@ -7573,6 +7608,76 @@ mod tests {
             events.iter().any(|e| e["type"] == "run_finished"),
             "log must carry run_finished: {events:?}"
         );
+        // ADR-630: a short log is whole and states no
+        // omission fields.
+        assert!(doc.get("events_dropped").is_none(), "{doc}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_agent_runs_logs_default_is_bounded_and_tail_is_exact() {
+        // ADR-630: the default logs read returned the whole
+        // log (404-event fixture measured 99,004 bytes on
+        // the shipped binary; the file cap is 64 MiB). The
+        // default now states the newest events inside the
+        // 8192-byte budget with the omission counted and
+        // the exact retrieval named; an explicit tail is
+        // honoured exactly, unbounded.
+        use va_harness::agent_runs::{save_record, RunRecord};
+        let root = mcp_temp_root("logs-bounded");
+        save_record(&root, &RunRecord::new("run-logs-bounded", "task", "code")).unwrap();
+        let mut lines = String::new();
+        for step in 1..=404u32 {
+            lines.push_str(&format!(
+                "{{\"run_id\":\"run-logs-bounded\",\"step\":{step},\"at_ms\":{},\"type\":\"verification\",\"command\":\"cargo test --workspace --no-fail-fast\",\"passed\":true,\"duration_ms\":1200}}\n",
+                (u64::from(step) + 1) * 1000
+            ));
+        }
+        std::fs::write(
+            root.join(".ai")
+                .join("agent_runs")
+                .join("run-logs-bounded.events.jsonl"),
+            lines,
+        )
+        .unwrap();
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "logs", "run_id": "run-logs-bounded"}),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        let shown = doc["events"].as_array().unwrap();
+        let shown_bytes = serde_json::to_string_pretty(&doc["events"]).unwrap().len();
+        assert!(
+            shown_bytes <= 8192,
+            "default logs events {shown_bytes} bytes over budget"
+        );
+        assert_eq!(doc["events_total"], 404, "{doc}");
+        assert_eq!(doc["events_shown"], shown.len(), "{doc}");
+        assert_eq!(doc["events_dropped"], 404 - shown.len(), "{doc}");
+        assert_eq!(doc["events_budget_bytes"], 8192, "{doc}");
+        assert!(
+            doc["events_full_log"]
+                .as_str()
+                .unwrap()
+                .contains("explicit tail"),
+            "{doc}"
+        );
+        assert_eq!(shown.last().unwrap()["step"], 404, "newest event kept");
+        assert!(
+            shown.first().unwrap()["step"].as_u64().unwrap() > 0,
+            "oldest events are the dropped ones"
+        );
+        // An explicit tail is exact, even past the budget.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "logs", "run_id": "run-logs-bounded", "tail": 404}),
+        );
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["events"].as_array().unwrap().len(), 404, "{doc}");
+        assert!(doc.get("events_dropped").is_none(), "{doc}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -30,7 +30,7 @@ use va_core::router_client::{
     fetch_v1_models_detailed_default, resolve_models_timeout_ms, resolve_router_endpoint,
     RouterAuth, RouterEndpoint,
 };
-use va_harness::agent_events::{AgentEvent, EventSink};
+use va_harness::agent_events::EventSink;
 use va_harness::agent_plan::{
     cancel_plan, create_plan, load_plan, parse_plan_file, preview_plan_steps, run_plan,
     submit_plan_step_outcome, PlanStepOutcome,
@@ -40,9 +40,10 @@ use va_harness::agent_run::{
     should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    boss_backfill, derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer,
-    read_events, read_run_lock, request_cancel, run_diff, savings_meter, scan_run_records,
-    steer_status, summarize_run, CancelOutcome, RunRecord, RunSummary, SteerKind,
+    boss_backfill, bounded_event_tail, derive_run_next_action, floored_run_state, load_record,
+    now_ms, queue_steer, read_events, read_run_lock, request_cancel, run_diff, savings_meter,
+    scan_run_records, state_bounded_events, steer_status, summarize_run, CancelOutcome, RunRecord,
+    RunSummary, SteerKind,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
@@ -2028,16 +2029,19 @@ pub enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Replay one run's event log
+    /// Replay one run's event log (bounded by default to
+    /// the newest events fitting 8192 pretty-printed
+    /// bytes, omission counted; ADR-630)
     Logs {
         /// Run id (run-...)
         run_id: String,
-        /// Only the last N events
+        /// Only the last N events, exactly, unbounded
         #[arg(long)]
         tail: Option<usize>,
-        /// Emit machine-readable JSON (a bare event array,
-        /// or an object stating malformed_lines_skipped
-        /// when the log held malformed lines)
+        /// Emit machine-readable JSON (a bare event array
+        /// for a complete clean log, or an object stating
+        /// malformed_lines_skipped and/or the bounded-tail
+        /// omission counts)
         #[arg(long)]
         json: bool,
     },
@@ -3978,30 +3982,49 @@ pub fn run_agent(
                 Ok(v) => v,
                 Err(e) => return agent_error_structured(&e, *json),
             };
-            let events: Vec<AgentEvent> = match tail {
+            // ADR-630: an explicit --tail is honoured
+            // exactly; the default read is bounded to the
+            // newest events that fit the byte budget, with
+            // the omission counted on every surface.
+            let (events, bounded) = match tail {
                 Some(n) => {
                     let total = events.len();
-                    events.into_iter().skip(total.saturating_sub(*n)).collect()
+                    (
+                        events.into_iter().skip(total.saturating_sub(*n)).collect(),
+                        None,
+                    )
                 }
-                None => events,
+                None => {
+                    let tail = bounded_event_tail(events);
+                    let shown = tail.events.clone();
+                    (shown, Some(tail))
+                }
             };
             if *json {
-                // ADR-390: a clean log keeps the bare event
-                // array; a log with malformed lines states
-                // the omission in the document itself, with
-                // the same field name the MCP logs result
-                // carries, so a JSON caller never reads a
-                // truncated log as a complete one.
-                if skipped > 0 {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "run_id": run_id,
-                            "events": events,
-                            "malformed_lines_skipped": skipped,
-                        }))
-                        .unwrap_or_default()
-                    );
+                // ADR-390: a clean complete log keeps the
+                // bare event array; malformed lines and/or a
+                // bounded tail state the omission in the
+                // document itself, with the same field names
+                // the MCP logs result carries, so a JSON
+                // caller never reads a truncated log as a
+                // complete one.
+                let dropped = bounded.as_ref().map(|tail| tail.dropped).unwrap_or(0);
+                if skipped > 0 || dropped > 0 {
+                    let mut doc = serde_json::json!({
+                        "run_id": run_id,
+                        "events": events,
+                        "malformed_lines_skipped": skipped,
+                    });
+                    if let Some(tail) = &bounded {
+                        state_bounded_events(
+                            &mut doc,
+                            tail,
+                            &format!(
+                                "vibe-assembly-agent logs {run_id} --tail <n> --json returns exactly that many events"
+                            ),
+                        );
+                    }
+                    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
                 } else {
                     println!(
                         "{}",
@@ -4011,6 +4034,17 @@ pub fn run_agent(
             } else {
                 for event in &events {
                     println!("{}", event.to_json_line());
+                }
+                if let Some(tail) = &bounded {
+                    if tail.dropped > 0 {
+                        eprintln!(
+                            "({} older event(s) omitted to fit {} bytes; {} of {} shown; --tail <n> returns exactly that many)",
+                            tail.dropped,
+                            va_harness::agent_runs::EVENT_TAIL_MAX_BYTES,
+                            tail.events.len(),
+                            tail.total
+                        );
+                    }
                 }
                 if skipped > 0 {
                     eprintln!("({skipped} malformed log line(s) skipped)");
