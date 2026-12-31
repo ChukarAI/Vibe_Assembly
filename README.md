@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1825 tests in the workspace (1823 passing locally; the 2
+**Current status:** 1827 tests in the workspace (1825 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -253,7 +253,10 @@ savings meter whose saved figure is an *estimate* under a named
 baseline method (context-transfer proxy: direct-Boss baseline estimated
 as measured Boss bytes + measured coder bytes; tokens at bytes/4),
 never presented as measured usage; runs without recorded usage are
-excluded and counted. If a coder seat runs the exact Boss model,
+excluded and counted. The meter is bounded by default to 8192 bytes
+keeping the newest per-run entries with the period totals always
+stated and any omission counted; `--full` returns the exact meter
+(ADR-634). If a coder seat runs the exact Boss model,
 doctor and the summary warn that saving is minimal for that seat. The refusal-by-refusal history behind this paragraph is in [`docs/changelog/readme-history.md`](docs/changelog/readme-history.md).
 Measured token A/B (ADR-610, replacing the ADR-437 synthetic
 shapes; task set `eval/token-ab-tasks.json`, runner
@@ -1360,7 +1363,7 @@ vibe-assembly-agent steer run-9f2c41ab77 --kind clarification --message "Use the
 vibe-assembly-agent runs summary run-9f2c41ab77  # compact digest: what happened, what failed, what is left open (--json bounded by default like status; --json --full exact, ADR-631)
 vibe-assembly-agent runs summary run-9f2c41ab77 --boss  # Boss backfill: at most 2048 bytes, dropped detail counted, full receipt named (ADR-622)
 vibe-assembly-agent runs diff run-9f2c41ab77     # bounded unified diff of what the run changed
-vibe-assembly-agent runs savings --period 30     # Boss/coder split + labelled savings estimate (7/30/all)
+vibe-assembly-agent runs savings --period 30     # Boss/coder split + labelled savings estimate (7/30/all; bounded by default to 8192 bytes keeping the newest entries, totals always stated, omission counted; --full exact, ADR-634)
 vibe-assembly-agent doctor --probe               # prove each mapped (or, unmapped, assignment-resolved) model answers
 ```
 
@@ -1922,7 +1925,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1825 tests (1823 passing locally; 2 pre-existing sandbox
+Current workspace: **1827 tests (1825 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

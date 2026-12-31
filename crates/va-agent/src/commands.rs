@@ -41,9 +41,10 @@ use va_harness::agent_run::{
 };
 use va_harness::agent_runs::{
     boss_backfill, bounded_event_tail, bounded_run_document, bounded_run_result, bounded_runs_list,
-    derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer, read_events,
-    read_run_lock, request_cancel, run_diff, savings_meter, scan_run_records, state_bounded_events,
-    steer_status, summarize_run, CancelOutcome, RunRecord, RunSummary, SteerKind,
+    bounded_savings_meter, derive_run_next_action, floored_run_state, load_record, now_ms,
+    queue_steer, read_events, read_run_lock, request_cancel, run_diff, savings_meter,
+    scan_run_records, state_bounded_events, steer_status, summarize_run, CancelOutcome, RunRecord,
+    RunSummary, SteerKind,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
@@ -1250,6 +1251,88 @@ fn render_runs_list_human(
     render(&kept, Some(&note_for(omitted_runs, omitted_unreadable)))
 }
 
+/// Render the human savings meter, bounded by default
+/// (ADR-634): a meter whose exact printed text fits
+/// RUNS_LIST_MAX_BYTES (or an explicit full meter) renders
+/// byte-identical to the unbounded meter. A larger one
+/// sheds oldest entry lines first by finished_at_ms (the
+/// newest entry always survives while any entry does),
+/// counting the omission in one line that names the exact
+/// full retrieval. The label line (whole-period totals and
+/// run count) and the baseline method always survive, so
+/// the bounded meter never reads as a smaller period.
+fn render_savings_human(
+    meter: &va_harness::agent_runs::SavingsMeter,
+    full: bool,
+    full_retrieval: &str,
+) -> String {
+    let header = format!(
+        "{}\nbaseline method: {}\n",
+        meter.label(),
+        meter.baseline_method
+    );
+    let entry_lines: Vec<(u64, String)> = meter
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.finished_at_ms,
+                format!(
+                    "  {} {} · {}\n",
+                    entry.run_id,
+                    entry.status,
+                    entry.savings.label()
+                ),
+            )
+        })
+        .collect();
+    let render = |kept: &[bool], omission: Option<&str>| -> String {
+        let mut text = header.clone();
+        for (index, (_, line)) in entry_lines.iter().enumerate() {
+            if kept[index] {
+                text.push_str(line);
+            }
+        }
+        if let Some(note) = omission {
+            text.push_str(note);
+            text.push('\n');
+        }
+        text
+    };
+    let all_kept = vec![true; entry_lines.len()];
+    if full || render(&all_kept, None).len() <= RUNS_LIST_MAX_BYTES {
+        return render(&all_kept, None);
+    }
+    let note_for = |omitted: usize| -> String {
+        format!(
+            "  [... {omitted} older entr{} omitted to fit {RUNS_LIST_MAX_BYTES} bytes; full meter: `{full_retrieval}` ...]",
+            if omitted == 1 { "y" } else { "ies" }
+        )
+    };
+    // Shed in one pass over the oldest-first order,
+    // tracking the exact printed length, so a registry at
+    // the scan cap never renders per shed entry.
+    let mut current_len = render(&all_kept, None).len();
+    let mut shed_order: Vec<usize> = (0..entry_lines.len()).collect();
+    shed_order.sort_by_key(|&index| entry_lines[index].0);
+    // The newest entry survives while any entry does.
+    shed_order.pop();
+    let mut omitted = 0usize;
+    let mut kept = all_kept;
+    for index in shed_order {
+        if current_len + note_for(omitted).len() < RUNS_LIST_MAX_BYTES {
+            break;
+        }
+        kept[index] = false;
+        current_len -= entry_lines[index].1.len();
+        omitted += 1;
+    }
+    // Nothing sheddable left still renders with the
+    // omission stated, staying over rather than dropping
+    // the newest entry or the totals.
+    render(&kept, Some(&note_for(omitted)))
+}
+
 /// Drive one resume plus up to `max_auto_resumes` automatic retries
 /// (ADR-038). `result` is the first (in-process) resume; `retry`
 /// performs one further attempt — in the real handler it spawns a
@@ -1816,7 +1899,9 @@ pub enum RunsCommand {
     },
     /// Cumulative subscription-savings meter (ADR-193): measured
     /// Boss/coder byte split per terminal run plus the labelled
-    /// savings estimate, local records only
+    /// savings estimate, local records only (bounded by
+    /// default to 8192 bytes keeping the newest entries,
+    /// totals always stated, any omission counted; ADR-634)
     Savings {
         /// Period: 7, 30, or all (days)
         #[arg(long, default_value = "30")]
@@ -1824,6 +1909,13 @@ pub enum RunsCommand {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Emit the exact savings meter unbounded (default
+        /// bounds it to 8192 bytes keeping the newest
+        /// entries, any omission counted in
+        /// document_omitted / the human omission line;
+        /// ADR-634)
+        #[arg(long)]
+        full: bool,
     },
 }
 
@@ -3800,7 +3892,7 @@ pub fn run_agent(
                     _ => false,
                 };
                 return agent_refuse_arguments(
-                    "`--full` binds the runs list only and would be ignored beside `runs summary|show|diff|savings`; drop --full or drop the subcommand (`runs summary <run-id> --json --full` is the exact summary document)",
+                    "`--full` binds the runs list only and would be ignored beside `runs summary|show|diff|savings`; drop --full or drop the subcommand (`runs summary <run-id> --json --full` is the exact summary document, `runs savings --full` the exact savings meter)",
                     *json || sub_json,
                 );
             }
@@ -3949,6 +4041,7 @@ pub fn run_agent(
             if let Some(RunsCommand::Savings {
                 period,
                 json: savings_json,
+                full: savings_full,
             }) = action
             {
                 let period_days = match period.as_str() {
@@ -3964,21 +4057,50 @@ pub fn run_agent(
                 };
                 let meter = savings_meter(root, period_days, now_ms());
                 if *savings_json || *json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&meter).unwrap_or_default()
-                    );
-                } else {
-                    println!("{}", meter.label());
-                    println!("baseline method: {}", meter.baseline_method);
-                    for entry in &meter.entries {
+                    // ADR-634: default JSON meter bounded
+                    // keeping the newest entries (totals
+                    // stay), omission counted; --full exact.
+                    // A meter inside the budget (or explicit
+                    // full) prints the struct itself, so its
+                    // field order stays byte-identical to
+                    // the pre-ADR-634 document; only a
+                    // bounded meter prints the Value form.
+                    let doc = serde_json::to_value(&meter).unwrap_or_default();
+                    let bounded = if *savings_full {
+                        doc.clone()
+                    } else {
+                        bounded_savings_meter(
+                            doc.clone(),
+                            &format!(
+                                "vibe-assembly-agent runs savings --period {period} --json --full returns the exact savings meter"
+                            ),
+                        )
+                    };
+                    if bounded == doc {
                         println!(
-                            "  {} {} · {}",
-                            entry.run_id,
-                            entry.status,
-                            entry.savings.label()
+                            "{}",
+                            serde_json::to_string_pretty(&meter).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&bounded).unwrap_or_default()
                         );
                     }
+                } else {
+                    // ADR-634: the human meter is bounded
+                    // the same way, omission counted in one
+                    // line; --full renders it exactly.
+                    print!(
+                        "{}",
+                        render_savings_human(
+                            &meter,
+                            *savings_full,
+                            &format!(
+                                "vibe-assembly-agent runs savings --period {period} --full"
+                            ),
+                        )
+                    );
                 }
                 return ExitCode::SUCCESS;
             }
@@ -6779,6 +6901,66 @@ mod tests {
                 true,
                 "vibe-assembly-agent runs --full",
             )
+        );
+    }
+
+    #[test]
+    fn human_savings_meter_bounded_keeps_newest_and_counts_omitted() {
+        // ADR-634: the human savings meter grew with the
+        // registry unbounded (seeded fixture on the shipped
+        // binary: 201 runs, 48,015 bytes). The default
+        // renders inside 8192 bytes keeping the newest
+        // entries by finished_at_ms (id order reverses age
+        // here), the whole-period label and baseline always
+        // stated, omission counted with the full retrieval
+        // named; a small meter and an explicit full meter
+        // render byte-identical to the unbounded meter.
+        use va_harness::agent_runs::{SavingsEntry, SavingsMeter};
+        use va_harness::receipt::SavingsEstimate;
+        let entry = |i: u64| SavingsEntry {
+            run_id: format!("run-sav-{:03}", 199 - i),
+            status: "ok".to_string(),
+            finished_at_ms: 1_700_000_000_000 + i * 1000,
+            savings: SavingsEstimate::from_split(1, 1000, 100, 2, 8000, 200),
+        };
+        let meter = SavingsMeter {
+            period: "all".to_string(),
+            entries: (0..200u64).map(entry).collect(),
+            excluded_unknown_usage: 0,
+            excluded_unreadable_records: 0,
+            registry_error: None,
+            totals: SavingsEstimate::from_split(200, 200_000, 20_000, 400, 1_600_000, 40_000),
+            baseline_method: "context-transfer proxy".to_string(),
+            kind: "estimate".to_string(),
+        };
+        let retrieval = "vibe-assembly-agent runs savings --period all --full";
+        let bounded = render_savings_human(&meter, false, retrieval);
+        assert!(
+            bounded.len() <= RUNS_LIST_MAX_BYTES,
+            "bounded human meter {} bytes over budget",
+            bounded.len()
+        );
+        assert!(bounded.contains("run-sav-000"), "newest kept: {bounded}");
+        assert!(!bounded.contains("run-sav-199"), "oldest shed: {bounded}");
+        let kept = bounded.matches("boss/coder split").count();
+        assert!(kept > 0 && kept < 200, "{bounded}");
+        assert!(
+            bounded.contains(&format!("{} older entries omitted", 200 - kept)),
+            "{bounded}"
+        );
+        assert!(bounded.contains(retrieval), "{bounded}");
+        // The label still states the whole period.
+        assert!(bounded.contains("(200 run(s)"), "{bounded}");
+        assert!(bounded.contains("baseline method:"), "{bounded}");
+        // Full is exact and a small meter is untouched.
+        let full = render_savings_human(&meter, true, retrieval);
+        assert_eq!(full.matches("boss/coder split").count(), 200);
+        assert!(!full.contains("omitted"), "{full}");
+        let mut small = meter.clone();
+        small.entries.truncate(2);
+        assert_eq!(
+            render_savings_human(&small, false, retrieval),
+            render_savings_human(&small, true, retrieval)
         );
     }
 

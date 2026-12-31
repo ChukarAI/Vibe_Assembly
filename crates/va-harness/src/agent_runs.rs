@@ -8778,6 +8778,86 @@ pub fn bounded_runs_list(mut doc: serde_json::Value, full_retrieval: &str) -> se
     doc
 }
 
+/// Bound one savings-meter document to
+/// RUN_DOCUMENT_MAX_BYTES pretty-printed bytes (ADR-634).
+/// The meter's per-run entries grow with the registry
+/// without bound, so a default `runs savings` read must
+/// not tax an outer agent's context with every terminal
+/// run ever recorded. A meter already inside the budget
+/// is returned unchanged, byte-identical. A larger one
+/// sheds only its entries, oldest finished first (the
+/// newest entry always survives while any entry does),
+/// reusing the runs list's shedding machinery (ADR-632)
+/// so the surfaces cannot drift: period, totals, the
+/// excluded counts, baseline method, and kind are never
+/// shed, so the bounded meter still states the whole
+/// period's estimate. Nothing is shed silently:
+/// `document_omitted` counts the shed entries,
+/// `document_full_bytes` states the unbounded size, and
+/// `document_full` names the exact full retrieval, so a
+/// cold agent never reads the kept entries as the whole
+/// period. The explicit full meter is the caller's own
+/// budget decision and is honoured exactly by the caller.
+pub fn bounded_savings_meter(
+    mut doc: serde_json::Value,
+    full_retrieval: &str,
+) -> serde_json::Value {
+    let full_bytes = pretty_len(&doc);
+    if full_bytes <= RUN_DOCUMENT_MAX_BYTES {
+        return doc;
+    }
+    if doc.as_object().is_none() {
+        return doc;
+    }
+    let mut omitted_entries = 0usize;
+    if let Some(object) = doc.as_object_mut() {
+        object.insert(
+            "document_budget_bytes".to_string(),
+            serde_json::json!(RUN_DOCUMENT_MAX_BYTES),
+        );
+        object.insert(
+            "document_full_bytes".to_string(),
+            serde_json::json!(full_bytes),
+        );
+        object.insert(
+            "document_full".to_string(),
+            serde_json::json!(full_retrieval),
+        );
+    }
+    loop {
+        if let Some(object) = doc.as_object_mut() {
+            object.insert(
+                "document_omitted".to_string(),
+                serde_json::json!({
+                    "entries": {"dropped": omitted_entries, "unit": "items"}
+                }),
+            );
+        }
+        let current = pretty_len(&doc);
+        if current <= RUN_DOCUMENT_MAX_BYTES {
+            break;
+        }
+        let needed = current - RUN_DOCUMENT_MAX_BYTES;
+        let mut dropped = 0usize;
+        if let Some(entries) = doc.get_mut("entries").and_then(|e| e.as_array_mut()) {
+            // Keep the newest entry while any entry
+            // remains: an empty bounded meter beside a
+            // non-empty period reads as no runs at all,
+            // even with the totals stated.
+            dropped = shed_oldest_list_items(entries, Some("finished_at_ms"), needed, 1, 4);
+            omitted_entries += dropped;
+        }
+        if dropped == 0 {
+            // Nothing sheddable is left (one entry and
+            // the stated fields alone exceed the budget):
+            // state the omission and stay over rather
+            // than drop the newest entry or the totals.
+            break;
+        }
+    }
+    doc
+}
+
 pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError> {
     let now = now_ms();
     let record = load_record(root, run_id)?;
@@ -21323,6 +21403,95 @@ mod tests {
         // A small list is whole and states nothing extra.
         let small = serde_json::json!({"runs": [{"run_id": "run-small", "created_at_ms": 1}]});
         assert_eq!(bounded_runs_list(small.clone(), "full"), small);
+    }
+
+    #[test]
+    fn bounded_savings_meter_fits_budget_keeps_newest_and_totals() {
+        // ADR-634: the `runs savings` command returned
+        // every per-run entry unbounded (seeded fixture on
+        // the shipped binary: 201 terminal runs, JSON
+        // 145,636 bytes, human 48,015), growing with the
+        // registry. The bounded meter fits 8192
+        // pretty-printed bytes, sheds oldest entries first
+        // by finished_at_ms (id order reverses age here on
+        // purpose), counts the omission, keeps period /
+        // totals / excluded counts / baseline / kind, and
+        // leaves a small meter byte-identical.
+        let entries: Vec<serde_json::Value> = (0..200u64)
+            .map(|i| {
+                serde_json::json!({
+                    "run_id": format!("run-sav-{:03}", 199 - i),
+                    "status": "ok",
+                    "finished_at_ms": 1_700_000_000_000u64 + i * 1000,
+                    "savings": {
+                        "boss_calls": 1,
+                        "boss_prompt_bytes": 1000,
+                        "boss_completion_bytes": 100,
+                        "coder_calls": 2,
+                        "coder_prompt_bytes": 8000,
+                        "coder_completion_bytes": 200,
+                        "baseline_estimate_bytes": 9300,
+                        "saved_estimate_bytes": 8200,
+                        "saved_estimate_tokens": 2050,
+                        "baseline_method": "context-transfer proxy",
+                        "kind": "estimate",
+                    },
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "period": "all",
+            "entries": entries,
+            "excluded_unknown_usage": 3,
+            "totals": {"boss_calls": 200, "coder_calls": 400, "saved_estimate_tokens": 410000},
+            "baseline_method": "context-transfer proxy",
+            "kind": "estimate",
+        });
+        let full_bytes = serde_json::to_string_pretty(&doc).unwrap().len();
+        assert!(
+            full_bytes > RUN_DOCUMENT_MAX_BYTES * 10,
+            "fixture must dwarf the budget: {full_bytes}"
+        );
+        let bounded = bounded_savings_meter(
+            doc,
+            "vibe-assembly-agent runs savings --period all --json --full returns the exact savings meter",
+        );
+        let rendered = serde_json::to_string_pretty(&bounded).unwrap();
+        assert!(
+            rendered.len() <= RUN_DOCUMENT_MAX_BYTES,
+            "bounded meter {} bytes over budget",
+            rendered.len()
+        );
+        eprintln!(
+            "bounded savings meter fixture: full {full_bytes} bytes, bounded {} bytes",
+            rendered.len()
+        );
+        let kept = bounded["entries"].as_array().unwrap();
+        assert!(!kept.is_empty() && kept.len() < 200, "{bounded}");
+        assert!(
+            kept.iter().any(|entry| entry["run_id"] == "run-sav-000"),
+            "newest entry kept: {bounded}"
+        );
+        assert!(
+            !kept.iter().any(|entry| entry["run_id"] == "run-sav-199"),
+            "oldest entry shed: {bounded}"
+        );
+        assert_eq!(bounded["period"], "all");
+        assert_eq!(bounded["totals"]["saved_estimate_tokens"], 410000);
+        assert_eq!(bounded["excluded_unknown_usage"], 3);
+        assert_eq!(bounded["kind"], "estimate");
+        assert_eq!(bounded["document_budget_bytes"], RUN_DOCUMENT_MAX_BYTES);
+        assert_eq!(bounded["document_full_bytes"], full_bytes);
+        assert_eq!(
+            bounded["document_omitted"]["entries"]["dropped"]
+                .as_u64()
+                .unwrap() as usize,
+            200 - kept.len()
+        );
+        assert_eq!(bounded["document_omitted"]["entries"]["unit"], "items");
+        // A small meter is whole and states nothing extra.
+        let small = serde_json::json!({"period": "30d", "entries": []});
+        assert_eq!(bounded_savings_meter(small.clone(), "full"), small);
     }
 
     #[test]
