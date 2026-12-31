@@ -32,8 +32,8 @@ use va_core::router_client::{
 };
 use va_harness::agent_events::EventSink;
 use va_harness::agent_plan::{
-    cancel_plan, create_plan, load_plan, parse_plan_file, preview_plan_steps, run_plan,
-    submit_plan_step_outcome, PlanStepOutcome,
+    bounded_plan_document, cancel_plan, create_plan, load_plan, parse_plan_file,
+    preview_plan_steps, run_plan, submit_plan_step_outcome, PlanStepOutcome,
 };
 use va_harness::agent_run::{
     preview_agent_run, result_from_record, resume_agent_run, run_agent_task_with_sink,
@@ -451,26 +451,140 @@ fn print_preview(preview: &va_harness::agent_run::AgentRunPreview, json: bool) -
     }
 }
 
-/// Print a plan's state after a plan command and map it to an exit
-/// code: 0 for done / awaiting-caller / pending (all normal pauses),
-/// 1 for a failed plan.
-fn print_plan_result(result: &va_harness::agent_plan::PlanRunResult, json: bool) -> ExitCode {
-    let (next_action, next_detail) = result.next_action();
-    if json {
-        let mut doc = serde_json::to_value(result).unwrap_or_default();
-        doc["next_action"] = serde_json::json!(next_action);
-        doc["next_action_detail"] = serde_json::json!(next_detail);
-        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-    } else {
-        println!();
-        println!(
-            " plan {} — {:?} · {} step(s) · {} µ$",
+/// Cut a kept detail prefix by up to `chunk` bytes on a
+/// char boundary, always making progress while bytes
+/// remain (ADR-637, the ADR-636 human-status cut).
+fn cut_detail_prefix(text: &str, keep: usize, chunk: usize) -> usize {
+    let mut next = keep.saturating_sub(chunk.max(1));
+    while next > 0 && !text.is_char_boundary(next) {
+        next -= 1;
+    }
+    if next == keep && keep > 0 {
+        next = text[..keep]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+    }
+    next
+}
+
+/// Render one human plan surface bounded by default
+/// (ADR-637): a rendering whose exact printed text fits
+/// RUNS_LIST_MAX_BYTES, or an explicit full rendering, is
+/// byte-identical to the unbounded rendering. A larger
+/// one sheds its largest detail text first in chunks,
+/// re-ranking after each chunk exactly as the ADR-631
+/// document bound does, so no single step's text is
+/// emptied while another keeps kilobytes; each detail
+/// keeps its prefix and the caller's render states every
+/// omission counted with the exact retrieval named. The
+/// header identity, step identities/states, counters, and
+/// next action are never shed; if they alone exceeded
+/// the budget the rendering states the omission and stays
+/// over, rather than drop the next move.
+fn render_bounded_plan_human(
+    texts: &[&str],
+    full: bool,
+    render: impl Fn(&[usize], bool) -> String,
+) -> String {
+    let exact_keeps: Vec<usize> = texts.iter().map(|text| text.len()).collect();
+    let exact = render(&exact_keeps, false);
+    if full || exact.len() <= RUNS_LIST_MAX_BYTES {
+        return exact;
+    }
+    let mut keeps = exact_keeps;
+    loop {
+        let current = render(&keeps, true);
+        if current.len() <= RUNS_LIST_MAX_BYTES {
+            return current;
+        }
+        let needed = current.len() - RUNS_LIST_MAX_BYTES;
+        let largest = keeps.iter().copied().max().unwrap_or(0);
+        if largest == 0 {
+            return current;
+        }
+        let chunk = needed.min((largest / 4).max(1024));
+        let which = keeps.iter().position(|keep| *keep == largest).unwrap_or(0);
+        keeps[which] = cut_detail_prefix(texts[which], keeps[which], chunk);
+    }
+}
+
+/// The human plan record, bounded by default (ADR-637):
+/// step tasks shed largest first, every step's identity
+/// and state stated, omission counted, exact retrieval
+/// named.
+fn render_plan_record_human(
+    plan: &va_harness::agent_plan::PlanRecord,
+    next_detail: &str,
+    full: bool,
+) -> String {
+    let texts: Vec<&str> = plan.steps.iter().map(|step| step.task.as_str()).collect();
+    render_bounded_plan_human(&texts, full, |keeps, bounded| {
+        let mut text = String::from("\n");
+        text.push_str(&format!(
+            " plan {} — {:?} · {} step(s)\n",
+            plan.plan_id,
+            plan.status,
+            plan.steps.len()
+        ));
+        for (step, keep) in plan.steps.iter().zip(keeps) {
+            text.push_str(&format!(
+                "   {} [{}] {:?} — {}\n",
+                step.id,
+                step.role,
+                step.status,
+                &step.task[..*keep]
+            ));
+        }
+        if bounded {
+            let omitted: usize = plan
+                .steps
+                .iter()
+                .zip(keeps)
+                .map(|(step, keep)| step.task.len() - keep)
+                .sum();
+            let stated = if omitted > 0 {
+                format!("{omitted} step task byte(s) omitted")
+            } else {
+                "no detail sheddable".to_string()
+            };
+            text.push_str(&format!(
+                "  [... {stated} to fit {RUNS_LIST_MAX_BYTES} bytes; exact plan: `vibe-assembly-agent plan-status {} --full` ...]\n",
+                plan.plan_id
+            ));
+        }
+        text.push_str(&format!("   next: {next_detail}\n\n"));
+        text
+    })
+}
+
+/// The human plan result, bounded by default (ADR-637):
+/// step errors and the plan error shed largest first,
+/// every step's identity and state stated, omission
+/// counted, exact retrieval named (the plan record holds
+/// every shed error whole).
+fn render_plan_result_human(
+    result: &va_harness::agent_plan::PlanRunResult,
+    next_detail: &str,
+    full: bool,
+) -> String {
+    let mut texts: Vec<&str> = result
+        .steps
+        .iter()
+        .map(|step| step.error.as_deref().unwrap_or(""))
+        .collect();
+    texts.push(result.error.as_deref().unwrap_or(""));
+    render_bounded_plan_human(&texts, full, |keeps, bounded| {
+        let mut text = String::from("\n");
+        text.push_str(&format!(
+            " plan {} — {:?} · {} step(s) · {} µ$\n",
             result.plan_id,
             result.status,
             result.steps.len(),
             result.total_cost_micros
-        );
-        for step in &result.steps {
+        ));
+        for (step, keep) in result.steps.iter().zip(keeps) {
             let mark = match step.status {
                 va_harness::agent_plan::PlanStepStatus::Done => "✓",
                 va_harness::agent_plan::PlanStepStatus::Failed => "✗",
@@ -478,23 +592,151 @@ fn print_plan_result(result: &va_harness::agent_plan::PlanRunResult, json: bool)
                 va_harness::agent_plan::PlanStepStatus::Skipped => "–",
                 va_harness::agent_plan::PlanStepStatus::Pending => "·",
             };
-            println!(
-                "   {} {} [{}] {:?}{}",
-                mark,
-                step.step_id,
-                step.role,
-                step.status,
-                step.error
-                    .as_ref()
-                    .map(|e| format!(" — {e}"))
-                    .unwrap_or_default()
-            );
+            let suffix = match &step.error {
+                Some(error) => format!(" — {}", &error[..*keep]),
+                None => String::new(),
+            };
+            text.push_str(&format!(
+                "   {} {} [{}] {:?}{}\n",
+                mark, step.step_id, step.role, step.status, suffix
+            ));
         }
         if let Some(error) = &result.error {
-            println!("   error: {error}");
+            let keep = keeps[result.steps.len()];
+            text.push_str(&format!("   error: {}\n", &error[..keep]));
         }
-        println!("   next: {next_detail}");
-        println!();
+        if bounded {
+            let step_omitted: usize = result
+                .steps
+                .iter()
+                .zip(keeps)
+                .map(|(step, keep)| step.error.as_deref().map_or(0, |error| error.len() - keep))
+                .sum();
+            let plan_omitted = result
+                .error
+                .as_deref()
+                .map_or(0, |error| error.len() - keeps[result.steps.len()]);
+            let mut parts: Vec<String> = Vec::new();
+            if step_omitted > 0 {
+                parts.push(format!("{step_omitted} step error byte(s) omitted"));
+            }
+            if plan_omitted > 0 {
+                parts.push(format!("{plan_omitted} plan error byte(s) omitted"));
+            }
+            let stated = if parts.is_empty() {
+                "no detail sheddable".to_string()
+            } else {
+                parts.join(", ")
+            };
+            text.push_str(&format!(
+                "  [... {stated} to fit {RUNS_LIST_MAX_BYTES} bytes; exact plan: `vibe-assembly-agent plan-status {} --full` ...]\n",
+                result.plan_id
+            ));
+        }
+        text.push_str(&format!("   next: {next_detail}\n\n"));
+        text
+    })
+}
+
+/// The human plan preview, bounded by default (ADR-637):
+/// cost bases and refusal messages shed largest first,
+/// every step's identity and verdict stated, omission
+/// counted, exact retrieval named.
+fn render_plan_preview_human(
+    previews: &[va_harness::agent_plan::PlanStepPreview],
+    full: bool,
+) -> String {
+    let texts: Vec<&str> = previews
+        .iter()
+        .map(|step| match &step.preview {
+            Some(preview) if preview.would_run => preview.cost_estimate_basis.as_str(),
+            Some(preview) => preview
+                .refusal
+                .as_ref()
+                .map(|refusal| refusal.message.as_str())
+                .unwrap_or(""),
+            None => "",
+        })
+        .collect();
+    render_bounded_plan_human(&texts, full, |keeps, bounded| {
+        let mut text = String::from("\n plan dry-run preview — nothing was created or executed\n");
+        for (step, keep) in previews.iter().zip(keeps) {
+            if step.needs_caller {
+                text.push_str(&format!(
+                    "   {} [{}] {} — needs caller\n",
+                    step.step_id, step.role, step.mode
+                ));
+            } else if let Some(preview) = &step.preview {
+                if preview.would_run {
+                    text.push_str(&format!(
+                        "   {} [{}] {} — would run ({})\n",
+                        step.step_id,
+                        step.role,
+                        step.mode,
+                        &preview.cost_estimate_basis[..*keep]
+                    ));
+                } else {
+                    let message = preview
+                        .refusal
+                        .as_ref()
+                        .map(|refusal| &refusal.message[..*keep])
+                        .unwrap_or("refused");
+                    text.push_str(&format!(
+                        "   {} [{}] {} — would NOT run: {}\n",
+                        step.step_id, step.role, step.mode, message
+                    ));
+                }
+            }
+        }
+        if bounded {
+            let omitted: usize = texts
+                .iter()
+                .zip(keeps)
+                .map(|(detail, keep)| detail.len() - keep)
+                .sum();
+            let stated = if omitted > 0 {
+                format!("{omitted} preview detail byte(s) omitted")
+            } else {
+                "no detail sheddable".to_string()
+            };
+            text.push_str(&format!(
+                "  [... {stated} to fit {RUNS_LIST_MAX_BYTES} bytes; exact preview: re-run `vibe-assembly-agent plan-preview --full` with the same --file/--steps ...]\n"
+            ));
+        }
+        text.push('\n');
+        text
+    })
+}
+
+/// Print a plan's state after a plan command and map it to an exit
+/// code: 0 for done / awaiting-caller / pending (all normal pauses),
+/// 1 for a failed plan. Both surfaces are bounded by
+/// default to 8192 bytes with any omission counted
+/// (ADR-637); `--full` prints the exact result.
+fn print_plan_result(
+    result: &va_harness::agent_plan::PlanRunResult,
+    json: bool,
+    full: bool,
+) -> ExitCode {
+    let (next_action, next_detail) = result.next_action();
+    if json {
+        let mut doc = serde_json::to_value(result).unwrap_or_default();
+        doc["next_action"] = serde_json::json!(next_action);
+        doc["next_action_detail"] = serde_json::json!(next_detail);
+        let doc = if full {
+            doc
+        } else {
+            bounded_plan_document(
+                doc,
+                &format!(
+                    "vibe-assembly-agent plan-status {} --json --full returns the exact plan record holding every shed step detail; re-running with --json --full returns the exact result document",
+                    result.plan_id
+                ),
+            )
+        };
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    } else {
+        print!("{}", render_plan_result_human(result, &next_detail, full));
     }
     match result.status {
         va_harness::agent_plan::PlanStatus::Failed => ExitCode::from(1),
@@ -650,30 +892,33 @@ fn read_plan_input(
 }
 
 /// Print a persisted plan record (plan-create / plan-status /
-/// plan-cancel).
-fn print_plan_record(plan: &va_harness::agent_plan::PlanRecord, json: bool) -> ExitCode {
+/// plan-cancel). Both surfaces are bounded by default to
+/// 8192 bytes with any omission counted (ADR-637);
+/// `--full` prints the exact record.
+fn print_plan_record(
+    plan: &va_harness::agent_plan::PlanRecord,
+    json: bool,
+    full: bool,
+) -> ExitCode {
     let (next_action, next_detail) = plan.next_action();
     if json {
         let mut doc = serde_json::to_value(plan).unwrap_or_default();
         doc["next_action"] = serde_json::json!(next_action);
         doc["next_action_detail"] = serde_json::json!(next_detail);
+        let doc = if full {
+            doc
+        } else {
+            bounded_plan_document(
+                doc,
+                &format!(
+                    "vibe-assembly-agent plan-status {} --json --full returns the exact plan record",
+                    plan.plan_id
+                ),
+            )
+        };
         println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
     } else {
-        println!();
-        println!(
-            " plan {} — {:?} · {} step(s)",
-            plan.plan_id,
-            plan.status,
-            plan.steps.len()
-        );
-        for step in &plan.steps {
-            println!(
-                "   {} [{}] {:?} — {}",
-                step.id, step.role, step.status, step.task
-            );
-        }
-        println!("   next: {next_detail}");
-        println!();
+        print!("{}", render_plan_record_human(plan, &next_detail, full));
     }
     ExitCode::SUCCESS
 }
@@ -2467,9 +2712,16 @@ pub enum AgentCommand {
         /// Inline plan steps as a JSON array (alternative to --file)
         #[arg(long)]
         steps: Option<String>,
-        /// Emit machine-readable JSON (errors as JSON too)
+        /// Emit machine-readable JSON (errors as JSON too); the
+        /// plan record is bounded by default to 8192 bytes on
+        /// either surface with any omission counted (ADR-637)
         #[arg(long)]
         json: bool,
+        /// Print the exact plan record unbounded (default
+        /// bounds it to 8192 bytes with any omission counted;
+        /// ADR-637)
+        #[arg(long)]
+        full: bool,
     },
     /// Preview a plan's steps without creating or executing anything:
     /// per-step dry-run previews (external steps preview as needs-caller)
@@ -2520,9 +2772,16 @@ pub enum AgentCommand {
         /// (a preview never takes it, so a stated wait above 0 refuses)
         #[arg(long)]
         wait_ms: Option<u64>,
-        /// Emit machine-readable JSON (errors as JSON too)
+        /// Emit machine-readable JSON (errors as JSON too); the
+        /// preview is bounded by default to 8192 bytes on
+        /// either surface with any omission counted (ADR-637)
         #[arg(long)]
         json: bool,
+        /// Print the exact preview unbounded (default bounds
+        /// it to 8192 bytes with any omission counted;
+        /// ADR-637)
+        #[arg(long)]
+        full: bool,
     },
     /// Run a plan step by step (each model step is its own run)
     PlanRun {
@@ -2574,9 +2833,16 @@ pub enum AgentCommand {
         /// with `workspace_busy`. Default 0: refuse at once.
         #[arg(long)]
         wait_ms: Option<u64>,
-        /// Emit machine-readable JSON (errors as JSON too)
+        /// Emit machine-readable JSON (errors as JSON too); the
+        /// plan result is bounded by default to 8192 bytes on
+        /// either surface with any omission counted (ADR-637)
         #[arg(long)]
         json: bool,
+        /// Print the exact plan result unbounded (default
+        /// bounds it to 8192 bytes with any omission counted;
+        /// ADR-637)
+        #[arg(long)]
+        full: bool,
     },
     /// Submit the caller's outcome for a plan's needs-caller step
     PlanStep {
@@ -2594,19 +2860,35 @@ pub enum AgentCommand {
         /// What the step cost the caller, in micro-dollars, when known
         #[arg(long)]
         cost_micros: Option<u64>,
-        /// Emit machine-readable JSON (errors as JSON too)
+        /// Emit machine-readable JSON (errors as JSON too); the
+        /// plan result is bounded by default to 8192 bytes on
+        /// either surface with any omission counted (ADR-637)
         #[arg(long)]
         json: bool,
+        /// Print the exact plan result unbounded (default
+        /// bounds it to 8192 bytes with any omission counted;
+        /// ADR-637)
+        #[arg(long)]
+        full: bool,
     },
-    /// Show one plan's state and per-step results
+    /// Show one plan's state and per-step results (bounded
+    /// by default to 8192 bytes on either surface with any
+    /// omission counted; ADR-637)
     PlanStatus {
         /// Plan id (plan-...)
         plan_id: String,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Print the exact plan record unbounded (default
+        /// bounds it to 8192 bytes with any omission counted;
+        /// ADR-637)
+        #[arg(long)]
+        full: bool,
     },
-    /// Cancel a plan (remaining steps become skipped)
+    /// Cancel a plan (remaining steps become skipped;
+    /// record bounded by default to 8192 bytes on either
+    /// surface with any omission counted; ADR-637)
     PlanCancel {
         /// Plan id (plan-...)
         plan_id: String,
@@ -2616,6 +2898,11 @@ pub enum AgentCommand {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Print the exact plan record unbounded (default
+        /// bounds it to 8192 bytes with any omission counted;
+        /// ADR-637)
+        #[arg(long)]
+        full: bool,
     },
     /// List known runs (id, status, steps, cost; bounded by
     /// default to 8192 bytes keeping the newest runs, any
@@ -4001,14 +4288,19 @@ pub fn run_agent(
             let result = run_agent_task_with_sink(root, req, sink);
             finish_run(&result, mode, *json, *stream_jsonl, *full, style)
         }
-        AgentCommand::PlanCreate { file, steps, json } => {
+        AgentCommand::PlanCreate {
+            file,
+            steps,
+            json,
+            full,
+        } => {
             let file = resolve_stated_opt(stated_root, file.as_deref());
             let steps = match read_plan_input(root, file.as_deref(), steps.as_deref(), *json) {
                 Ok(s) => s,
                 Err(code) => return code,
             };
             match create_plan(root, steps) {
-                Ok(plan) => print_plan_record(&plan, *json),
+                Ok(plan) => print_plan_record(&plan, *json, *full),
                 Err(e) => agent_error_structured(&e, *json),
             }
         }
@@ -4026,6 +4318,7 @@ pub fn run_agent(
             router_api_key,
             wait_ms,
             json,
+            full,
         } => {
             let file = resolve_stated_opt(stated_root, file.as_deref());
             let steps = match read_plan_input(root, file.as_deref(), steps.as_deref(), *json) {
@@ -4059,50 +4352,30 @@ pub fn run_agent(
             match preview_plan_steps(root, &steps, &base) {
                 Ok(previews) => {
                     if *json {
+                        let doc =
+                            serde_json::json!({ "dry_run": true, "steps": previews });
+                        let doc = if *full {
+                            doc
+                        } else {
+                            bounded_plan_document(
+                                doc,
+                                "re-run vibe-assembly-agent plan-preview with the same --file/--steps and --json --full for the exact preview document",
+                            )
+                        };
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(
-                                &serde_json::json!({ "dry_run": true, "steps": previews })
-                            )
-                            .unwrap_or_default()
+                            serde_json::to_string_pretty(&doc).unwrap_or_default()
                         );
                         ExitCode::SUCCESS
                     } else {
-                        println!();
-                        println!(" plan dry-run preview — nothing was created or executed");
-                        let mut any_refusal = false;
-                        for step in &previews {
-                            if step.needs_caller {
-                                println!(
-                                    "   {} [{}] {} — needs caller",
-                                    step.step_id, step.role, step.mode
-                                );
-                            } else if let Some(preview) = &step.preview {
-                                if preview.would_run {
-                                    println!(
-                                        "   {} [{}] {} — would run ({})",
-                                        step.step_id,
-                                        step.role,
-                                        step.mode,
-                                        preview.cost_estimate_basis
-                                    );
-                                } else {
-                                    any_refusal = true;
-                                    println!(
-                                        "   {} [{}] {} — would NOT run: {}",
-                                        step.step_id,
-                                        step.role,
-                                        step.mode,
-                                        preview
-                                            .refusal
-                                            .as_ref()
-                                            .map(|r| r.message.as_str())
-                                            .unwrap_or("refused")
-                                    );
-                                }
-                            }
-                        }
-                        println!();
+                        let any_refusal = previews.iter().any(|step| {
+                            !step.needs_caller
+                                && step
+                                    .preview
+                                    .as_ref()
+                                    .is_some_and(|preview| !preview.would_run)
+                        });
+                        print!("{}", render_plan_preview_human(&previews, *full));
                         if any_refusal {
                             ExitCode::from(3)
                         } else {
@@ -4128,6 +4401,7 @@ pub fn run_agent(
             router_api_key,
             wait_ms,
             json,
+            full,
         } => {
             let overrides = match parse_role_models(role_model) {
                 Ok(o) => o,
@@ -4155,7 +4429,7 @@ pub fn run_agent(
             };
             let sink = stream_sink(*stream_jsonl);
             match run_plan(root, plan_id, &base, *only_next, sink) {
-                Ok(result) => print_plan_result(&result, *json),
+                Ok(result) => print_plan_result(&result, *json, *full),
                 Err(e) => agent_error_structured(&e, *json),
             }
         }
@@ -4166,6 +4440,7 @@ pub fn run_agent(
             files_touched,
             cost_micros,
             json,
+            full,
         } => {
             // ADR-350: a stated empty summary or file list
             // falsifies the outcome record; refuse naming the
@@ -4197,20 +4472,25 @@ pub fn run_agent(
                 cost_micros: *cost_micros,
             };
             match submit_plan_step_outcome(root, plan_id, outcome) {
-                Ok(result) => print_plan_result(&result, *json),
+                Ok(result) => print_plan_result(&result, *json, *full),
                 Err(e) => agent_error_structured(&e, *json),
             }
         }
-        AgentCommand::PlanStatus { plan_id, json } => match load_plan(root, plan_id) {
-            Ok(plan) => print_plan_record(&plan, *json),
+        AgentCommand::PlanStatus {
+            plan_id,
+            json,
+            full,
+        } => match load_plan(root, plan_id) {
+            Ok(plan) => print_plan_record(&plan, *json, *full),
             Err(e) => agent_error_structured(&e, *json),
         },
         AgentCommand::PlanCancel {
             plan_id,
             reason,
             json,
+            full,
         } => match cancel_plan(root, plan_id, reason) {
-            Ok(plan) => print_plan_record(&plan, *json),
+            Ok(plan) => print_plan_record(&plan, *json, *full),
             Err(e) => agent_error_structured(&e, *json),
         },
         AgentCommand::Runs {
@@ -7542,6 +7822,171 @@ mod tests {
         assert!(over.contains(detail), "next move whole");
         assert!(over.len() > RUNS_LIST_MAX_BYTES, "stays over, stated");
         assert!(over.contains("task byte(s) omitted"), "{over}");
+    }
+
+    #[test]
+    fn human_plan_surfaces_bounded_shed_largest_detail_and_count_omitted() {
+        // ADR-637: the human plan record printed every
+        // step task unbounded (seeded 50-step fixture on
+        // the shipped binary: 21,513 bytes), the human
+        // result every step error, and the human preview
+        // every cost basis/refusal message. Each default
+        // now fits 8192 printed bytes shedding largest
+        // detail first, with every step's identity/state
+        // and the next action stated, every omission
+        // counted, and the exact retrieval named; a small
+        // surface and an explicit full surface render
+        // byte-identical to the unbounded surface.
+        use va_harness::agent_plan::{
+            PlanRecord, PlanRunResult, PlanStatus, PlanStepPreview, PlanStepRecord, PlanStepResult,
+            PlanStepStatus,
+        };
+        let task = "t".repeat(389);
+        let plan = PlanRecord {
+            plan_id: "plan-552fixture".to_string(),
+            status: PlanStatus::Pending,
+            steps: (1..=50)
+                .map(|i| PlanStepRecord {
+                    id: format!("step-{i}"),
+                    role: "code".to_string(),
+                    task: task.clone(),
+                    mode: None,
+                    status: PlanStepStatus::Pending,
+                    run_id: None,
+                    cost_micros: 0,
+                    files_touched: Vec::new(),
+                    error: None,
+                    error_kind: None,
+                    outcome_summary: None,
+                })
+                .collect(),
+            created_at_ms: 1,
+            finished_at_ms: None,
+            total_cost_micros: 0,
+            files_touched: Vec::new(),
+            error: None,
+            error_kind: None,
+        };
+        let (_, detail) = plan.next_action();
+        let bounded = render_plan_record_human(&plan, &detail, false);
+        assert!(
+            bounded.len() <= RUNS_LIST_MAX_BYTES,
+            "bounded human plan record {} bytes over budget",
+            bounded.len()
+        );
+        assert!(bounded.contains("plan plan-552fixture"), "{bounded}");
+        assert!(bounded.contains("step-1 [code] Pending"), "{bounded}");
+        assert!(bounded.contains("step-50 [code] Pending"), "{bounded}");
+        assert!(bounded.contains("step task byte(s) omitted"), "{bounded}");
+        assert!(
+            bounded.contains("vibe-assembly-agent plan-status plan-552fixture --full"),
+            "{bounded}"
+        );
+        assert!(bounded.contains(&format!("next: {detail}")), "{bounded}");
+        let full = render_plan_record_human(&plan, &detail, true);
+        assert!(full.len() > RUNS_LIST_MAX_BYTES);
+        assert_eq!(full.matches(&task).count(), 50, "full tasks whole");
+        assert!(!full.contains("omitted"), "{full}");
+        // Result: step errors and the plan error shed,
+        // identities and the next move stated.
+        let result = PlanRunResult {
+            plan_id: "plan-552fixture".to_string(),
+            status: PlanStatus::Failed,
+            steps: (1..=50)
+                .map(|i| PlanStepResult {
+                    step_id: format!("step-{i}"),
+                    role: "code".to_string(),
+                    status: if i == 50 {
+                        PlanStepStatus::Failed
+                    } else {
+                        PlanStepStatus::Done
+                    },
+                    run_id: None,
+                    cost_micros: 100,
+                    files_touched: Vec::new(),
+                    error: Some("e".repeat(400)),
+                    error_kind: None,
+                })
+                .collect(),
+            total_cost_micros: 5000,
+            files_touched: Vec::new(),
+            error: Some("p".repeat(1200)),
+            error_kind: None,
+        };
+        let (_, detail) = result.next_action();
+        let bounded = render_plan_result_human(&result, &detail, false);
+        assert!(
+            bounded.len() <= RUNS_LIST_MAX_BYTES,
+            "bounded human plan result {} bytes over budget",
+            bounded.len()
+        );
+        assert!(bounded.contains("step-50 [code] Failed"), "{bounded}");
+        assert!(bounded.contains("error byte(s) omitted"), "{bounded}");
+        assert!(
+            bounded.contains("vibe-assembly-agent plan-status plan-552fixture --full"),
+            "{bounded}"
+        );
+        let full = render_plan_result_human(&result, &detail, true);
+        assert!(full.contains(&"p".repeat(1200)), "full error whole");
+        assert!(!full.contains("omitted"), "{full}");
+        // Preview: cost bases shed, verdicts stated.
+        let previews: Vec<PlanStepPreview> = (1..=50)
+            .map(|i| PlanStepPreview {
+                step_id: format!("step-{i}"),
+                role: "code".to_string(),
+                task: task.clone(),
+                mode: "code".to_string(),
+                needs_caller: false,
+                preview: Some(va_harness::agent_run::AgentRunPreview {
+                    dry_run: true,
+                    would_run: true,
+                    mode: "code".to_string(),
+                    task_preview: task.clone(),
+                    task_truncated: false,
+                    roles: Vec::new(),
+                    max_steps: 50,
+                    max_cost_micros: 0,
+                    run_timeout_ms: 0,
+                    max_depth: 1,
+                    estimated_cost_micros: Some(0),
+                    cost_estimate_basis: "b".repeat(400),
+                    models_validated: Vec::new(),
+                    files: va_harness::agent_run::PreviewFiles {
+                        known: false,
+                        files: Vec::new(),
+                        note: String::new(),
+                    },
+                    would_call_models: false,
+                    refusal: None,
+                }),
+            })
+            .collect();
+        let bounded = render_plan_preview_human(&previews, false);
+        assert!(
+            bounded.len() <= RUNS_LIST_MAX_BYTES,
+            "bounded human plan preview {} bytes over budget",
+            bounded.len()
+        );
+        assert!(
+            bounded.contains("step-50 [code] code — would run"),
+            "{bounded}"
+        );
+        assert!(
+            bounded.contains("preview detail byte(s) omitted"),
+            "{bounded}"
+        );
+        assert!(bounded.contains("plan-preview --full"), "{bounded}");
+        let full = render_plan_preview_human(&previews, true);
+        assert_eq!(full.matches(&"b".repeat(400)).count(), 50);
+        assert!(!full.contains("omitted"), "{full}");
+        // A small plan renders byte-identical either way.
+        let mut small = plan.clone();
+        small.steps.truncate(1);
+        small.steps[0].task = "fix it".to_string();
+        assert_eq!(
+            render_plan_record_human(&small, &detail, false),
+            render_plan_record_human(&small, &detail, true)
+        );
     }
 
     #[test]

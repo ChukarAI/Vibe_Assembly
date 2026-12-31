@@ -101,8 +101,9 @@ use va_core::runtime::AtomicStateSync;
 use va_core::state::Workspace;
 use va_harness::agent_events::AgentEvent;
 use va_harness::agent_plan::{
-    cancel_plan, create_plan, load_plan, parse_plan_steps, preview_plan_steps, run_plan,
-    submit_plan_step_outcome, PlanStatus, PlanStepInput, PlanStepOutcome,
+    bounded_plan_document, cancel_plan, create_plan, load_plan, parse_plan_steps,
+    preview_plan_steps, run_plan, submit_plan_step_outcome, PlanStatus, PlanStepInput,
+    PlanStepOutcome,
 };
 use va_harness::agent_run::{
     preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
@@ -600,7 +601,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_plan",
-            "description": "Drive a plan step by step for an external Boss. create: persist an ordered list of steps ({role, task} each) and get a plan id. run: execute the plan's steps one by one (each model step is its own run); a step whose role is external pauses the plan as needs-caller instead of failing it. step: submit the caller's outcome for the needs-caller step (status ok|failed, summary, files_touched, cost_micros) and continue with run. status: the plan's state and per-step results. cancel: stop the plan (remaining steps become skipped). preview: per-step dry-run previews (external steps preview as needs-caller) without executing anything. Every result carries next_action (run_plan | wait | submit_step | inspect | none) plus next_action_detail naming the exact next command. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Drive a plan step by step for an external Boss. create: persist an ordered list of steps ({role, task} each) and get a plan id. run: execute the plan's steps one by one (each model step is its own run); a step whose role is external pauses the plan as needs-caller instead of failing it. step: submit the caller's outcome for the needs-caller step (status ok|failed, summary, files_touched, cost_micros) and continue with run. status: the plan's state and per-step results. cancel: stop the plan (remaining steps become skipped). preview: per-step dry-run previews (external steps preview as needs-caller) without executing anything. Every result carries next_action (run_plan | wait | submit_step | inspect | none) plus next_action_detail naming the exact next command, and every plan document (record, result, preview) is bounded by default to 8192 pretty-printed bytes with any omission counted in document_omitted and the exact retrieval named in document_full; full:true returns the exact document unbounded. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -650,7 +651,8 @@ fn tool_catalog() -> Value {
                     "summary": { "type": "string", "description": "For step: one line saying what the caller did" },
                     "files_touched": { "type": "array", "items": { "type": "string" }, "description": "For step: files the caller touched while performing the step" },
                     "cost_micros": { "type": "integer", "minimum": 0, "description": "For step: what the step cost the caller, in micro-dollars, when known (minimum 0; omitted records 0)" },
-                    "reason": { "type": "string", "description": "For cancel: why the plan is being cancelled" }
+                    "reason": { "type": "string", "description": "For cancel: why the plan is being cancelled" },
+                    "full": { "type": "boolean", "default": false, "description": "Return the exact plan document unbounded (default false bounds the record/result/preview document to 8192 pretty-printed bytes with any omission counted in document_omitted and the exact retrieval named in document_full)" }
                 },
                 "required": ["action"]
             }
@@ -2319,6 +2321,22 @@ fn plan_doc<T: serde::Serialize>(value: &T, next: (&str, String)) -> Value {
     doc["next_action"] = json!(next.0);
     doc["next_action_detail"] = json!(next.1);
     doc
+}
+
+/// Plan record/result JSON bounded by default (ADR-637),
+/// or exact when the caller stated full:true.
+fn bounded_plan_doc<T: serde::Serialize>(
+    value: &T,
+    next: (&str, String),
+    full: bool,
+    full_retrieval: &str,
+) -> Value {
+    let doc = plan_doc(value, next);
+    if full {
+        doc
+    } else {
+        bounded_plan_document(doc, full_retrieval)
+    }
 }
 
 /// One tool result carrying a JSON document as its text content.
@@ -4309,6 +4327,10 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     ("files_touched", &["step"]),
                     ("cost_micros", &["step"]),
                     ("reason", &["cancel"]),
+                    (
+                        "full",
+                        &["create", "run", "step", "status", "cancel", "preview"],
+                    ),
                 ],
             )?;
             if action == "preview"
@@ -4349,11 +4371,23 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     })
                     .map(|s| s.to_string())
             };
+            // ADR-637: every plan document is bounded by
+            // default; full:true is the exact document.
+            let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
             match action {
                 "create" => {
                     let steps = mcp_plan_steps(args)?;
                     let plan = create_plan(r, steps).map_err(|e| agent_error_json(&e))?;
-                    Ok(tool_text(&plan_doc(&plan, plan.next_action())))
+                    let retrieval = format!(
+                        "vibe_assembly_plan action=status plan_id={} full:true returns the exact plan record",
+                        plan.plan_id
+                    );
+                    Ok(tool_text(&bounded_plan_doc(
+                        &plan,
+                        plan.next_action(),
+                        full,
+                        &retrieval,
+                    )))
                 }
                 "run" => {
                     let plan_id = plan_id_arg()?;
@@ -4382,9 +4416,17 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     let result = run_plan(r, &plan_id, &base, only_next, sink)
                         .map_err(|e| agent_error_json(&e))?;
                     let is_error = result.status == PlanStatus::Failed;
-                    let text =
-                        serde_json::to_string_pretty(&plan_doc(&result, result.next_action()))
-                            .unwrap_or_default();
+                    let retrieval = format!(
+                        "vibe_assembly_plan action=status plan_id={} full:true returns the exact plan record holding every shed step detail; pass full:true on this call for the exact result document",
+                        result.plan_id
+                    );
+                    let text = serde_json::to_string_pretty(&bounded_plan_doc(
+                        &result,
+                        result.next_action(),
+                        full,
+                        &retrieval,
+                    ))
+                    .unwrap_or_default();
                     Ok(json!({
                         "content": [{ "type": "text", "text": text }],
                         "isError": is_error
@@ -4415,9 +4457,17 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     let result = submit_plan_step_outcome(r, &plan_id, outcome)
                         .map_err(|e| agent_error_json(&e))?;
                     let is_error = result.status == PlanStatus::Failed;
-                    let text =
-                        serde_json::to_string_pretty(&plan_doc(&result, result.next_action()))
-                            .unwrap_or_default();
+                    let retrieval = format!(
+                        "vibe_assembly_plan action=status plan_id={} full:true returns the exact plan record holding every shed step detail; pass full:true on this call for the exact result document",
+                        result.plan_id
+                    );
+                    let text = serde_json::to_string_pretty(&bounded_plan_doc(
+                        &result,
+                        result.next_action(),
+                        full,
+                        &retrieval,
+                    ))
+                    .unwrap_or_default();
                     Ok(json!({
                         "content": [{ "type": "text", "text": text }],
                         "isError": is_error
@@ -4426,7 +4476,16 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 "status" => {
                     let plan_id = plan_id_arg()?;
                     let plan = load_plan(r, &plan_id).map_err(|e| agent_error_json(&e))?;
-                    Ok(tool_text(&plan_doc(&plan, plan.next_action())))
+                    let retrieval = format!(
+                        "vibe_assembly_plan action=status plan_id={} full:true returns the exact plan record",
+                        plan.plan_id
+                    );
+                    Ok(tool_text(&bounded_plan_doc(
+                        &plan,
+                        plan.next_action(),
+                        full,
+                        &retrieval,
+                    )))
                 }
                 "cancel" => {
                     let plan_id = plan_id_arg()?;
@@ -4436,7 +4495,16 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                         .unwrap_or("cancelled by the caller");
                     let plan =
                         cancel_plan(r, &plan_id, reason).map_err(|e| agent_error_json(&e))?;
-                    Ok(tool_text(&plan_doc(&plan, plan.next_action())))
+                    let retrieval = format!(
+                        "vibe_assembly_plan action=status plan_id={} full:true returns the exact plan record",
+                        plan.plan_id
+                    );
+                    Ok(tool_text(&bounded_plan_doc(
+                        &plan,
+                        plan.next_action(),
+                        full,
+                        &retrieval,
+                    )))
                 }
                 "preview" => {
                     let (plan_id, steps) = match args.get("plan_id").and_then(|v| v.as_str()) {
@@ -4449,11 +4517,23 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     let base = plan_base(args)?;
                     let previews =
                         preview_plan_steps(r, &steps, &base).map_err(|e| agent_error_json(&e))?;
-                    Ok(tool_text(&json!({
+                    let retrieval = match &plan_id {
+                        Some(id) => format!(
+                            "vibe_assembly_plan action=preview plan_id={id} full:true returns the exact preview document"
+                        ),
+                        None => "vibe_assembly_plan action=preview with the same steps and full:true returns the exact preview document".to_string(),
+                    };
+                    let doc = json!({
                         "plan_id": plan_id,
                         "dry_run": true,
                         "steps": previews,
-                    })))
+                    });
+                    let doc = if full {
+                        doc
+                    } else {
+                        bounded_plan_document(doc, &retrieval)
+                    };
+                    Ok(tool_text(&doc))
                 }
                 _ => Err(
                     json!({"code": -32602, "message": "Invalid `action` (expected create|run|step|status|cancel|preview)"}),
@@ -7765,6 +7845,120 @@ mod tests {
         let doc = tool_doc(&resp);
         assert_eq!(doc["events"].as_array().unwrap().len(), 404, "{doc}");
         assert!(doc.get("events_dropped").is_none(), "{doc}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn mcp_plan_documents_default_bounded_full_exact() {
+        // ADR-637: every plan document was unbounded
+        // (seeded 50-step fixture on the shipped binary:
+        // preview JSON 147,822 bytes, record JSON 26,395).
+        // Create/status/preview now fit 8192
+        // pretty-printed bytes by default with the
+        // omission counted and the exact retrieval named;
+        // full:true returns the exact document, and a
+        // small plan is byte-identical either way.
+        let root = mcp_temp_root("plan-bounded");
+        let task = "t".repeat(389);
+        let steps: Vec<Value> = (1..=50)
+            .map(|i| json!({"id": format!("step-{i}"), "role": "code", "task": task}))
+            .collect();
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "create", "steps": steps}),
+        );
+        assert!(resp.get("error").is_none(), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() <= 8192,
+            "bounded plan create {} bytes over budget",
+            text.len()
+        );
+        let doc = tool_doc(&resp);
+        let plan_id = doc["plan_id"].as_str().unwrap().to_string();
+        assert_eq!(doc["next_action"], "run_plan", "{doc}");
+        assert_eq!(doc["steps"].as_array().unwrap().len(), 50, "{doc}");
+        assert!(
+            !doc["document_omitted"].as_object().unwrap().is_empty(),
+            "{doc}"
+        );
+        assert!(
+            doc["document_full"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("plan_id={plan_id} full:true")),
+            "{doc}"
+        );
+        // Status bounded the same way; full:true exact.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "status", "plan_id": plan_id}),
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() <= 8192,
+            "bounded plan status {} bytes",
+            text.len()
+        );
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "status", "plan_id": plan_id, "full": true}),
+        );
+        let doc = tool_doc(&resp);
+        assert!(doc.get("document_omitted").is_none(), "{doc}");
+        assert_eq!(doc["steps"][0]["task"], task, "{doc}");
+        assert_eq!(doc["steps"][49]["task"], task, "{doc}");
+        // Preview bounded; full:true exact.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "preview", "plan_id": plan_id, "offline_mock": true}),
+        );
+        assert!(resp.get("error").is_none(), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() <= 8192,
+            "bounded plan preview {} bytes over budget",
+            text.len()
+        );
+        let doc = tool_doc(&resp);
+        assert!(
+            !doc["document_omitted"].as_object().unwrap().is_empty(),
+            "{doc}"
+        );
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "preview", "plan_id": plan_id, "offline_mock": true, "full": true}),
+        );
+        let doc = tool_doc(&resp);
+        assert!(doc.get("document_omitted").is_none(), "{doc}");
+        assert_eq!(doc["steps"].as_array().unwrap().len(), 50, "{doc}");
+        // A small plan is byte-identical either way.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "create", "steps": [{"role": "code", "task": "fix it"}]}),
+        );
+        let doc = tool_doc(&resp);
+        assert!(doc.get("document_omitted").is_none(), "{doc}");
+        let small_id = doc["plan_id"].as_str().unwrap().to_string();
+        let bounded = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "status", "plan_id": small_id}),
+        );
+        let full = call_tool(
+            &root,
+            "vibe_assembly_plan",
+            json!({"action": "status", "plan_id": small_id, "full": true}),
+        );
+        assert_eq!(
+            bounded["result"]["content"][0]["text"],
+            full["result"]["content"][0]["text"]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]

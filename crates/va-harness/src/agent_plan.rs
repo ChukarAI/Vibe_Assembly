@@ -35,7 +35,7 @@ use crate::agent_run::{
 use crate::agent_runs::{
     acquire_plan_lock, append_event, invalid_plan_id_error, load_record, misplaced_plan_files,
     now_ms, read_registry_file, refuse_symlinked_registry_dirs, runs_dir, RegistryReadError,
-    RunStatus, RUN_RECORD_MAX_BYTES,
+    RunStatus, RUN_DOCUMENT_MAX_BYTES, RUN_RECORD_MAX_BYTES,
 };
 use crate::session::Session;
 
@@ -275,6 +275,585 @@ impl PlanRunResult {
             .map(|s| s.step_id.as_str());
         derive_plan_next_action(&self.plan_id, self.status, needs)
     }
+}
+
+/// Plan-document fields a bounded plan document never sheds
+/// (ADR-637): plan identity, the structured ending/next
+/// move, and the counters an outer agent switches on.
+/// Everything else is sheddable detail, counted in
+/// `document_omitted` when shed.
+const PLAN_DOCUMENT_PROTECTED: &[&str] = &[
+    "plan_id",
+    "status",
+    "next_action",
+    "next_action_detail",
+    "error_kind",
+    "total_cost_micros",
+    "created_at_ms",
+    "finished_at_ms",
+    "dry_run",
+];
+
+/// Step fields a bounded plan document never sheds
+/// (ADR-637): every step's identity and state survive
+/// bounding, so a bounded document still states which step
+/// is done, failed, or waiting on the caller; only the
+/// step's detail (task, outcome, error, files, preview
+/// detail) sheds.
+const PLAN_STEP_PROTECTED: &[&str] = &[
+    "id",
+    "step_id",
+    "role",
+    "mode",
+    "status",
+    "run_id",
+    "cost_micros",
+    "error_kind",
+    "needs_caller",
+];
+
+/// Preview fields a bounded plan document never sheds
+/// (ADR-637): whether the step would run (the refusal
+/// beside it keeps its code, ADR-637 below); every other
+/// preview field repeats the same counters and detail per
+/// step, so it is removed whole, counted, before any step
+/// itself sheds.
+const PLAN_PREVIEW_PROTECTED: &[&str] = &["would_run"];
+
+fn plan_pretty_len(value: &serde_json::Value) -> usize {
+    serde_json::to_string_pretty(value)
+        .map(|text| text.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Cheap in-document size estimate for ranking sheddable
+/// detail (ADR-637): serialising every candidate on every
+/// shed pass made a 50-step preview bound take seconds;
+/// the document total itself is still measured exactly
+/// with `plan_pretty_len` before any shed decision ends.
+fn plan_value_size(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(flag) => {
+            if *flag {
+                4
+            } else {
+                5
+            }
+        }
+        serde_json::Value::Number(_) => 8,
+        serde_json::Value::String(text) => text.len() + 2,
+        serde_json::Value::Array(items) => {
+            2 + items
+                .iter()
+                .map(|item| plan_value_size(item) + 8)
+                .sum::<usize>()
+        }
+        serde_json::Value::Object(entries) => {
+            2 + entries
+                .iter()
+                .map(|(key, value)| key.len() + plan_value_size(value) + 10)
+                .sum::<usize>()
+        }
+    }
+}
+
+/// One sheddable detail inside a plan document (ADR-637),
+/// addressed by the exact path the shed mutates.
+enum PlanDetail {
+    Top(String),
+    Step(usize, String),
+    Refusal(usize, String),
+    RemoveStepTasks,
+    RemoveStepField(String),
+    RemovePreview(String),
+    Steps,
+}
+
+impl PlanDetail {
+    fn omission_key(&self) -> String {
+        match self {
+            PlanDetail::Top(field) => field.clone(),
+            PlanDetail::Step(_, field) => format!("steps.{field}"),
+            PlanDetail::Refusal(_, field) => format!("steps.preview.refusal.{field}"),
+            PlanDetail::RemoveStepTasks => "steps.task".to_string(),
+            PlanDetail::RemoveStepField(field) => format!("steps.{field}"),
+            PlanDetail::RemovePreview(field) => format!("steps.preview.{field}"),
+            PlanDetail::Steps => "steps".to_string(),
+        }
+    }
+
+    fn value<'a>(&self, doc: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
+        match self {
+            PlanDetail::Top(field) => doc.get(field),
+            PlanDetail::Step(index, field) => doc
+                .get("steps")
+                .and_then(|steps| steps.get(*index))
+                .and_then(|step| step.get(field)),
+            PlanDetail::Refusal(index, field) => doc
+                .get("steps")
+                .and_then(|steps| steps.get(*index))
+                .and_then(|step| step.get("preview"))
+                .and_then(|preview| preview.get("refusal"))
+                .and_then(|refusal| refusal.get(field)),
+            PlanDetail::RemoveStepTasks
+            | PlanDetail::RemoveStepField(_)
+            | PlanDetail::RemovePreview(_) => None,
+            PlanDetail::Steps => doc.get("steps"),
+        }
+    }
+
+    fn value_mut<'a>(&self, doc: &'a mut serde_json::Value) -> Option<&'a mut serde_json::Value> {
+        match self {
+            PlanDetail::Top(field) => doc.get_mut(field),
+            PlanDetail::Step(index, field) => doc
+                .get_mut("steps")
+                .and_then(|steps| steps.get_mut(*index))
+                .and_then(|step| step.get_mut(field)),
+            PlanDetail::Refusal(index, field) => doc
+                .get_mut("steps")
+                .and_then(|steps| steps.get_mut(*index))
+                .and_then(|step| step.get_mut("preview"))
+                .and_then(|preview| preview.get_mut("refusal"))
+                .and_then(|refusal| refusal.get_mut(field)),
+            PlanDetail::RemoveStepTasks
+            | PlanDetail::RemoveStepField(_)
+            | PlanDetail::RemovePreview(_) => None,
+            PlanDetail::Steps => doc.get_mut("steps"),
+        }
+    }
+}
+
+/// Shed up to `chunk` pretty-printed bytes from one detail
+/// value (ADR-637), exactly as the ADR-631 document bound
+/// sheds: strings keep their prefix, arrays keep their
+/// newest items, objects shed their largest entries.
+/// Returns `(unit, dropped count)`.
+fn shed_plan_detail(value: &mut serde_json::Value, chunk: usize) -> (&'static str, usize) {
+    match value {
+        serde_json::Value::String(text) => {
+            let mut keep = text.len().saturating_sub(chunk.max(1));
+            while keep > 0 && !text.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            if keep == text.len() && !text.is_empty() {
+                keep = text
+                    .char_indices()
+                    .next_back()
+                    .map(|(index, _)| index)
+                    .unwrap_or(0);
+            }
+            let dropped = text.len() - keep;
+            text.truncate(keep);
+            ("bytes", dropped)
+        }
+        serde_json::Value::Array(items) => {
+            let mut shed = 0usize;
+            let mut drop = 0usize;
+            while drop < items.len() && shed < chunk {
+                shed += plan_value_size(&items[drop]) + 4;
+                drop += 1;
+            }
+            items.drain(..drop);
+            ("items", drop)
+        }
+        serde_json::Value::Object(entries) => {
+            let mut ranked: Vec<(usize, String)> = entries
+                .iter()
+                .map(|(key, value)| (plan_value_size(value) + key.len() + 4, key.clone()))
+                .collect();
+            ranked.sort_by(|a, b| b.cmp(a));
+            let mut shed = 0usize;
+            let mut drop = 0usize;
+            for (size, key) in ranked {
+                if shed >= chunk {
+                    break;
+                }
+                entries.remove(&key);
+                shed += size;
+                drop += 1;
+            }
+            ("entries", drop)
+        }
+        _ => ("items", 0),
+    }
+}
+
+/// Bound one plan document (record, run/step result, or
+/// preview, on either the CLI `--json` or the MCP surface)
+/// to RUN_DOCUMENT_MAX_BYTES pretty-printed bytes
+/// (ADR-637). A document already inside the budget is
+/// returned unchanged, byte-identical. A larger one sheds
+/// its largest detail first in chunks, re-ranking after
+/// each chunk as the ADR-631 document bound does, but the
+/// detail ranking reaches inside each step: a step's task,
+/// outcome, error, files, and preview detail shed before
+/// any step itself, so every step's identity and state
+/// survive and the outer agent still sees the whole plan
+/// shape. Whole steps shed oldest first only when no
+/// detail remains and the skeleton alone is over budget.
+/// Nothing is shed silently: `document_omitted` counts
+/// every shed byte/item/entry per field,
+/// `document_full_bytes` states the unbounded size, and
+/// `document_full` names the exact full retrieval, so a
+/// cold agent never reads a bounded document as the whole
+/// plan or guesses how to get the rest. The protected
+/// identity/ending fields are never shed; if they alone
+/// exceeded the budget the document would state the
+/// omission and stay over, rather than drop the next move.
+pub fn bounded_plan_document(
+    mut doc: serde_json::Value,
+    full_retrieval: &str,
+) -> serde_json::Value {
+    let full_bytes = plan_pretty_len(&doc);
+    if full_bytes <= RUN_DOCUMENT_MAX_BYTES {
+        return doc;
+    }
+    let Some(object) = doc.as_object_mut() else {
+        return doc;
+    };
+    // field -> (unit, dropped count), accumulated across sheds.
+    let mut omitted: BTreeMap<String, (&'static str, usize)> = BTreeMap::new();
+    object.insert(
+        "document_budget_bytes".to_string(),
+        serde_json::json!(RUN_DOCUMENT_MAX_BYTES),
+    );
+    object.insert(
+        "document_full_bytes".to_string(),
+        serde_json::json!(full_bytes),
+    );
+    object.insert(
+        "document_full".to_string(),
+        serde_json::json!(full_retrieval),
+    );
+    loop {
+        // State the omission inside the measured document,
+        // so the budget covers the accounting itself.
+        let stated: serde_json::Map<String, serde_json::Value> = omitted
+            .iter()
+            .map(|(field, (unit, dropped))| {
+                (
+                    field.clone(),
+                    serde_json::json!({"dropped": dropped, "unit": unit}),
+                )
+            })
+            .collect();
+        if let Some(object) = doc.as_object_mut() {
+            object.insert(
+                "document_omitted".to_string(),
+                serde_json::Value::Object(stated),
+            );
+        }
+        let current = plan_pretty_len(&doc);
+        if current <= RUN_DOCUMENT_MAX_BYTES {
+            break;
+        }
+        let needed = current - RUN_DOCUMENT_MAX_BYTES;
+        // Largest sheddable detail; deterministic tie-break
+        // by omission key, then step index. Repeated
+        // preview detail is ranked by its total across
+        // steps and removed in one pass per field: ranking
+        // and removing it step by step re-serialised the
+        // whole document hundreds of times.
+        let mut candidates: Vec<(usize, String, PlanDetail)> = Vec::new();
+        let mut consider = |detail: PlanDetail, doc: &serde_json::Value| {
+            let Some(value) = detail.value(doc) else {
+                return;
+            };
+            let sheddable = match value {
+                serde_json::Value::Array(items) => !items.is_empty(),
+                serde_json::Value::Object(entries) => !entries.is_empty(),
+                serde_json::Value::String(text) => !text.is_empty(),
+                _ => false,
+            };
+            if sheddable {
+                let size = plan_value_size(value);
+                let key = detail.omission_key();
+                candidates.push((size, key, detail));
+            }
+        };
+        let mut task_removal_size = 0usize;
+        let mut step_removal_sizes: BTreeMap<String, usize> = BTreeMap::new();
+        let mut preview_removal_sizes: BTreeMap<String, usize> = BTreeMap::new();
+        if let Some(object) = doc.as_object() {
+            let mut fields: Vec<&String> = object.keys().collect();
+            fields.sort();
+            for field in fields {
+                if field == "steps"
+                    || PLAN_DOCUMENT_PROTECTED.contains(&field.as_str())
+                    || field.starts_with("document_")
+                {
+                    continue;
+                }
+                consider(PlanDetail::Top(field.clone()), &doc);
+            }
+            if let Some(steps) = object.get("steps").and_then(|steps| steps.as_array()) {
+                for (index, step) in steps.iter().enumerate() {
+                    let Some(step) = step.as_object() else {
+                        continue;
+                    };
+                    let mut fields: Vec<&String> = step.keys().collect();
+                    fields.sort();
+                    let has_preview = step
+                        .get("preview")
+                        .is_some_and(|preview| preview.is_object());
+                    for field in fields {
+                        if field == "preview" || PLAN_STEP_PROTECTED.contains(&field.as_str()) {
+                            continue;
+                        }
+                        // A preview step's task duplicates the
+                        // preview's own task echo; both are
+                        // detail beside the verdict, removed
+                        // whole before any step sheds.
+                        if has_preview && field == "task" {
+                            if let Some(task) = step.get("task") {
+                                task_removal_size += plan_value_size(task) + 10;
+                            }
+                        } else if matches!(field.as_str(), "files_touched" | "outcome_summary") {
+                            // Per-step file lists and outcome
+                            // summaries are detail beside the
+                            // step state; removing the field
+                            // whole keeps every step's identity
+                            // inside the budget where shedding
+                            // each list to an empty array did not.
+                            if let Some(value) = step.get(field) {
+                                *step_removal_sizes.entry(field.clone()).or_insert(0) +=
+                                    plan_value_size(value) + field.len() + 10;
+                            }
+                        } else {
+                            consider(PlanDetail::Step(index, field.clone()), &doc);
+                        }
+                    }
+                    if let Some(preview) =
+                        step.get("preview").and_then(|preview| preview.as_object())
+                    {
+                        let mut fields: Vec<&String> = preview.keys().collect();
+                        fields.sort();
+                        for field in fields {
+                            if field == "refusal"
+                                || PLAN_PREVIEW_PROTECTED.contains(&field.as_str())
+                            {
+                                continue;
+                            }
+                            if let Some(value) = preview.get(field) {
+                                *preview_removal_sizes.entry(field.clone()).or_insert(0) +=
+                                    plan_value_size(value) + field.len() + 10;
+                            }
+                        }
+                        if let Some(refusal) = preview
+                            .get("refusal")
+                            .and_then(|refusal| refusal.as_object())
+                        {
+                            let mut fields: Vec<&String> = refusal.keys().collect();
+                            fields.sort();
+                            for field in fields {
+                                if field == "code" {
+                                    continue;
+                                }
+                                consider(PlanDetail::Refusal(index, field.clone()), &doc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if task_removal_size > 0 {
+            candidates.push((
+                task_removal_size,
+                "steps.task".to_string(),
+                PlanDetail::RemoveStepTasks,
+            ));
+        }
+        for (field, size) in step_removal_sizes {
+            candidates.push((
+                size,
+                format!("steps.{field}"),
+                PlanDetail::RemoveStepField(field),
+            ));
+        }
+        for (field, size) in preview_removal_sizes {
+            candidates.push((
+                size,
+                format!("steps.preview.{field}"),
+                PlanDetail::RemovePreview(field),
+            ));
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let candidate = candidates.into_iter().next();
+        // Whole steps shed only when no detail remains: the
+        // plan shape outranks any one step's text.
+        let (field_size, detail) = match candidate {
+            Some((size, _, detail)) => (size, detail),
+            None => {
+                let steps_size = doc.get("steps").map(plan_pretty_len).unwrap_or(0);
+                let steps_len = doc
+                    .get("steps")
+                    .and_then(|steps| steps.as_array())
+                    .map(|steps| steps.len())
+                    .unwrap_or(0);
+                if steps_len == 0 {
+                    break;
+                }
+                (steps_size, PlanDetail::Steps)
+            }
+        };
+        // Shed in chunks, re-ranking the largest detail
+        // after each, as in bounded_document (ADR-631).
+        let chunk = needed.min((field_size / 4).max(1024));
+        let key = detail.omission_key();
+        let (unit, dropped, progressed) = match &detail {
+            PlanDetail::RemoveStepTasks => {
+                let mut dropped = 0usize;
+                let mut progressed = false;
+                if let Some(steps) = doc.get_mut("steps").and_then(|steps| steps.as_array_mut()) {
+                    for step in steps.iter_mut() {
+                        let has_preview = step
+                            .get("preview")
+                            .is_some_and(|preview| preview.is_object());
+                        if !has_preview {
+                            continue;
+                        }
+                        if let Some(value) =
+                            step.as_object_mut().and_then(|step| step.remove("task"))
+                        {
+                            dropped += value.as_str().map_or(0, |text| text.len());
+                            progressed = true;
+                        }
+                    }
+                }
+                ("bytes", dropped, progressed)
+            }
+            PlanDetail::RemoveStepField(field) => {
+                let mut unit = "entries";
+                let mut dropped = 0usize;
+                let mut progressed = false;
+                if let Some(steps) = doc.get_mut("steps").and_then(|steps| steps.as_array_mut()) {
+                    for step in steps.iter_mut() {
+                        let removed = step.as_object_mut().and_then(|step| step.remove(field));
+                        if let Some(value) = removed {
+                            progressed = true;
+                            match &value {
+                                serde_json::Value::Array(items) => {
+                                    unit = "items";
+                                    dropped += items.len();
+                                }
+                                serde_json::Value::String(text) => {
+                                    unit = "bytes";
+                                    dropped += text.len();
+                                }
+                                serde_json::Value::Object(entries) => {
+                                    unit = "entries";
+                                    dropped += entries.len();
+                                }
+                                _ => {
+                                    unit = "entries";
+                                    dropped += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                (unit, dropped, progressed)
+            }
+            PlanDetail::RemovePreview(field) => {
+                let mut unit = "entries";
+                let mut dropped = 0usize;
+                let mut progressed = false;
+                if let Some(steps) = doc.get_mut("steps").and_then(|steps| steps.as_array_mut()) {
+                    for step in steps.iter_mut() {
+                        let removed = step
+                            .get_mut("preview")
+                            .and_then(|preview| preview.as_object_mut())
+                            .and_then(|preview| preview.remove(field));
+                        if let Some(value) = removed {
+                            progressed = true;
+                            match &value {
+                                serde_json::Value::Array(items) => {
+                                    unit = "items";
+                                    dropped += items.len();
+                                }
+                                serde_json::Value::String(text) => {
+                                    unit = "bytes";
+                                    dropped += text.len();
+                                }
+                                serde_json::Value::Object(entries) => {
+                                    unit = "entries";
+                                    dropped += entries.len();
+                                }
+                                _ => {
+                                    unit = "entries";
+                                    dropped += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                (unit, dropped, progressed)
+            }
+            PlanDetail::Steps => {
+                // Whole steps shed only when no detail
+                // remains, and a step needing attention
+                // (failed, waiting on the caller, or a
+                // preview refusal) sheds last: the bounded
+                // document must not hide the step the next
+                // action names behind routine steps.
+                let attention = |step: &serde_json::Value| {
+                    matches!(
+                        step.get("status").and_then(|status| status.as_str()),
+                        Some("failed" | "needs_caller")
+                    ) || step.get("needs_caller").and_then(|flag| flag.as_bool()) == Some(true)
+                        || step
+                            .get("preview")
+                            .and_then(|preview| preview.get("would_run"))
+                            .and_then(|flag| flag.as_bool())
+                            == Some(false)
+                };
+                match doc.get_mut("steps").and_then(|steps| steps.as_array_mut()) {
+                    Some(steps) => {
+                        let mut order: Vec<usize> = (0..steps.len()).collect();
+                        order.sort_by_key(|&index| attention(&steps[index]));
+                        let mut shed = 0usize;
+                        let mut drop: Vec<usize> = Vec::new();
+                        for index in order {
+                            if shed >= chunk {
+                                break;
+                            }
+                            let pretty =
+                                serde_json::to_string_pretty(&steps[index]).unwrap_or_default();
+                            shed += pretty.len() + 4 * (pretty.matches('\n').count() + 1) + 2;
+                            drop.push(index);
+                        }
+                        let dropped = drop.len();
+                        let mut mask = vec![false; steps.len()];
+                        for index in drop {
+                            mask[index] = true;
+                        }
+                        let mut index = 0usize;
+                        steps.retain(|_| {
+                            let keep = !mask[index];
+                            index += 1;
+                            keep
+                        });
+                        ("items", dropped, dropped > 0)
+                    }
+                    None => ("items", 0, false),
+                }
+            }
+            _ => match detail.value_mut(&mut doc) {
+                Some(value) => {
+                    let (unit, dropped) = shed_plan_detail(value, chunk);
+                    (unit, dropped, dropped > 0)
+                }
+                None => ("items", 0, false),
+            },
+        };
+        if !progressed {
+            break;
+        }
+        let entry = omitted.entry(key).or_insert((unit, 0));
+        entry.1 += dropped;
+    }
+    doc
 }
 
 /// Step identity/vocabulary every plan surface shares
@@ -1950,6 +2529,160 @@ mod tests {
         assert_eq!(
             derive_plan_next_action("plan-x", PlanStatus::Running, None).0,
             "wait"
+        );
+    }
+
+    #[test]
+    fn bounded_plan_document_sheds_detail_keeps_every_step_and_counts_omitted() {
+        // ADR-637: plan documents were unbounded (seeded
+        // 50-step fixture on the shipped binary, 389-byte
+        // step tasks: preview JSON 147,822 bytes, record
+        // JSON 26,395, record human 21,513, against the
+        // result JSON 28,164 on the same record seeded
+        // done, so the preview was the largest measured
+        // loss and the record the named residual). The
+        // default now fits 8192 pretty-printed bytes
+        // shedding largest detail first inside each step,
+        // with plan identity, counters, next action, and
+        // every step's identity/state stated, every
+        // omission counted, and the exact retrieval named;
+        // a small document is byte-identical.
+        let task = "t".repeat(389);
+        let steps: Vec<serde_json::Value> = (1..=50)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("step-{i}"),
+                    "role": "code",
+                    "task": task,
+                    "status": if i == 50 { "failed" } else { "done" },
+                    "cost_micros": 100,
+                    "files_touched": [format!("crates/module-{i}/src/lib.rs")],
+                })
+            })
+            .collect();
+        let record = serde_json::json!({
+            "plan_id": "plan-552fixture",
+            "status": "failed",
+            "steps": steps,
+            "created_at_ms": 1,
+            "finished_at_ms": 2,
+            "total_cost_micros": 5000,
+            "files_touched": (1..=50)
+                .map(|i| format!("crates/module-{i}/src/lib.rs"))
+                .collect::<Vec<_>>(),
+            "error": "e".repeat(1200),
+            "error_kind": "gate_failure",
+            "next_action": "inspect",
+            "next_action_detail": "plan failed — inspect the failed step",
+        });
+        let full_bytes = plan_pretty_len(&record);
+        assert!(full_bytes > RUN_DOCUMENT_MAX_BYTES * 3, "{full_bytes}");
+        let bounded = bounded_plan_document(
+            record.clone(),
+            "vibe-assembly-agent plan-status plan-552fixture --json --full returns the exact plan record",
+        );
+        let rendered = serde_json::to_string_pretty(&bounded).unwrap();
+        assert!(
+            rendered.len() <= RUN_DOCUMENT_MAX_BYTES,
+            "bounded plan record {} bytes over budget",
+            rendered.len()
+        );
+        assert_eq!(bounded["plan_id"], "plan-552fixture");
+        assert_eq!(bounded["status"], "failed");
+        assert_eq!(bounded["total_cost_micros"], 5000);
+        assert_eq!(bounded["next_action"], "inspect");
+        assert_eq!(bounded["document_budget_bytes"], RUN_DOCUMENT_MAX_BYTES);
+        assert_eq!(bounded["document_full_bytes"], full_bytes);
+        assert!(
+            bounded["document_full"]
+                .as_str()
+                .unwrap()
+                .contains("plan-status plan-552fixture --json --full"),
+            "{bounded}"
+        );
+        let omitted = bounded["document_omitted"].as_object().unwrap();
+        assert!(!omitted.is_empty(), "{bounded}");
+        // Every step's identity and state survive; only
+        // detail sheds.
+        let shown = bounded["steps"].as_array().unwrap();
+        assert_eq!(shown.len(), 50, "{bounded}");
+        assert_eq!(shown[0]["id"], "step-1");
+        assert_eq!(shown[49]["id"], "step-50");
+        assert_eq!(shown[49]["status"], "failed");
+        // A preview sheds its repeated per-step detail
+        // before whole steps, and a refusal step (the one
+        // needing attention) survives whole-step shedding.
+        let preview_steps: Vec<serde_json::Value> = (1..=50)
+            .map(|i| {
+                serde_json::json!({
+                    "step_id": format!("step-{i}"),
+                    "role": "code",
+                    "task": task,
+                    "mode": "code",
+                    "needs_caller": false,
+                    "preview": {
+                        "dry_run": true,
+                        "would_run": i != 1,
+                        "mode": "code",
+                        "task_preview": task,
+                        "task_truncated": false,
+                        "roles": [{"role": "code", "model": "m".repeat(80)}],
+                        "max_steps": 50,
+                        "cost_estimate_basis": "b".repeat(120),
+                        "models_validated": [{"role": "code", "status": "mock"}],
+                        "files": {"known": false, "files": [], "note": "n".repeat(160)},
+                        "would_call_models": false,
+                        "refusal": if i == 1 {
+                            serde_json::json!({"code": "no_model", "message": "m".repeat(300), "fix": "f".repeat(120)})
+                        } else {
+                            serde_json::Value::Null
+                        },
+                    },
+                })
+            })
+            .collect();
+        let preview = serde_json::json!({
+            "plan_id": "plan-552fixture",
+            "dry_run": true,
+            "steps": preview_steps,
+        });
+        let bounded = bounded_plan_document(
+            preview,
+            "vibe_assembly_plan action=preview plan_id=plan-552fixture full:true returns the exact preview document",
+        );
+        let rendered = serde_json::to_string_pretty(&bounded).unwrap();
+        assert!(
+            rendered.len() <= RUN_DOCUMENT_MAX_BYTES,
+            "bounded plan preview {} bytes over budget",
+            rendered.len()
+        );
+        let shown = bounded["steps"].as_array().unwrap();
+        assert!(
+            shown.iter().any(|step| step["step_id"] == "step-1"
+                && step["preview"]["would_run"] == false
+                && step["preview"]["refusal"]["code"] == "no_model"),
+            "refusal step survives: {bounded}"
+        );
+        assert!(
+            bounded["document_omitted"]["steps.preview.roles"]["dropped"]
+                .as_u64()
+                .unwrap()
+                > 0,
+            "{bounded}"
+        );
+        // A small document is byte-identical.
+        let small = serde_json::json!({
+            "plan_id": "plan-small",
+            "status": "pending",
+            "steps": [{"id": "step-1", "role": "code", "task": "fix it", "status": "pending", "cost_micros": 0}],
+            "created_at_ms": 1,
+            "total_cost_micros": 0,
+            "next_action": "run_plan",
+            "next_action_detail": "run it",
+        });
+        assert_eq!(
+            bounded_plan_document(small.clone(), "exact retrieval"),
+            small
         );
     }
 
