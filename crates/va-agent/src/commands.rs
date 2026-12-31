@@ -696,9 +696,11 @@ pub fn stream_sink(stream: bool) -> Option<EventSink> {
 /// `--json` prints it pretty and the human form prints a summary.
 /// The JSON result document is bounded by default to 8192
 /// pretty-printed bytes (ADR-633, same bound as MCP
-/// run_task/resume) with any omission counted; `--full` is the
-/// caller's own budget decision and prints it exactly, and a
-/// small result is byte-identical either way.
+/// run_task/resume) with any omission counted, and the human
+/// summary is bounded by default to the same 8192 printed
+/// bytes (ADR-635); `--full` is the caller's own budget
+/// decision and prints either form exactly, and a small
+/// result is byte-identical either way.
 pub fn finish_run(
     result: &AgentRunResult,
     mode: ExecutionMode,
@@ -738,7 +740,11 @@ pub fn finish_run(
             }
         }
     } else {
-        print_run_summary(result, mode, style);
+        let (stdout, stderr) = render_run_summary_human(result, mode, style, full);
+        print!("{stdout}");
+        if let Some(stderr) = stderr {
+            eprintln!("{stderr}");
+        }
     }
     match result.status.as_str() {
         "ok" => ExitCode::SUCCESS,
@@ -747,51 +753,177 @@ pub fn finish_run(
     }
 }
 
-fn print_run_summary(result: &AgentRunResult, mode: ExecutionMode, style: &Style) {
-    println!();
-    match result.status.as_str() {
-        "ok" => println!(
-            " {}✓ {} run complete: {} step(s) · {} patch(es) · {} verification(s) · cost {} · {} ms{}",
-            style.green,
-            mode.label(),
-            result.steps,
-            result.patches,
-            result.verifications,
-            cost_label(
-                result.cost_state,
-                result.measured_cost_micros,
-                result.unknown_cost_calls,
-                result.model_calls.unwrap_or(0),
-            ),
-            result.duration_ms,
-            style.reset
-        ),
-        other => eprintln!(
-            " {}✗ {} run {other}: {}{}",
-            style.red,
-            mode.label(),
-            result.error.as_deref().unwrap_or("unknown error"),
-            style.reset
-        ),
+/// Render the human run summary, bounded by default
+/// (ADR-635): a summary whose exact printed text (stdout
+/// plus the stderr error line) fits RUNS_LIST_MAX_BYTES, or
+/// an explicit full summary, renders byte-identical to the
+/// unbounded summary. A larger one sheds its largest detail
+/// first in chunks, re-ranking after each chunk exactly as
+/// the ADR-631 document bound does, so no single field is
+/// emptied while another keeps kilobytes: the files list
+/// keeps its newest entries (oldest omitted) and the error
+/// keeps its prefix. The answer is never shed (ADR-633: no
+/// later read retrieves it exactly, so a chat answer larger
+/// than the budget stays over rather than truncating the
+/// deliverable), and neither are the header, the identity,
+/// or the structured ending: a bounded summary states the
+/// run id, stop_reason, resumable, and next_action with its
+/// detail, counts every omission, and names the exact
+/// retrieval for the shed error/files. A result with no run
+/// id (a pre-start refusal) has no exact later retrieval
+/// for its error, so nothing is shed from it either.
+fn render_run_summary_human(
+    result: &AgentRunResult,
+    mode: ExecutionMode,
+    style: &Style,
+    full: bool,
+) -> (String, Option<String>) {
+    let error_text = result.error.as_deref().unwrap_or("unknown error");
+    // (error prefix bytes kept, first files index kept,
+    // state the omission) -> (stdout, stderr line).
+    let render = |error_keep: usize,
+                  files_from: usize,
+                  bounded: bool|
+     -> (String, Option<String>) {
+        let mut stdout = String::from("\n");
+        let mut stderr = None;
+        match result.status.as_str() {
+            "ok" => stdout.push_str(&format!(
+                " {}✓ {} run complete: {} step(s) · {} patch(es) · {} verification(s) · cost {} · {} ms{}\n",
+                style.green,
+                mode.label(),
+                result.steps,
+                result.patches,
+                result.verifications,
+                cost_label(
+                    result.cost_state,
+                    result.measured_cost_micros,
+                    result.unknown_cost_calls,
+                    result.model_calls.unwrap_or(0),
+                ),
+                result.duration_ms,
+                style.reset
+            )),
+            other => {
+                stderr = Some(format!(
+                    " {}✗ {} run {other}: {}{}",
+                    style.red,
+                    mode.label(),
+                    &error_text[..error_keep],
+                    style.reset
+                ));
+            }
+        }
+        if result.auto_resume_attempts > 0 {
+            stdout.push_str(&format!(
+                " {}auto-resumed {} time(s) after retryable failure(s){}\n",
+                style.dim, result.auto_resume_attempts, style.reset
+            ));
+        }
+        if let Some(answer) = &result.answer {
+            stdout.push_str(answer);
+            stdout.push('\n');
+        }
+        if files_from < result.files_touched.len() {
+            stdout.push_str(&format!(
+                " {}files:{} {}\n",
+                style.dim,
+                style.reset,
+                result.files_touched[files_from..].join(", ")
+            ));
+        }
+        if bounded {
+            let mut parts: Vec<String> = Vec::new();
+            if files_from > 0 {
+                parts.push(format!("{files_from} file(s) omitted"));
+            }
+            let error_omitted = error_text.len() - error_keep;
+            if error_omitted > 0 {
+                parts.push(format!("{error_omitted} error byte(s) omitted"));
+            }
+            stdout.push_str(&format!(
+                "  [... {} to fit {RUNS_LIST_MAX_BYTES} bytes; exact error/files: `vibe-assembly-agent status {} --json --full` ...]\n",
+                parts.join(", "),
+                result.run_id
+            ));
+            stdout.push_str(&format!(
+                "  run {} · stop reason: {}{} · resumable: {} · next action: {} — {}\n",
+                result.run_id,
+                result.stop_reason,
+                match result.budget_kind {
+                    Some(kind) => format!(" ({kind})"),
+                    None => String::new(),
+                },
+                if result.resumable { "yes" } else { "no" },
+                result.next_action,
+                result.next_action_detail
+            ));
+        }
+        stdout.push('\n');
+        (stdout, stderr)
+    };
+    let printed_len = |(stdout, stderr): &(String, Option<String>)| -> usize {
+        stdout.len() + stderr.as_ref().map_or(0, |line| line.len() + 1)
+    };
+    let exact = render(error_text.len(), 0, false);
+    if full || result.run_id.is_empty() || printed_len(&exact) <= RUNS_LIST_MAX_BYTES {
+        return exact;
     }
-    if result.auto_resume_attempts > 0 {
-        println!(
-            " {}auto-resumed {} time(s) after retryable failure(s){}",
-            style.dim, result.auto_resume_attempts, style.reset
-        );
+    let mut error_keep = error_text.len();
+    let mut files_from = 0usize;
+    loop {
+        let current = render(error_keep, files_from, true);
+        let total = printed_len(&current);
+        if total <= RUNS_LIST_MAX_BYTES {
+            return current;
+        }
+        let needed = total - RUNS_LIST_MAX_BYTES;
+        // Only a stated error on a non-ok result is printed,
+        // so only that error is sheddable detail.
+        let error_size = if result.status == "ok" || result.error.is_none() {
+            0
+        } else {
+            error_keep
+        };
+        let files_size: usize = result.files_touched[files_from..]
+            .iter()
+            .map(|file| file.len() + 2)
+            .sum();
+        if error_size == 0 && files_from >= result.files_touched.len() {
+            // Nothing sheddable left (the answer and the
+            // structured ending stay whole): state the
+            // omission and stay over.
+            return current;
+        }
+        // Shed a chunk of the largest detail, then
+        // re-rank, as in bounded_document (ADR-631).
+        let chunk = needed.min((error_size.max(files_size) / 4).max(1024));
+        if files_size >= error_size && files_from < result.files_touched.len() {
+            let mut shed = 0usize;
+            while files_from < result.files_touched.len() && shed < chunk {
+                shed += result.files_touched[files_from].len() + 2;
+                files_from += 1;
+            }
+        } else if error_size > 0 {
+            let mut cut = error_keep.saturating_sub(chunk.max(1));
+            while cut > 0 && !error_text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut == error_keep {
+                cut = error_text[..error_keep]
+                    .char_indices()
+                    .next_back()
+                    .map(|(index, _)| index)
+                    .unwrap_or(0);
+            }
+            error_keep = cut;
+        } else {
+            // Files remain but measured smaller than a
+            // zero error cannot happen; shed one file to
+            // guarantee progress.
+            files_from += 1;
+        }
     }
-    if let Some(answer) = &result.answer {
-        println!("{answer}");
-    }
-    if !result.files_touched.is_empty() {
-        println!(
-            " {}files:{} {}",
-            style.dim,
-            style.reset,
-            result.files_touched.join(", ")
-        );
-    }
-    println!();
 }
 
 /// The human story for `agent runs show <run-id>` (ADR-040): the
@@ -2109,8 +2241,11 @@ pub enum AgentCommand {
         /// with any omission counted in document_omitted (ADR-633)
         #[arg(long)]
         json: bool,
-        /// With --json: print the exact result document unbounded
-        /// (refuses without --json or beside --dry-run)
+        /// Print the exact result unbounded: the JSON
+        /// document with --json, the human summary without
+        /// (default bounds either to 8192 bytes with any
+        /// omission counted; ADR-633/635; refuses beside
+        /// --dry-run)
         #[arg(long)]
         full: bool,
     },
@@ -2379,8 +2514,10 @@ pub enum AgentCommand {
         /// with any omission counted in document_omitted (ADR-633)
         #[arg(long)]
         json: bool,
-        /// With --json: print the exact result document unbounded
-        /// (refuses without --json)
+        /// Print the exact result unbounded: the JSON
+        /// document with --json, the human summary without
+        /// (default bounds either to 8192 bytes with any
+        /// omission counted; ADR-633/635)
         #[arg(long)]
         full: bool,
     },
@@ -3576,15 +3713,10 @@ pub fn run_agent(
             json,
             full,
         } => {
-            // ADR-633: --full binds the JSON result document;
-            // beside the human summary or a preview it would
-            // drop silently, so it refuses naming --json.
-            if *full && !*json {
-                return agent_refuse_arguments(
-                    "`--full` binds the JSON result document and would be ignored beside the human summary; add --json for the exact document or drop --full",
-                    false,
-                );
-            }
+            // ADR-635: --full is the exact result on either
+            // surface (JSON document with --json, human
+            // summary without); beside a preview it would
+            // drop silently, so it refuses there.
             if *full && *dry_run {
                 return agent_refuse_arguments(
                     "`--full` would be ignored beside `--dry-run` (a preview returns no run result to bound); drop --full or drop --dry-run",
@@ -4487,13 +4619,9 @@ pub fn run_agent(
             json,
             full,
         } => {
-            // ADR-633: --full binds the JSON result document.
-            if *full && !*json {
-                return agent_refuse_arguments(
-                    "`--full` binds the JSON result document and would be ignored beside the human summary; add --json for the exact document or drop --full",
-                    false,
-                );
-            }
+            // ADR-635: --full is the exact result on either
+            // surface (JSON document with --json, human
+            // summary without).
             let mode = match load_record(root, run_id) {
                 Ok(r) => match r.mode.parse::<ExecutionMode>() {
                     Ok(m) => m,
@@ -6961,6 +7089,120 @@ mod tests {
         assert_eq!(
             render_savings_human(&small, false, retrieval),
             render_savings_human(&small, true, retrieval)
+        );
+    }
+
+    #[test]
+    fn human_run_summary_bounded_keeps_newest_files_and_counts_omitted() {
+        // ADR-635: the human run summary printed the whole
+        // error and files list unbounded (fixture at the
+        // ADR-631 scale, measured on the shipped code:
+        // 2,400-byte error beside 200 files = 10,831 printed
+        // bytes, against human status 7,598 on the same
+        // scale). The default now renders inside 8192
+        // printed bytes keeping the newest files, counting
+        // the omission and naming the exact retrieval, with
+        // identity/stop_reason/resumable/next_action stated;
+        // a small summary and an explicit full summary render
+        // byte-identical to the unbounded summary.
+        let mut result = scripted_result("error", Some(&"e".repeat(2400)), None);
+        result.files_touched = (0..200)
+            .map(|i| format!("crates/va-harness/src/module_{i:03}_file.rs"))
+            .collect();
+        result.stop_reason = va_harness::engine::StopReason::VerificationFailed;
+        result.resumable = true;
+        result.next_action = va_harness::engine::NextAction::FixTaskThenResume;
+        result.next_action_detail =
+            "fix the failing gate, then run `vibe-assembly-agent resume run-test`".to_string();
+        let style = Style::plain();
+        let printed = |(stdout, stderr): &(String, Option<String>)| {
+            stdout.len() + stderr.as_ref().map_or(0, |line| line.len() + 1)
+        };
+        let bounded = render_run_summary_human(&result, ExecutionMode::Code, &style, false);
+        assert!(
+            printed(&bounded) <= RUNS_LIST_MAX_BYTES,
+            "bounded human summary {} bytes over budget",
+            printed(&bounded)
+        );
+        assert!(
+            bounded.0.contains("module_199"),
+            "newest kept: {}",
+            bounded.0
+        );
+        assert!(
+            !bounded.0.contains("module_000"),
+            "oldest shed: {}",
+            bounded.0
+        );
+        let kept = bounded.0.matches("module_").count();
+        assert!(kept > 0 && kept < 200, "{}", bounded.0);
+        assert!(
+            bounded
+                .0
+                .contains(&format!("{} file(s) omitted", 200 - kept)),
+            "{}",
+            bounded.0
+        );
+        assert!(
+            bounded
+                .0
+                .contains("vibe-assembly-agent status run-test --json --full"),
+            "{}",
+            bounded.0
+        );
+        assert!(
+            bounded.0.contains(
+                "run run-test · stop reason: verification_failed · resumable: yes · next action: fix_task_then_resume"
+            ),
+            "{}",
+            bounded.0
+        );
+        // The error prefix survives whole at this scale:
+        // the files list is the largest detail and sheds
+        // first.
+        assert!(bounded
+            .1
+            .as_deref()
+            .unwrap_or_default()
+            .contains(&"e".repeat(2400)));
+        // Full is exact and a small summary is untouched.
+        let full = render_run_summary_human(&result, ExecutionMode::Code, &style, true);
+        assert!(printed(&full) > RUNS_LIST_MAX_BYTES);
+        assert_eq!(full.0.matches("module_").count(), 200);
+        assert!(!full.0.contains("omitted"), "{}", full.0);
+        let mut small = result.clone();
+        small.error = Some("boom".to_string());
+        small.files_touched.truncate(2);
+        assert_eq!(
+            render_run_summary_human(&small, ExecutionMode::Code, &style, false),
+            render_run_summary_human(&small, ExecutionMode::Code, &style, true)
+        );
+    }
+
+    #[test]
+    fn human_run_summary_never_sheds_answer_or_unretrievable_error() {
+        // ADR-635: the answer has no exact later retrieval
+        // (ADR-633), so a chat answer larger than the budget
+        // stays whole and over, with only the retrievable
+        // files shed and counted; a pre-start refusal (no
+        // run id) likewise keeps its whole error, since no
+        // status read can retrieve it.
+        let style = Style::plain();
+        let mut result = scripted_result("ok", None, None);
+        result.answer = Some("a".repeat(12_000));
+        result.files_touched = (0..200)
+            .map(|i| format!("crates/va-harness/src/module_{i:03}_file.rs"))
+            .collect();
+        let bounded = render_run_summary_human(&result, ExecutionMode::Chat, &style, false);
+        assert!(bounded.0.contains(&"a".repeat(12_000)), "answer whole");
+        assert_eq!(bounded.0.matches("module_").count(), 0, "{}", bounded.0);
+        assert!(bounded.0.contains("200 file(s) omitted"), "{}", bounded.0);
+        assert!(bounded.0.len() > RUNS_LIST_MAX_BYTES, "stays over, stated");
+        let mut refused = scripted_result("refused", Some(&"x".repeat(12_000)), None);
+        refused.run_id = String::new();
+        assert_eq!(
+            render_run_summary_human(&refused, ExecutionMode::Code, &style, false),
+            render_run_summary_human(&refused, ExecutionMode::Code, &style, true)
         );
     }
 
