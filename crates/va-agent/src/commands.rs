@@ -40,10 +40,10 @@ use va_harness::agent_run::{
     should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    boss_backfill, bounded_event_tail, bounded_run_document, derive_run_next_action,
-    floored_run_state, load_record, now_ms, queue_steer, read_events, read_run_lock,
-    request_cancel, run_diff, savings_meter, scan_run_records, state_bounded_events, steer_status,
-    summarize_run, CancelOutcome, RunRecord, RunSummary, SteerKind,
+    boss_backfill, bounded_event_tail, bounded_run_document, bounded_runs_list,
+    derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer, read_events,
+    read_run_lock, request_cancel, run_diff, savings_meter, scan_run_records, state_bounded_events,
+    steer_status, summarize_run, CancelOutcome, RunRecord, RunSummary, SteerKind,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
@@ -1086,6 +1086,145 @@ fn cap_one_page_receipt(lines: Vec<String>) -> String {
     kept.join("\n")
 }
 
+/// Human runs-list budget (ADR-632): the same 8192 bytes
+/// the JSON list states, counted on the exact printed
+/// text including its blank lines.
+pub const RUNS_LIST_MAX_BYTES: usize = 8192;
+
+/// Render the human runs list, bounded by default
+/// (ADR-632): a list whose exact printed text fits
+/// RUNS_LIST_MAX_BYTES (or an explicit full list) renders
+/// byte-identical to the unbounded list. A larger one
+/// sheds oldest run rows first by created_at_ms (rows are
+/// id-sorted, so array order is not age; the newest row
+/// always survives while any row does), then unreadable
+/// lines from the tail, counting every omission in one
+/// line that names the exact full retrieval. The
+/// registry/lock/next-action lines always survive.
+fn render_runs_list_human(
+    rows: &[serde_json::Value],
+    unreadable: &[va_harness::agent_runs::UnreadableRunRecord],
+    registry_error: Option<&str>,
+    locked_by: Option<&str>,
+    next: (&str, &str),
+    full: bool,
+    full_retrieval: &str,
+) -> String {
+    // (kind, created_at_ms, line): kind 0 = run row,
+    // 1 = unreadable, 2 = fixed.
+    let mut lines: Vec<(u8, u64, String)> = Vec::new();
+    for row in rows {
+        lines.push((
+            0,
+            row["created_at_ms"].as_u64().unwrap_or(0),
+            format!(
+                " {} {:<22} {:<11} {} step(s) · cost {}",
+                row["run_id"].as_str().unwrap_or("?"),
+                row["mode"].as_str().unwrap_or("?"),
+                row["status"].as_str().unwrap_or("?"),
+                row["steps"].as_u64().unwrap_or(0),
+                row["cost_label"].as_str().unwrap_or("unknown")
+            ),
+        ));
+    }
+    for record in unreadable {
+        lines.push((
+            1,
+            0,
+            format!(
+                " ⚠ run {} could not be read ({}): {}",
+                record.run_id, record.code, record.message
+            ),
+        ));
+    }
+    if let Some(error) = registry_error {
+        lines.push((2, 0, format!(" ⚠ run registry could not be read: {error}")));
+    }
+    if let Some(holder) = locked_by {
+        lines.push((2, 0, format!("  workspace locked by run {holder}")));
+    }
+    lines.push((2, 0, format!("   next action: {} — {}", next.0, next.1)));
+    let render = |lines: &[(u8, u64, String)], omission: Option<&str>| -> String {
+        let mut text = String::from("\n");
+        let mut stated = false;
+        for (kind, _, line) in lines {
+            if *kind == 2 && !stated {
+                if let Some(note) = omission {
+                    text.push_str(note);
+                    text.push('\n');
+                }
+                stated = true;
+            }
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push('\n');
+        text
+    };
+    if full || render(&lines, None).len() <= RUNS_LIST_MAX_BYTES {
+        return render(&lines, None);
+    }
+    // Shed in one pass over the oldest-first order,
+    // tracking the exact printed length, so a registry at
+    // the scan cap never renders per shed row.
+    let note_for = |omitted_runs: usize, omitted_unreadable: usize| -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if omitted_runs > 0 {
+            parts.push(format!("{omitted_runs} older run(s) omitted"));
+        }
+        if omitted_unreadable > 0 {
+            parts.push(format!("{omitted_unreadable} unreadable record(s) omitted"));
+        }
+        format!(
+            "  [... {} to fit {RUNS_LIST_MAX_BYTES} bytes; full list: `{full_retrieval}` ...]",
+            parts.join(", ")
+        )
+    };
+    let mut current_len = render(&lines, None).len();
+    let mut shed_order: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, _, _))| *kind == 0)
+        .map(|(index, _)| index)
+        .collect();
+    shed_order.sort_by_key(|&index| lines[index].1);
+    // The newest row survives while any row does.
+    shed_order.pop();
+    shed_order.extend(
+        lines
+            .iter()
+            .enumerate()
+            .filter(|(_, (kind, _, _))| *kind == 1)
+            .map(|(index, _)| index)
+            .rev(),
+    );
+    let mut omitted_runs = 0usize;
+    let mut omitted_unreadable = 0usize;
+    let mut shed: Vec<bool> = vec![false; lines.len()];
+    for index in shed_order {
+        if current_len + note_for(omitted_runs, omitted_unreadable).len() < RUNS_LIST_MAX_BYTES {
+            break;
+        }
+        shed[index] = true;
+        current_len -= lines[index].2.len() + 1;
+        if lines[index].0 == 0 {
+            omitted_runs += 1;
+        } else {
+            omitted_unreadable += 1;
+        }
+    }
+    let kept: Vec<(u8, u64, String)> = lines
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !shed[*index])
+        .map(|(_, line)| line)
+        .collect();
+    // Nothing sheddable left still renders with the
+    // omission stated, staying over rather than dropping
+    // the newest run or the next move.
+    render(&kept, Some(&note_for(omitted_runs, omitted_unreadable)))
+}
+
 /// Drive one resume plus up to `max_auto_resumes` automatic retries
 /// (ADR-038). `result` is the first (in-process) resume; `retry`
 /// performs one further attempt — in the real handler it spawns a
@@ -2012,7 +2151,9 @@ pub enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List known runs (id, status, steps, cost)
+    /// List known runs (id, status, steps, cost; bounded by
+    /// default to 8192 bytes keeping the newest runs, any
+    /// omission counted; ADR-632)
     Runs {
         /// Subcommand: `summary <run-id>` shows one run's compact digest
         #[command(subcommand)]
@@ -2027,6 +2168,13 @@ pub enum AgentCommand {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Emit the exact runs list unbounded (default bounds
+        /// it to 8192 bytes keeping the newest runs, any
+        /// omission counted in document_omitted / the human
+        /// omission line; ADR-632; list only, refuses beside
+        /// a subcommand)
+        #[arg(long)]
+        full: bool,
     },
     /// Show one run's state, current step, cost, elapsed, and models used
     /// (--json bounded by default to 8192 pretty-printed
@@ -3585,7 +3733,24 @@ pub fn run_agent(
             action,
             failure_category,
             json,
+            full,
         } => {
+            // ADR-632: --full binds only the runs list;
+            // beside a subcommand it would drop silently
+            // (summary carries its own --full), so it
+            // refuses naming the choice.
+            if *full && action.is_some() {
+                let sub_json = match action {
+                    Some(RunsCommand::Summary { json, .. })
+                    | Some(RunsCommand::Diff { json, .. })
+                    | Some(RunsCommand::Savings { json, .. }) => *json,
+                    _ => false,
+                };
+                return agent_refuse_arguments(
+                    "`--full` binds the runs list only and would be ignored beside `runs summary|show|diff|savings`; drop --full or drop the subcommand (`runs summary <run-id> --json --full` is the exact summary document)",
+                    *json || sub_json,
+                );
+            }
             // ADR-343: the list filter binds only to the list;
             // beside summary/show/diff/savings it used to drop
             // silently, and an outer --json beside the prose
@@ -3846,6 +4011,22 @@ pub fn run_agent(
                 if let Some(error) = &scan.registry_error {
                     doc["registry_error"] = serde_json::json!(error);
                 }
+                // ADR-632: the default JSON list is
+                // bounded keeping the newest runs (the
+                // embedded savings entries shed first),
+                // omission counted; --full exact.
+                let doc = if *full {
+                    doc
+                } else {
+                    let retrieval = match category_filter {
+                        Some(category) => format!(
+                            "vibe-assembly-agent runs --failure-category {category} --json --full returns the exact runs list"
+                        ),
+                        None => "vibe-assembly-agent runs --json --full returns the exact runs list"
+                            .to_string(),
+                    };
+                    bounded_runs_list(doc, &retrieval)
+                };
                 println!("{doc}");
             } else if rows.is_empty() && unreadable.is_empty() && scan.registry_error.is_none() {
                 match category_filter {
@@ -3859,31 +4040,27 @@ pub fn run_agent(
                 }
                 println!("   next action: {list_next_action} — {list_next_detail}");
             } else {
-                println!();
-                for row in &rows {
-                    println!(
-                        " {} {:<22} {:<11} {} step(s) · cost {}",
-                        row["run_id"].as_str().unwrap_or("?"),
-                        row["mode"].as_str().unwrap_or("?"),
-                        row["status"].as_str().unwrap_or("?"),
-                        row["steps"].as_u64().unwrap_or(0),
-                        row["cost_label"].as_str().unwrap_or("unknown")
-                    );
-                }
-                for record in unreadable {
-                    println!(
-                        " ⚠ run {} could not be read ({}): {}",
-                        record.run_id, record.code, record.message
-                    );
-                }
-                if let Some(error) = &scan.registry_error {
-                    println!(" ⚠ run registry could not be read: {error}");
-                }
-                if let Some(holder) = &locked_by {
-                    println!("  workspace locked by run {holder}");
-                }
-                println!("   next action: {list_next_action} — {list_next_detail}");
-                println!();
+                // ADR-632: the human list is bounded the
+                // same way, omission counted in one line;
+                // --full renders it exactly.
+                let retrieval = match category_filter {
+                    Some(category) => {
+                        format!("vibe-assembly-agent runs --failure-category {category} --full")
+                    }
+                    None => "vibe-assembly-agent runs --full".to_string(),
+                };
+                print!(
+                    "{}",
+                    render_runs_list_human(
+                        &rows,
+                        unreadable,
+                        scan.registry_error.as_deref(),
+                        locked_by.as_deref(),
+                        (list_next_action, &list_next_detail),
+                        *full,
+                        &retrieval,
+                    )
+                );
             }
             ExitCode::SUCCESS
         }
@@ -6460,6 +6637,90 @@ mod tests {
     }
 
     #[test]
+    fn human_runs_list_bounded_keeps_newest_and_counts_omitted() {
+        // ADR-632: the human runs list grew with the
+        // registry unbounded (seeded fixture on the shipped
+        // binary: 201 runs, 20,058 bytes). The default
+        // renders inside 8192 bytes keeping the newest rows
+        // by created_at_ms (id order reverses age here),
+        // omission counted with the full retrieval named;
+        // a small list and an explicit full list render
+        // byte-identical to the unbounded list.
+        let rows: Vec<serde_json::Value> = (0..200u64)
+            .map(|i| {
+                serde_json::json!({
+                    "run_id": format!("run-list-{:03}", 199 - i),
+                    "mode": "code",
+                    "status": "ok",
+                    "steps": 1,
+                    "cost_label": "0 µ$ (measured: no wire calls)",
+                    "created_at_ms": 1_700_000_000_000u64 + i * 1000,
+                })
+            })
+            .collect();
+        let bounded = render_runs_list_human(
+            &rows,
+            &[],
+            None,
+            None,
+            ("inspect_run", "inspect a run"),
+            false,
+            "vibe-assembly-agent runs --full",
+        );
+        assert!(
+            bounded.len() <= RUNS_LIST_MAX_BYTES,
+            "bounded human list {} bytes over budget",
+            bounded.len()
+        );
+        assert!(bounded.contains("run-list-000"), "newest kept: {bounded}");
+        assert!(!bounded.contains("run-list-199"), "oldest shed: {bounded}");
+        let kept = bounded.matches("step(s)").count();
+        assert!(kept > 0 && kept < 200, "{bounded}");
+        assert!(
+            bounded.contains(&format!("{} older run(s) omitted", 200 - kept)),
+            "{bounded}"
+        );
+        assert!(
+            bounded.contains("vibe-assembly-agent runs --full"),
+            "{bounded}"
+        );
+        assert!(bounded.contains("next action: inspect_run"), "{bounded}");
+        // Full is exact and a small list is untouched.
+        let full = render_runs_list_human(
+            &rows,
+            &[],
+            None,
+            None,
+            ("inspect_run", "inspect a run"),
+            true,
+            "vibe-assembly-agent runs --full",
+        );
+        assert_eq!(full.matches("step(s)").count(), 200);
+        assert!(!full.contains("omitted"), "{full}");
+        let small = render_runs_list_human(
+            &rows[..2],
+            &[],
+            None,
+            None,
+            ("inspect_run", "inspect a run"),
+            false,
+            "vibe-assembly-agent runs --full",
+        );
+        assert_eq!(
+            small,
+            render_runs_list_human(
+                &rows[..2],
+                &[],
+                None,
+                None,
+                ("inspect_run", "inspect a run"),
+                true,
+                "vibe-assembly-agent runs --full",
+            )
+        );
+    }
+
+    #[test]
     fn runs_show_story_contains_status_steps_and_error() {
         let root = temp_root("show-failed");
         let mut record = RunRecord::new("run-show", "fix the thing", "code");
@@ -6704,6 +6965,7 @@ mod tests {
                 }),
                 failure_category: None,
                 json: false,
+                full: false,
             },
             &Style::plain(),
         );
@@ -6718,6 +6980,7 @@ mod tests {
                 }),
                 failure_category: None,
                 json: false,
+                full: false,
             },
             &Style::plain(),
         );

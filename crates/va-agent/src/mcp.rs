@@ -108,10 +108,10 @@ use va_harness::agent_run::{
     preview_agent_run, resume_agent_run, run_agent_task_with_sink, AgentRunRequest, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    boss_backfill, bounded_event_tail, bounded_run_document, derive_run_next_action,
-    floored_run_state, load_record, now_ms, queue_steer, read_events, read_run_lock,
-    request_cancel, run_diff, state_bounded_events, steer_status, summarize_run, CancelOutcome,
-    SteerKind,
+    boss_backfill, bounded_event_tail, bounded_run_document, bounded_runs_list,
+    derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer, read_events,
+    read_run_lock, request_cancel, run_diff, state_bounded_events, steer_status, summarize_run,
+    CancelOutcome, SteerKind,
 };
 use va_harness::chat_store::{
     append_message, conversation_path, create_conversation, list_conversations, load_conversation,
@@ -656,7 +656,7 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_agent_runs",
-            "description": "Inspect, steer, cancel, or resume agent runs by id. list: every known run (plus locked_by: the run holding the workspace run lock, if any; a listed record the loader refuses and a stated record file that cannot bind where it sits (one folder down, a case-variant or backup suffix, an unaddressable id) are stated in unreadable_runs with their error code, never dropped, and a registry directory that cannot be listed is stated in registry_error, so an empty runs array beside either is a corrupt registry, not a fresh one); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, steer_queued/steer_pending/steer_error, plus the same stop_reason/resumable/next_action/next_action_detail fields; bounded by default to 8192 pretty-printed bytes with any omission counted in document_omitted and the exact retrieval named in document_full, full:true returns the exact document unbounded. logs: the run's event log, bounded by default to the newest events fitting 8192 pretty-printed bytes with events_total/events_shown/events_dropped stated when older events are omitted; an explicit tail returns exactly that many events, unbounded. summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields), bounded by default to 8192 pretty-printed bytes with any omission counted in document_omitted and the exact retrieval named in document_full; full:true returns the exact digest unbounded; compact:true returns the Boss backfill bounded to 2048 bytes with dropped detail counted and the full receipt named (compact and full together refuse). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). steer: queue one follow_up or clarification message (message, optional message_id idempotency key) for a running run; it applies once at the next step boundary. cancel: stop a running run (or finalize a stale one as cancelled). Row/status/summary next_action values: resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete; the list-level next_action is run_task | list_runs | inspect_run. resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Inspect, steer, cancel, or resume agent runs by id. list: known runs, bounded by default to 8192 pretty-printed bytes keeping the newest runs with any omission counted in document_omitted and the exact retrieval named in document_full, full:true returns every known run unbounded (plus locked_by: the run holding the workspace run lock, if any; a listed record the loader refuses and a stated record file that cannot bind where it sits (one folder down, a case-variant or backup suffix, an unaddressable id) are stated in unreadable_runs with their error code (a bounded list counts any it omits in document_omitted, never silently), and a registry directory that cannot be listed is stated in registry_error, so an empty runs array beside either is a corrupt registry, not a fresh one); each row carries stop_reason, failure_category (deterministic taxonomy label, ADR-157; null when not failed), resumable, next_action and next_action_detail; pass failure_category to list only failed runs in that category. status: state, current step, cost so far, elapsed, models used, steer_queued/steer_pending/steer_error, plus the same stop_reason/resumable/next_action/next_action_detail fields; bounded by default to 8192 pretty-printed bytes with any omission counted in document_omitted and the exact retrieval named in document_full, full:true returns the exact document unbounded. logs: the run's event log, bounded by default to the newest events fitting 8192 pretty-printed bytes with events_total/events_shown/events_dropped stated when older events are omitted; an explicit tail returns exactly that many events, unbounded. summary: the run's compact digest (what happened, what failed, what is left open; same stop_reason/resumable/next_action fields), bounded by default to 8192 pretty-printed bytes with any omission counted in document_omitted and the exact retrieval named in document_full; full:true returns the exact digest unbounded; compact:true returns the Boss backfill bounded to 2048 bytes with dropped detail counted and the full receipt named (compact and full together refuse). diff: unified diff of what the run changed (first-touch before-images vs current workspace content, bounded, unavailable files named in notes). steer: queue one follow_up or clarification message (message, optional message_id idempotency key) for a running run; it applies once at the next step boundary. cancel: stop a running run (or finalize a stale one as cancelled). Row/status/summary next_action values: resume | resume_with_different_model | fix_task_then_resume | raise_budget_then_resume | inspect | none_complete; the list-level next_action is run_task | list_runs | inspect_run. resume: continue an interrupted, cancelled, or failed run from its last checkpoint (only when resumable is true; work already patched stays patched). After a transport_retry_budget_exhausted stop, first change the failing role's model or raise limits.transport_retry_budget_ms via vibe_assembly_agent_roles set, then resume. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -676,7 +676,7 @@ fn tool_catalog() -> Value {
                     "message": { "type": "string", "description": "For steer: bounded operator message, at most 4096 bytes" },
                     "message_id": { "type": "string", "description": "For steer: caller idempotency id; same id and message returns the original sequence" },
                     "compact": { "type": "boolean", "default": false, "description": "For summary: return the Boss backfill bounded to 2048 bytes with dropped detail counted and the full receipt named (default false; refuses beside full)" },
-                    "full": { "type": "boolean", "default": false, "description": "For status/summary: return the exact document unbounded (default false bounds it to 8192 pretty-printed bytes with any omission counted in document_omitted; refuses beside compact)" }
+                    "full": { "type": "boolean", "default": false, "description": "For list/status/summary: return the exact document unbounded (default false bounds it to 8192 pretty-printed bytes with any omission counted in document_omitted; refuses beside compact)" }
                 },
                 "required": ["action"]
             }
@@ -3880,7 +3880,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     ("message", &["steer"]),
                     ("message_id", &["steer"]),
                     ("compact", &["summary"]),
-                    ("full", &["status", "summary"]),
+                    ("full", &["list", "status", "summary"]),
                 ],
             )?;
             if action == "list" {
@@ -3962,7 +3962,19 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 if let Some(error) = &scan.registry_error {
                     doc["registry_error"] = json!(error);
                 }
-                return Ok(tool_text(&doc));
+                // ADR-632: the default list is bounded
+                // keeping the newest runs, omission
+                // counted; full:true is the caller's own
+                // budget decision and returns it exactly.
+                if args.get("full").and_then(|v| v.as_bool()) == Some(true) {
+                    return Ok(tool_text(&doc));
+                }
+                let retrieval = if category_filter.is_some() {
+                    "pass full:true with the same failure_category for the exact runs list"
+                } else {
+                    "pass full:true for the exact runs list"
+                };
+                return Ok(tool_text(&bounded_runs_list(doc, retrieval)));
             }
             let run_id = args
                 .get("run_id")
@@ -7797,6 +7809,67 @@ mod tests {
             json!({"action": "summary", "run_id": "run-doc-bounded", "compact": true, "full": true}),
         );
         assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_agent_runs_list_default_bounded_full_exact() {
+        // ADR-632: the runs list grew with the registry
+        // unbounded (seeded fixture on the shipped binary:
+        // 201 runs, MCP list 109,393 pretty-printed bytes).
+        // The default now fits 8192 bytes keeping the newest
+        // runs by created_at_ms (rows are id-sorted, so array
+        // order is not age), omission counted, exact
+        // retrieval named; full:true returns every row.
+        use va_harness::agent_runs::{save_record, RunRecord, RunStatus};
+        let root = mcp_temp_root("list-bounded");
+        for i in 0..60u64 {
+            // Id order reverses age order on purpose: the
+            // newest run sorts first by id.
+            let mut record =
+                RunRecord::new(format!("run-list-{:03}", 59 - i), "do a thing", "code");
+            record.status = RunStatus::Ok;
+            record.created_at_ms = 1_700_000_000_000 + i * 1000;
+            record.started_at_ms = record.created_at_ms;
+            record.finished_at_ms = Some(record.created_at_ms + 50);
+            record.last_heartbeat_ms = record.created_at_ms + 50;
+            save_record(&root, &record).unwrap();
+        }
+        let resp = call_tool(&root, "vibe_assembly_agent_runs", json!({"action": "list"}));
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let doc = tool_doc(&resp);
+        let bytes = serde_json::to_string_pretty(&doc).unwrap().len();
+        assert!(bytes <= 8192, "list default {bytes} bytes over budget");
+        let rows = doc["runs"].as_array().unwrap();
+        assert!(!rows.is_empty() && rows.len() < 60, "{doc}");
+        assert!(
+            rows.iter().any(|row| row["run_id"] == "run-list-000"),
+            "newest run kept: {doc}"
+        );
+        assert!(
+            !rows.iter().any(|row| row["run_id"] == "run-list-059"),
+            "oldest run shed: {doc}"
+        );
+        assert_eq!(doc["document_budget_bytes"], 8192, "{doc}");
+        assert!(doc["document_full_bytes"].as_u64().unwrap() > 8192, "{doc}");
+        assert!(
+            doc["document_full"].as_str().unwrap().contains("full:true"),
+            "{doc}"
+        );
+        assert_eq!(
+            doc["document_omitted"]["runs"]["dropped"].as_u64().unwrap() as usize,
+            60 - rows.len(),
+            "{doc}"
+        );
+        // full:true is exact: every row, no omission fields.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_agent_runs",
+            json!({"action": "list", "full": true}),
+        );
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["runs"].as_array().unwrap().len(), 60, "{doc}");
+        assert!(doc.get("document_omitted").is_none(), "{doc}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

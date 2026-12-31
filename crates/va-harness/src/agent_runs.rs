@@ -8527,6 +8527,187 @@ pub fn bounded_run_document(mut doc: serde_json::Value, full_retrieval: &str) ->
     doc
 }
 
+/// Shed oldest items from one list array until the shed
+/// covers `needed` pretty-printed bytes, keeping at least
+/// `keep_at_least` items; returns how many were dropped.
+/// Age is the item's own timestamp field (`created_at_ms`
+/// for run rows, `finished_at_ms` for savings entries),
+/// ties by run_id, because list rows are id-sorted and
+/// array order is not age: draining the array head would
+/// shed an arbitrary run, possibly the newest. With no
+/// age field (unreadable records) the tail sheds first,
+/// keeping the earliest ids. Kept items stay in their
+/// original order.
+fn shed_oldest_list_items(
+    items: &mut Vec<serde_json::Value>,
+    age_field: Option<&str>,
+    needed: usize,
+    keep_at_least: usize,
+    indent_per_line: usize,
+) -> usize {
+    let droppable = items.len().saturating_sub(keep_at_least);
+    if droppable == 0 || needed == 0 {
+        return 0;
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    match age_field {
+        Some(field) => {
+            // Precompute the sort keys once: a registry at
+            // the scan cap must not allocate per comparison.
+            let keys: Vec<(u64, String)> = items
+                .iter()
+                .map(|item| {
+                    (
+                        item.get(field).and_then(|v| v.as_u64()).unwrap_or(0),
+                        item.get("run_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    )
+                })
+                .collect();
+            order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+        }
+        None => order.reverse(),
+    }
+    let mut shed = 0usize;
+    let mut drop: Vec<usize> = Vec::new();
+    for index in order {
+        if drop.len() >= droppable || shed >= needed {
+            break;
+        }
+        // In-document size, not standalone: every pretty
+        // line carries the array's indent, and undercounting
+        // it sheds far past the budget in one pass.
+        let pretty = serde_json::to_string_pretty(&items[index]).unwrap_or_default();
+        shed += pretty.len() + indent_per_line * (pretty.matches('\n').count() + 1) + 2;
+        drop.push(index);
+    }
+    let dropped = drop.len();
+    let mut shed_mask = vec![false; items.len()];
+    for index in drop {
+        shed_mask[index] = true;
+    }
+    let mut index = 0usize;
+    items.retain(|_| {
+        let keep = !shed_mask[index];
+        index += 1;
+        keep
+    });
+    dropped
+}
+
+/// Bound one runs-list document to RUN_DOCUMENT_MAX_BYTES
+/// pretty-printed bytes (ADR-632). The list grows with the
+/// registry without bound, and the CLI list embeds the
+/// savings meter's per-run entries beside the rows, so a
+/// default list must not tax an outer agent's context with
+/// every run ever recorded. A list already inside the
+/// budget is returned unchanged, byte-identical. A larger
+/// one sheds, in order: the embedded savings entries
+/// (oldest finished first; the meter totals stay, the
+/// entries are per-run detail beside the rows), then run
+/// rows oldest created first (the newest run always
+/// survives while any row does), then unreadable records
+/// from the tail. Nothing is shed silently:
+/// `document_omitted` counts every shed item per field,
+/// `document_full_bytes` states the unbounded size, and
+/// `document_full` names the exact full retrieval, so a
+/// cold agent never reads a bounded list as the whole
+/// registry. The explicit full list is the caller's own
+/// budget decision and is honoured exactly by the caller.
+pub fn bounded_runs_list(mut doc: serde_json::Value, full_retrieval: &str) -> serde_json::Value {
+    let full_bytes = pretty_len(&doc);
+    if full_bytes <= RUN_DOCUMENT_MAX_BYTES {
+        return doc;
+    }
+    if doc.as_object().is_none() {
+        return doc;
+    }
+    let mut omitted: BTreeMap<String, usize> = BTreeMap::new();
+    if let Some(object) = doc.as_object_mut() {
+        object.insert(
+            "document_budget_bytes".to_string(),
+            serde_json::json!(RUN_DOCUMENT_MAX_BYTES),
+        );
+        object.insert(
+            "document_full_bytes".to_string(),
+            serde_json::json!(full_bytes),
+        );
+        object.insert(
+            "document_full".to_string(),
+            serde_json::json!(full_retrieval),
+        );
+    }
+    loop {
+        let stated: serde_json::Map<String, serde_json::Value> = omitted
+            .iter()
+            .map(|(field, dropped)| {
+                (
+                    field.clone(),
+                    serde_json::json!({"dropped": dropped, "unit": "items"}),
+                )
+            })
+            .collect();
+        if let Some(object) = doc.as_object_mut() {
+            object.insert(
+                "document_omitted".to_string(),
+                serde_json::Value::Object(stated),
+            );
+        }
+        let current = pretty_len(&doc);
+        if current <= RUN_DOCUMENT_MAX_BYTES {
+            break;
+        }
+        let needed = current - RUN_DOCUMENT_MAX_BYTES;
+        // Shed in priority order, one array per pass, then
+        // re-measure the exact document.
+        let mut dropped = 0usize;
+        if let Some(entries) = doc
+            .get_mut("savings_30d")
+            .and_then(|savings| savings.get_mut("entries"))
+            .and_then(|entries| entries.as_array_mut())
+        {
+            dropped = shed_oldest_list_items(entries, Some("finished_at_ms"), needed, 0, 6);
+            if dropped > 0 {
+                *omitted
+                    .entry("savings_30d.entries".to_string())
+                    .or_insert(0) += dropped;
+            }
+        }
+        if dropped == 0 {
+            if let Some(rows) = doc.get_mut("runs").and_then(|runs| runs.as_array_mut()) {
+                // Keep the newest row while any row remains:
+                // an empty bounded list beside a non-empty
+                // registry reads as no runs at all.
+                dropped = shed_oldest_list_items(rows, Some("created_at_ms"), needed, 1, 4);
+                if dropped > 0 {
+                    *omitted.entry("runs".to_string()).or_insert(0) += dropped;
+                }
+            }
+        }
+        if dropped == 0 {
+            if let Some(unreadable) = doc
+                .get_mut("unreadable_runs")
+                .and_then(|runs| runs.as_array_mut())
+            {
+                dropped = shed_oldest_list_items(unreadable, None, needed, 0, 4);
+                if dropped > 0 {
+                    *omitted.entry("unreadable_runs".to_string()).or_insert(0) += dropped;
+                }
+            }
+        }
+        if dropped == 0 {
+            // Nothing sheddable is left (a single row and
+            // the stated fields alone exceed the budget):
+            // state the omission and stay over rather than
+            // drop the newest run or the next move.
+            break;
+        }
+    }
+    doc
+}
+
 pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError> {
     let now = now_ms();
     let record = load_record(root, run_id)?;
@@ -20967,6 +21148,111 @@ mod tests {
         // A small document is whole and states nothing extra.
         let small = serde_json::json!({"run_id": "run-small", "status": "ok"});
         assert_eq!(bounded_run_document(small.clone(), "full"), small);
+    }
+
+    #[test]
+    fn bounded_runs_list_fits_budget_keeps_newest_and_counts_omitted() {
+        // ADR-632: the runs list grew with the registry
+        // unbounded (seeded fixture on the shipped binary:
+        // 201 runs, MCP list 109,393 pretty-printed bytes,
+        // CLI --json 201,201 compact bytes with the savings
+        // entries embedded). The bounded list fits 8192
+        // bytes, sheds savings entries before run rows and
+        // oldest rows before newer ones by created_at_ms
+        // (id order reverses age here on purpose), counts
+        // every omission, keeps the savings totals and the
+        // next move, and leaves a small list byte-identical.
+        let rows: Vec<serde_json::Value> = (0..200u64)
+            .map(|i| {
+                serde_json::json!({
+                    "run_id": format!("run-list-{:03}", 199 - i),
+                    "mode": "code",
+                    "status": "ok",
+                    "next_action": "none_complete",
+                    "next_action_detail": "run complete — no next action; inspect the diff or start the next task",
+                    "steps": 1,
+                    "created_at_ms": 1_700_000_000_000u64 + i * 1000,
+                    "resumes": 0,
+                })
+            })
+            .collect();
+        let entries: Vec<serde_json::Value> = (0..200u64)
+            .map(|i| {
+                serde_json::json!({
+                    "run_id": format!("run-list-{:03}", 199 - i),
+                    "status": "ok",
+                    "finished_at_ms": 1_700_000_000_050u64 + i * 1000,
+                    "savings": {"boss_calls": 1, "coder_calls": 2, "saved_estimate_tokens": 42},
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "runs": rows,
+            "savings_30d": {
+                "period": "30d",
+                "entries": entries,
+                "excluded_unknown_usage": 0,
+                "totals": {"boss_calls": 200, "coder_calls": 400},
+                "baseline_method": "context-transfer proxy",
+                "kind": "estimate",
+            },
+            "locked_by": null,
+            "next_action": "inspect_run",
+            "next_action_detail": "inspect a run",
+        });
+        let full_bytes = serde_json::to_string_pretty(&doc).unwrap().len();
+        assert!(
+            full_bytes > RUN_DOCUMENT_MAX_BYTES * 10,
+            "fixture must dwarf the budget: {full_bytes}"
+        );
+        let bounded = bounded_runs_list(doc, "pass full:true for the exact runs list");
+        let rendered = serde_json::to_string_pretty(&bounded).unwrap();
+        assert!(
+            rendered.len() <= RUN_DOCUMENT_MAX_BYTES,
+            "bounded list {} bytes over budget",
+            rendered.len()
+        );
+        eprintln!(
+            "bounded runs list fixture: full {full_bytes} bytes, bounded {} bytes",
+            rendered.len()
+        );
+        let kept = bounded["runs"].as_array().unwrap();
+        assert!(!kept.is_empty() && kept.len() < 200, "{bounded}");
+        assert!(
+            kept.iter().any(|row| row["run_id"] == "run-list-000"),
+            "newest run kept: {bounded}"
+        );
+        assert!(
+            !kept.iter().any(|row| row["run_id"] == "run-list-199"),
+            "oldest run shed: {bounded}"
+        );
+        assert_eq!(bounded["next_action"], "inspect_run");
+        assert_eq!(bounded["savings_30d"]["totals"]["boss_calls"], 200);
+        assert_eq!(bounded["document_budget_bytes"], RUN_DOCUMENT_MAX_BYTES);
+        assert_eq!(bounded["document_full_bytes"], full_bytes);
+        assert_eq!(
+            bounded["document_full"],
+            "pass full:true for the exact runs list"
+        );
+        let omitted = bounded["document_omitted"].as_object().unwrap();
+        assert_eq!(
+            omitted["runs"]["dropped"].as_u64().unwrap() as usize,
+            200 - kept.len()
+        );
+        assert_eq!(omitted["runs"]["unit"], "items");
+        // Savings entries shed before run rows: none survive
+        // beside a list this far over budget.
+        assert_eq!(
+            omitted["savings_30d.entries"]["dropped"].as_u64().unwrap(),
+            200
+        );
+        assert!(bounded["savings_30d"]["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        // A small list is whole and states nothing extra.
+        let small = serde_json::json!({"runs": [{"run_id": "run-small", "created_at_ms": 1}]});
+        assert_eq!(bounded_runs_list(small.clone(), "full"), small);
     }
 
     #[test]
