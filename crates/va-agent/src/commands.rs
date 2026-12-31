@@ -40,10 +40,10 @@ use va_harness::agent_run::{
     should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    boss_backfill, bounded_event_tail, derive_run_next_action, floored_run_state, load_record,
-    now_ms, queue_steer, read_events, read_run_lock, request_cancel, run_diff, savings_meter,
-    scan_run_records, state_bounded_events, steer_status, summarize_run, CancelOutcome, RunRecord,
-    RunSummary, SteerKind,
+    boss_backfill, bounded_event_tail, bounded_run_document, derive_run_next_action,
+    floored_run_state, load_record, now_ms, queue_steer, read_events, read_run_lock,
+    request_cancel, run_diff, savings_meter, scan_run_records, state_bounded_events, steer_status,
+    summarize_run, CancelOutcome, RunRecord, RunSummary, SteerKind,
 };
 use va_harness::eval::{load_fixtures, render_human, run_eval, EvalOptions};
 use va_harness::receipt::cost_label;
@@ -1078,7 +1078,7 @@ fn cap_one_page_receipt(lines: Vec<String>) -> String {
     }
     let omitted = lines.len() - kept.len() - usize::from(next_action.is_some());
     kept.push(format!(
-        "  [... one-page receipt: {omitted} line(s) omitted to fit {RECEIPT_MAX_LINES} lines / {RECEIPT_MAX_BYTES} bytes; full record: `vibe-assembly-agent runs summary <run-id> --json` ...]"
+        "  [... one-page receipt: {omitted} line(s) omitted to fit {RECEIPT_MAX_LINES} lines / {RECEIPT_MAX_BYTES} bytes; full record: `vibe-assembly-agent runs summary <run-id> --json --full` ...]"
     ));
     if let Some(line) = next_action {
         kept.push(line);
@@ -1619,9 +1619,16 @@ pub enum RunsCommand {
         json: bool,
         /// Emit the Boss backfill instead: compact JSON
         /// bounded to 2048 bytes, dropped detail counted,
-        /// full receipt named (ADR-622)
+        /// full receipt named (ADR-622; refuses beside
+        /// --full)
         #[arg(long)]
         boss: bool,
+        /// Emit the exact summary document unbounded
+        /// (default --json bounds it to 8192
+        /// pretty-printed bytes with any omission counted
+        /// in document_omitted; ADR-631)
+        #[arg(long)]
+        full: bool,
     },
     /// Show one run as a one-page human receipt (at most 40
     /// lines / 4096 bytes, omissions counted, ADR-493):
@@ -2022,12 +2029,20 @@ pub enum AgentCommand {
         json: bool,
     },
     /// Show one run's state, current step, cost, elapsed, and models used
+    /// (--json bounded by default to 8192 pretty-printed
+    /// bytes with any omission counted; ADR-631)
     Status {
         /// Run id (run-...)
         run_id: String,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Emit the exact status document unbounded
+        /// (default --json bounds it to 8192
+        /// pretty-printed bytes with any omission counted
+        /// in document_omitted; ADR-631)
+        #[arg(long)]
+        full: bool,
     },
     /// Replay one run's event log (bounded by default to
     /// the newest events fitting 8192 pretty-printed
@@ -3656,8 +3671,25 @@ pub fn run_agent(
                 run_id,
                 json: summary_json,
                 boss,
+                full,
             }) = action
             {
+                // ADR-631: --boss and --full state opposite
+                // budgets, and --full binds only the JSON
+                // document; either beside the wrong surface
+                // refuses instead of dropping silently.
+                if *boss && *full {
+                    return agent_refuse_arguments(
+                        "`--boss` and `--full` state opposite budgets for `runs summary`; drop --boss for the exact digest or drop --full for the bounded Boss backfill",
+                        *summary_json || *json,
+                    );
+                }
+                if *full && !*summary_json && !*json {
+                    return agent_refuse_arguments(
+                        "`--full` binds the JSON summary document and would be ignored beside the human digest lines; add --json for the exact document or drop --full",
+                        false,
+                    );
+                }
                 return match summarize_run(root, run_id) {
                     Ok(summary) => {
                         if *boss {
@@ -3667,9 +3699,24 @@ pub fn run_agent(
                                     .unwrap_or_default()
                             );
                         } else if *summary_json || *json {
+                            // ADR-631: default JSON summary
+                            // bounded, omission counted;
+                            // --full exact and unbounded.
+                            let doc =
+                                serde_json::to_value(&summary).unwrap_or_default();
+                            let doc = if *full {
+                                doc
+                            } else {
+                                bounded_run_document(
+                                    doc,
+                                    &format!(
+                                        "vibe-assembly-agent runs summary {run_id} --json --full returns the exact summary document"
+                                    ),
+                                )
+                            };
                             println!(
                                 "{}",
-                                serde_json::to_string_pretty(&summary).unwrap_or_default()
+                                serde_json::to_string_pretty(&doc).unwrap_or_default()
                             );
                         } else {
                             for line in &summary.lines {
@@ -3840,7 +3887,16 @@ pub fn run_agent(
             }
             ExitCode::SUCCESS
         }
-        AgentCommand::Status { run_id, json } => {
+        AgentCommand::Status { run_id, json, full } => {
+            // ADR-631: --full binds only the JSON status
+            // document; beside the human status it would
+            // drop silently, so it refuses naming --json.
+            if *full && !*json {
+                return agent_refuse_arguments(
+                    "`--full` binds the JSON status document and would be ignored beside the human status; add --json for the exact document or drop --full",
+                    false,
+                );
+            }
             let record = match load_record(root, run_id) {
                 Ok(r) => r,
                 Err(e) => return agent_error_structured(&e, *json),
@@ -3912,6 +3968,18 @@ pub fn run_agent(
                 doc["resumable"] = serde_json::json!(resumable);
                 doc["next_action"] = serde_json::json!(next_action.as_str());
                 doc["next_action_detail"] = serde_json::json!(next_action_detail);
+                // ADR-631: default JSON status bounded,
+                // omission counted; --full exact.
+                let doc = if *full {
+                    doc
+                } else {
+                    bounded_run_document(
+                        doc,
+                        &format!(
+                            "vibe-assembly-agent status {run_id} --json --full returns the exact status document"
+                        ),
+                    )
+                };
                 println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
             } else {
                 let status = record.effective_status(now);
@@ -6376,7 +6444,10 @@ mod tests {
         assert!(page.lines().count() <= RECEIPT_MAX_LINES, "{page}");
         assert!(page.len() <= RECEIPT_MAX_BYTES, "{} bytes", page.len());
         assert!(page.contains("one-page receipt:"), "{page}");
-        assert!(page.contains("runs summary <run-id> --json"), "{page}");
+        assert!(
+            page.contains("runs summary <run-id> --json --full"),
+            "{page}"
+        );
         assert!(page.contains("next action: none_complete"), "{page}");
         assert!(
             page.contains("unknown (3 call(s) unpriced — not $0)"),

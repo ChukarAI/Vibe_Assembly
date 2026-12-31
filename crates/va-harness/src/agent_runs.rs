@@ -8241,7 +8241,7 @@ pub fn boss_backfill(summary: &RunSummary) -> serde_json::Value {
                 "record": format!(".ai/agent_runs/{}.json", summary.run_id),
                 "events": format!(".ai/agent_runs/{}.events.jsonl", summary.run_id),
                 "command": format!(
-                    "vibe-assembly-agent runs summary {} --json",
+                    "vibe-assembly-agent runs summary {} --json --full",
                     summary.run_id
                 ),
             },
@@ -8336,6 +8336,195 @@ pub fn state_bounded_events(doc: &mut serde_json::Value, tail: &BoundedEventTail
     doc["events_dropped"] = serde_json::json!(tail.dropped);
     doc["events_budget_bytes"] = serde_json::json!(EVENT_TAIL_MAX_BYTES);
     doc["events_full_log"] = serde_json::json!(full_log);
+}
+
+/// Run-document budget (ADR-631): the most a default status
+/// or summary document states, in pretty-printed bytes, the
+/// form both CLI and MCP emit. The record behind it is
+/// unbounded (task text, checkpoints, files touched, slice
+/// receipts), so one default read must not tax an outer
+/// agent's context with all of it. An explicit full read is
+/// the caller's own budget decision and is honoured exactly,
+/// unbounded and byte-identical to the pre-ADR-631 document.
+pub const RUN_DOCUMENT_MAX_BYTES: usize = 8192;
+
+/// Fields a bounded run document never sheds (ADR-631): run
+/// identity and the structured ending/next move an outer
+/// agent switches on. Everything else is sheddable detail,
+/// counted in `document_omitted` when shed.
+const RUN_DOCUMENT_PROTECTED: &[&str] = &[
+    "run_id",
+    "mode",
+    "status",
+    "effective_status",
+    "stop_reason",
+    "budget_kind",
+    "failure_category",
+    "resumable",
+    "next_action",
+    "error_kind",
+];
+
+fn pretty_len(value: &serde_json::Value) -> usize {
+    serde_json::to_string_pretty(value)
+        .map(|text| text.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Bound one status/summary document to
+/// RUN_DOCUMENT_MAX_BYTES pretty-printed bytes (ADR-631).
+/// A document already inside the budget is returned
+/// unchanged, byte-identical. A larger one sheds its
+/// largest detail fields first, deterministically (ties by
+/// field name): arrays keep their newest items, objects
+/// shed their largest entries, strings keep their prefix.
+/// Nothing is shed silently: `document_omitted` counts every
+/// shed item/entry/byte per field, `document_full_bytes`
+/// states the unbounded size, and `document_full` names the
+/// exact full retrieval, so a cold agent never reads a
+/// bounded document as the whole record or guesses how to
+/// get the rest. The protected identity/ending fields are
+/// never shed; if they alone exceeded the budget the
+/// document would state the omission and stay over, rather
+/// than drop the next move.
+pub fn bounded_run_document(mut doc: serde_json::Value, full_retrieval: &str) -> serde_json::Value {
+    let full_bytes = pretty_len(&doc);
+    if full_bytes <= RUN_DOCUMENT_MAX_BYTES {
+        return doc;
+    }
+    let Some(object) = doc.as_object_mut() else {
+        return doc;
+    };
+    // field -> (unit, dropped count), accumulated across sheds.
+    let mut omitted: BTreeMap<String, (&'static str, usize)> = BTreeMap::new();
+    object.insert(
+        "document_budget_bytes".to_string(),
+        serde_json::json!(RUN_DOCUMENT_MAX_BYTES),
+    );
+    object.insert(
+        "document_full_bytes".to_string(),
+        serde_json::json!(full_bytes),
+    );
+    object.insert(
+        "document_full".to_string(),
+        serde_json::json!(full_retrieval),
+    );
+    loop {
+        // State the omission inside the measured document,
+        // so the budget covers the accounting itself.
+        let stated: serde_json::Map<String, serde_json::Value> = omitted
+            .iter()
+            .map(|(field, (unit, dropped))| {
+                (
+                    field.clone(),
+                    serde_json::json!({"dropped": dropped, "unit": unit}),
+                )
+            })
+            .collect();
+        if let Some(object) = doc.as_object_mut() {
+            object.insert(
+                "document_omitted".to_string(),
+                serde_json::Value::Object(stated),
+            );
+        }
+        let current = pretty_len(&doc);
+        if current <= RUN_DOCUMENT_MAX_BYTES {
+            break;
+        }
+        let needed = current - RUN_DOCUMENT_MAX_BYTES;
+        // Largest sheddable field; deterministic tie-break
+        // by field name.
+        let mut candidate: Option<(usize, String)> = None;
+        if let Some(object) = doc.as_object() {
+            let mut fields: Vec<&String> = object.keys().collect();
+            fields.sort();
+            for field in fields {
+                if RUN_DOCUMENT_PROTECTED.contains(&field.as_str())
+                    || field.starts_with("document_")
+                {
+                    continue;
+                }
+                let sheddable = match &object[field] {
+                    serde_json::Value::Array(items) => !items.is_empty(),
+                    serde_json::Value::Object(entries) => !entries.is_empty(),
+                    serde_json::Value::String(text) => !text.is_empty(),
+                    _ => false,
+                };
+                if !sheddable {
+                    continue;
+                }
+                let size = pretty_len(&object[field]);
+                if candidate
+                    .as_ref()
+                    .map(|(best, _)| size > *best)
+                    .unwrap_or(true)
+                {
+                    candidate = Some((size, field.clone()));
+                }
+            }
+        }
+        let Some((field_size, field)) = candidate else {
+            break;
+        };
+        // Shed in chunks, re-ranking the largest field
+        // after each: shedding the whole excess from one
+        // field would empty files_touched/checkpoints
+        // while a long task string kept kilobytes, and
+        // the outer agent needs some of each. The final
+        // chunk sheds exactly the remaining excess.
+        let needed = needed.min((field_size / 4).max(1024));
+        let Some(object) = doc.as_object_mut() else {
+            break;
+        };
+        match object.get_mut(&field) {
+            Some(serde_json::Value::Array(items)) => {
+                // Drop oldest items until the shed covers
+                // the excess; newest state survives, as in
+                // the bounded event tail (ADR-630).
+                let mut shed = 0usize;
+                let mut drop = 0usize;
+                while drop < items.len() && shed < needed {
+                    shed += pretty_len(&items[drop]) + 4;
+                    drop += 1;
+                }
+                items.drain(..drop);
+                let entry = omitted.entry(field).or_insert(("items", 0));
+                entry.1 += drop;
+            }
+            Some(serde_json::Value::Object(entries)) => {
+                let mut ranked: Vec<(usize, String)> = entries
+                    .iter()
+                    .map(|(key, value)| (pretty_len(value) + key.len() + 4, key.clone()))
+                    .collect();
+                ranked.sort_by(|a, b| b.cmp(a));
+                let mut shed = 0usize;
+                let mut drop = 0usize;
+                for (size, key) in ranked {
+                    if shed >= needed {
+                        break;
+                    }
+                    entries.remove(&key);
+                    shed += size;
+                    drop += 1;
+                }
+                let entry = omitted.entry(field).or_insert(("entries", 0));
+                entry.1 += drop;
+            }
+            Some(serde_json::Value::String(text)) => {
+                let keep = text.len().saturating_sub(needed.max(1));
+                let mut cut = keep;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let dropped = text.len() - cut;
+                text.truncate(cut);
+                let entry = omitted.entry(field).or_insert(("bytes", 0));
+                entry.1 += dropped;
+            }
+            _ => break,
+        }
+    }
+    doc
 }
 
 pub fn summarize_run(root: &Path, run_id: &str) -> Result<RunSummary, AgentError> {
@@ -20604,7 +20793,7 @@ mod tests {
         );
         assert_eq!(
             doc["full_receipt"]["command"],
-            "vibe-assembly-agent runs summary run-backfill --json"
+            "vibe-assembly-agent runs summary run-backfill --json --full"
         );
         // Unknown cost stays unknown, never $0.
         assert_eq!(doc["cost_state"], "unknown");
@@ -20700,6 +20889,84 @@ mod tests {
         let mut doc = serde_json::json!({ "events": short.events });
         state_bounded_events(&mut doc, &short, "explicit tail");
         assert!(doc.get("events_dropped").is_none(), "{doc}");
+    }
+
+    #[test]
+    fn bounded_run_document_fits_budget_counts_omitted_and_keeps_identity() {
+        // ADR-631: default status/summary documents were
+        // unbounded (seeded fixture on the shipped binary:
+        // status 36,121 bytes, summary 15,982, driven by
+        // checkpoints, files_touched, task, and error). The
+        // bounded document fits 8192 pretty-printed bytes,
+        // sheds largest detail first keeping newest array
+        // items, counts every omission, names the exact
+        // full retrieval, and never sheds identity or the
+        // next move; a small document is byte-identical.
+        let doc = serde_json::json!({
+            "run_id": "run-bounded-doc",
+            "status": "error",
+            "stop_reason": "gate_failure",
+            "resumable": true,
+            "next_action": "inspect",
+            "task": "refactor the module ".repeat(240),
+            "error": "gate output detail ".repeat(120),
+            "files_touched": (0..200)
+                .map(|i| format!("crates/module-{i:03}/src/component_file_{i:03}.rs"))
+                .collect::<Vec<_>>(),
+            "checkpoints": (0..200)
+                .map(|i| serde_json::json!({"step": i + 1, "session_head": i + 1, "at_ms": 1700000000000u64 + i * 1000}))
+                .collect::<Vec<_>>(),
+        });
+        let full_bytes = serde_json::to_string_pretty(&doc).unwrap().len();
+        assert!(
+            full_bytes > RUN_DOCUMENT_MAX_BYTES * 3,
+            "fixture must dwarf the budget: {full_bytes}"
+        );
+        let bounded = bounded_run_document(doc.clone(), "pass full:true for the exact document");
+        let rendered = serde_json::to_string_pretty(&bounded).unwrap();
+        assert!(
+            rendered.len() <= RUN_DOCUMENT_MAX_BYTES,
+            "bounded document {} bytes over budget",
+            rendered.len()
+        );
+        eprintln!(
+            "bounded run document fixture: full {full_bytes} bytes, bounded {} bytes",
+            rendered.len()
+        );
+        assert_eq!(bounded["run_id"], "run-bounded-doc");
+        assert_eq!(bounded["next_action"], "inspect");
+        assert_eq!(bounded["document_budget_bytes"], RUN_DOCUMENT_MAX_BYTES);
+        assert_eq!(bounded["document_full_bytes"], full_bytes);
+        assert_eq!(
+            bounded["document_full"],
+            "pass full:true for the exact document"
+        );
+        let omitted = bounded["document_omitted"].as_object().unwrap();
+        assert!(!omitted.is_empty(), "{bounded}");
+        for (field, count) in omitted {
+            assert!(count["dropped"].as_u64().unwrap() > 0, "{field}: {count}");
+            assert!(
+                ["items", "entries", "bytes"].contains(&count["unit"].as_str().unwrap()),
+                "{field}: {count}"
+            );
+        }
+        // Array sheds keep the newest items and count the rest.
+        let files = bounded["files_touched"].as_array().unwrap();
+        if files.len() < 200 {
+            assert_eq!(
+                files.last().unwrap(),
+                "crates/module-199/src/component_file_199.rs",
+                "newest file kept"
+            );
+            assert_eq!(
+                omitted["files_touched"]["dropped"].as_u64().unwrap() as usize,
+                200 - files.len()
+            );
+            assert_eq!(omitted["files_touched"]["unit"], "items");
+        }
+        // A small document is whole and states nothing extra.
+        let small = serde_json::json!({"run_id": "run-small", "status": "ok"});
+        assert_eq!(bounded_run_document(small.clone(), "full"), small);
     }
 
     #[test]
