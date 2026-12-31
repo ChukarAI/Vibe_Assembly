@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1829 tests in the workspace (1827 passing locally; the 2
+**Current status:** 1831 tests in the workspace (1829 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1355,7 +1355,7 @@ inside `.ai/` refuses before any read, symlink alias included:
 vibe-assembly-agent run --task "Add a health endpoint." --mode code --stream-jsonl --json
 vibe-assembly-agent run --file task.md --mode chat --offline-mock --json
 vibe-assembly-agent runs                       # list known runs, bounded by default to 8192 bytes keeping the newest runs with any omission counted (--full exact, ADR-632; + locked_by: the run holding the workspace lock, if any)
-vibe-assembly-agent status run-9f2c41ab77     # state, step, cost, elapsed, models (--json bounded by default to 8192 pretty-printed bytes with any omission counted in document_omitted; --json --full returns the exact document, ADR-631)
+vibe-assembly-agent status run-9f2c41ab77     # state, step, cost, elapsed, models (bounded by default to 8192 bytes on both surfaces with any omission counted; --full returns the exact status, ADR-631/636)
 vibe-assembly-agent logs run-9f2c41ab77        # the run's event log, bounded by default to the newest 8192 pretty-printed bytes with the omission counted (--tail <n> returns exactly that many; --json states malformed_lines_skipped when the log held malformed lines)
 vibe-assembly-agent resume run-9f2c41ab77      # continue an interrupted/cancelled/failed run (result bounded by default to 8192 bytes on both surfaces with any omission counted, answer never shed; --full exact, ADR-633/635; same for run)
 vibe-assembly-agent cancel run-9f2c41ab77      # stop a running run
@@ -1925,7 +1925,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1829 tests (1827 passing locally; 2 pre-existing sandbox
+Current workspace: **1831 tests (1829 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

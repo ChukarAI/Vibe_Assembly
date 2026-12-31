@@ -1465,6 +1465,214 @@ fn render_savings_human(
     render(&kept, Some(&note_for(omitted)))
 }
 
+/// The fields the human `status` prints, gathered so the
+/// bounded renderer below is testable without a registry.
+struct HumanStatus<'a> {
+    run_id: &'a str,
+    status: &'a str,
+    task: &'a str,
+    current_step: u32,
+    patches: u32,
+    verifications: u32,
+    cost_label: String,
+    elapsed_ms: u64,
+    steering_queued: usize,
+    steering_pending: Option<usize>,
+    steering_error: Option<&'a str>,
+    current_action: Option<&'a str>,
+    models: Vec<String>,
+    error: Option<&'a str>,
+    resumes: u32,
+    stop_reason: String,
+    next_action: String,
+    next_action_detail: &'a str,
+}
+
+/// Render the human status, bounded by default (ADR-636):
+/// a status whose exact printed text fits
+/// RUNS_LIST_MAX_BYTES, or an explicit full status,
+/// renders byte-identical to the unbounded status. A
+/// larger one sheds its largest detail first in chunks,
+/// re-ranking after each chunk exactly as the ADR-631
+/// document bound does, so no single field is emptied
+/// while another keeps kilobytes: task, error, current
+/// action, and steering error keep their prefixes and the
+/// models list keeps its first entries. The header
+/// identity, counters, stop reason, and next action with
+/// its detail are never shed; every omission is counted
+/// in one line naming the exact full retrieval.
+fn render_status_human(status: &HumanStatus<'_>, style: &Style, full: bool) -> String {
+    let task = status.task;
+    let error = status.error.unwrap_or("");
+    let current = status.current_action.unwrap_or("");
+    let steering_error = status.steering_error.unwrap_or("");
+    // (task keep, error keep, current keep, steering keep,
+    // models kept, state the omission) -> printed text.
+    let render = |keeps: (usize, usize, usize, usize, usize), bounded: bool| -> String {
+        let (task_keep, error_keep, current_keep, steering_keep, models_keep) = keeps;
+        let mut text = String::from("\n");
+        text.push_str(&format!(
+            " {}run {}{}  {}·  {}{}\n",
+            style.bold, status.run_id, style.reset, style.dim, status.status, style.reset
+        ));
+        text.push_str(&format!("   task: {}\n", &task[..task_keep]));
+        text.push_str(&format!(
+            "   step {} · {} patch(es) · {} verification(s) · cost {} · {} ms\n",
+            status.current_step,
+            status.patches,
+            status.verifications,
+            status.cost_label,
+            status.elapsed_ms
+        ));
+        match (status.steering_pending, status.steering_error) {
+            (_, Some(_)) => text.push_str(&format!(
+                "   steering: unreadable ({})\n",
+                &steering_error[..steering_keep]
+            )),
+            (Some(pending), None) if status.steering_queued > 0 => {
+                text.push_str(&format!(
+                    "   steering: {} queued, {} pending\n",
+                    status.steering_queued, pending
+                ));
+            }
+            _ => {}
+        }
+        if status.current_action.is_some() {
+            text.push_str(&format!("   current: {}\n", &current[..current_keep]));
+        }
+        if models_keep > 0 {
+            text.push_str(&format!(
+                "   models: {}\n",
+                status.models[..models_keep].join(", ")
+            ));
+        }
+        if status.error.is_some() {
+            text.push_str(&format!("   error: {}\n", &error[..error_keep]));
+        }
+        if status.resumes > 0 {
+            text.push_str(&format!("   resumed {} time(s)\n", status.resumes));
+        }
+        if bounded {
+            let mut parts: Vec<String> = Vec::new();
+            if task_keep < task.len() {
+                parts.push(format!("{} task byte(s) omitted", task.len() - task_keep));
+            }
+            if error_keep < error.len() {
+                parts.push(format!(
+                    "{} error byte(s) omitted",
+                    error.len() - error_keep
+                ));
+            }
+            if current_keep < current.len() {
+                parts.push(format!(
+                    "{} current-action byte(s) omitted",
+                    current.len() - current_keep
+                ));
+            }
+            if steering_keep < steering_error.len() {
+                parts.push(format!(
+                    "{} steering-error byte(s) omitted",
+                    steering_error.len() - steering_keep
+                ));
+            }
+            if models_keep < status.models.len() {
+                parts.push(format!(
+                    "{} model(s) omitted",
+                    status.models.len() - models_keep
+                ));
+            }
+            let stated = if parts.is_empty() {
+                "no detail sheddable".to_string()
+            } else {
+                parts.join(", ")
+            };
+            text.push_str(&format!(
+                "  [... {stated} to fit {RUNS_LIST_MAX_BYTES} bytes; exact status: `vibe-assembly-agent status {} --full` ...]\n",
+                status.run_id
+            ));
+        }
+        text.push_str(&format!("   stop reason: {}\n", status.stop_reason));
+        text.push_str(&format!(
+            "   next action: {} — {}\n",
+            status.next_action, status.next_action_detail
+        ));
+        text.push('\n');
+        text
+    };
+    let exact = render(
+        (
+            task.len(),
+            error.len(),
+            current.len(),
+            steering_error.len(),
+            status.models.len(),
+        ),
+        false,
+    );
+    if full || exact.len() <= RUNS_LIST_MAX_BYTES {
+        return exact;
+    }
+    let mut keeps = (
+        task.len(),
+        error.len(),
+        current.len(),
+        steering_error.len(),
+        status.models.len(),
+    );
+    // Cut a kept prefix by up to `chunk` bytes on a char
+    // boundary, always making progress while bytes remain.
+    let cut = |text: &str, keep: usize, chunk: usize| -> usize {
+        let mut next = keep.saturating_sub(chunk.max(1));
+        while next > 0 && !text.is_char_boundary(next) {
+            next -= 1;
+        }
+        if next == keep {
+            next = text[..keep]
+                .char_indices()
+                .next_back()
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+        }
+        next
+    };
+    loop {
+        let current_text = render(keeps, true);
+        if current_text.len() <= RUNS_LIST_MAX_BYTES {
+            return current_text;
+        }
+        let needed = current_text.len() - RUNS_LIST_MAX_BYTES;
+        let models_size: usize = status.models[..keeps.4]
+            .iter()
+            .map(|model| model.len() + 2)
+            .sum();
+        let sizes = [keeps.0, keeps.1, keeps.2, keeps.3, models_size];
+        let largest = sizes.iter().copied().max().unwrap_or(0);
+        if largest == 0 {
+            // Nothing sheddable left (the identity and
+            // structured ending stay whole): state the
+            // omission and stay over.
+            return current_text;
+        }
+        let chunk = needed.min((largest / 4).max(1024));
+        // Shed a chunk of the largest detail, then
+        // re-rank, as in bounded_document (ADR-631).
+        let which = sizes.iter().position(|size| *size == largest).unwrap_or(0);
+        match which {
+            0 => keeps.0 = cut(task, keeps.0, chunk),
+            1 => keeps.1 = cut(error, keeps.1, chunk),
+            2 => keeps.2 = cut(current, keeps.2, chunk),
+            3 => keeps.3 = cut(steering_error, keeps.3, chunk),
+            _ => {
+                let mut shed = 0usize;
+                while keeps.4 > 0 && shed < chunk {
+                    keeps.4 -= 1;
+                    shed += status.models[keeps.4].len() + 2;
+                }
+            }
+        }
+    }
+}
+
 /// Drive one resume plus up to `max_auto_resumes` automatic retries
 /// (ADR-038). `result` is the first (in-process) resume; `retry`
 /// performs one further attempt — in the real handler it spawns a
@@ -2435,18 +2643,17 @@ pub enum AgentCommand {
         full: bool,
     },
     /// Show one run's state, current step, cost, elapsed, and models used
-    /// (--json bounded by default to 8192 pretty-printed
-    /// bytes with any omission counted; ADR-631)
+    /// (bounded by default to 8192 bytes on both surfaces
+    /// with any omission counted; ADR-631/636)
     Status {
         /// Run id (run-...)
         run_id: String,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
-        /// Emit the exact status document unbounded
-        /// (default --json bounds it to 8192
-        /// pretty-printed bytes with any omission counted
-        /// in document_omitted; ADR-631)
+        /// Emit the exact status unbounded (default bounds
+        /// either surface to 8192 bytes with any omission
+        /// counted; ADR-631/636)
         #[arg(long)]
         full: bool,
     },
@@ -4372,15 +4579,9 @@ pub fn run_agent(
             ExitCode::SUCCESS
         }
         AgentCommand::Status { run_id, json, full } => {
-            // ADR-631: --full binds only the JSON status
-            // document; beside the human status it would
-            // drop silently, so it refuses naming --json.
-            if *full && !*json {
-                return agent_refuse_arguments(
-                    "`--full` binds the JSON status document and would be ignored beside the human status; add --json for the exact document or drop --full",
-                    false,
-                );
-            }
+            // ADR-636: --full prints the exact status on
+            // either surface; the default human status is
+            // bounded like the JSON document (ADR-631).
             let record = match load_record(root, run_id) {
                 Ok(r) => r,
                 Err(e) => return agent_error_structured(&e, *json),
@@ -4471,61 +4672,46 @@ pub fn run_agent(
                     .finished_at_ms
                     .unwrap_or_else(now_ms)
                     .saturating_sub(record.created_at_ms);
-                println!();
-                println!(
-                    " {}run {}{}  {}·  {}{}",
-                    style.bold,
-                    run_id,
-                    style.reset,
-                    style.dim,
-                    status.as_str(),
-                    style.reset
-                );
-                println!("   task: {}", record.task);
-                println!(
-                    "   step {} · {} patch(es) · {} verification(s) · cost {} · {} ms",
-                    counters.current_step,
-                    counters.patches,
-                    counters.verifications,
-                    cost_label(
-                        cost_state,
-                        measured_cost_micros,
-                        honesty.unknown_cost_calls,
-                        honesty.model_calls,
-                    ),
-                    elapsed
-                );
                 let steering = steer_status(root, run_id);
-                match (steering.pending, &steering.error) {
-                    (_, Some(error)) => println!("   steering: unreadable ({error})"),
-                    (Some(pending), None) if steering.queued > 0 => {
-                        println!(
-                            "   steering: {} queued, {} pending",
-                            steering.queued, pending
-                        );
-                    }
-                    _ => {}
-                }
-                if let Some(action) = &counters.current_action {
-                    println!("   current: {action}");
-                }
-                if !honesty.models_used.is_empty() {
-                    let models: Vec<String> = honesty
-                        .models_used
-                        .iter()
-                        .map(|(role, model)| format!("{role}={model}"))
-                        .collect();
-                    println!("   models: {}", models.join(", "));
-                }
-                if let Some(error) = &record.error {
-                    println!("   error: {error}");
-                }
-                if record.resumes > 0 {
-                    println!("   resumed {} time(s)", record.resumes);
-                }
-                println!("   stop reason: {stop_reason}");
-                println!("   next action: {next_action} — {next_action_detail}");
-                println!();
+                // ADR-636: the human status is bounded the
+                // same way, omission counted in one line;
+                // --full renders it exactly.
+                print!(
+                    "{}",
+                    render_status_human(
+                        &HumanStatus {
+                            run_id,
+                            status: status.as_str(),
+                            task: &record.task,
+                            current_step: counters.current_step,
+                            patches: counters.patches,
+                            verifications: counters.verifications,
+                            cost_label: cost_label(
+                                cost_state,
+                                measured_cost_micros,
+                                honesty.unknown_cost_calls,
+                                honesty.model_calls,
+                            ),
+                            elapsed_ms: elapsed,
+                            steering_queued: steering.queued,
+                            steering_pending: steering.pending,
+                            steering_error: steering.error.as_deref(),
+                            current_action: counters.current_action.as_deref(),
+                            models: honesty
+                                .models_used
+                                .iter()
+                                .map(|(role, model)| format!("{role}={model}"))
+                                .collect(),
+                            error: record.error.as_deref(),
+                            resumes: record.resumes,
+                            stop_reason: stop_reason.to_string(),
+                            next_action: next_action.to_string(),
+                            next_action_detail: &next_action_detail,
+                        },
+                        style,
+                        *full,
+                    )
+                );
             }
             ExitCode::SUCCESS
         }
@@ -7204,6 +7390,158 @@ mod tests {
             render_run_summary_human(&refused, ExecutionMode::Code, &style, false),
             render_run_summary_human(&refused, ExecutionMode::Code, &style, true)
         );
+    }
+
+    #[test]
+    fn human_status_bounded_sheds_largest_detail_and_counts_omitted() {
+        // ADR-636: the human status printed the whole
+        // task, error, and models list unbounded (seeded
+        // fixture on the shipped binary: 9,600-byte task,
+        // 4,800-byte error, 20 long model entries =
+        // 17,346 bytes, against the human summary 3,467
+        // and run story 344 on the same record, so this
+        // residual was the larger measured loss). The
+        // default now renders inside 8192 bytes shedding
+        // largest detail first, counting every omission
+        // and naming the exact retrieval, with identity,
+        // counters, stop reason, and next action stated;
+        // a small status and an explicit full status
+        // render byte-identical to the unbounded status.
+        let task = "t".repeat(9600);
+        let error = "e".repeat(4800);
+        let status = HumanStatus {
+            run_id: "run-551fixture",
+            status: "error",
+            task: &task,
+            current_step: 3,
+            patches: 1,
+            verifications: 1,
+            cost_label: "0 µ$ (measured: no wire calls)".to_string(),
+            elapsed_ms: 1000,
+            steering_queued: 0,
+            steering_pending: None,
+            steering_error: None,
+            current_action: Some("done"),
+            models: (0..20)
+                .map(|i| format!("role{i:02}={}", "m".repeat(120)))
+                .collect(),
+            error: Some(&error),
+            resumes: 0,
+            stop_reason: "verification_failed".to_string(),
+            next_action: "fix_task_then_resume".to_string(),
+            next_action_detail: "fix the failing gate, then resume",
+        };
+        let style = Style::plain();
+        let bounded = render_status_human(&status, &style, false);
+        assert!(
+            bounded.len() <= RUNS_LIST_MAX_BYTES,
+            "bounded human status {} bytes over budget",
+            bounded.len()
+        );
+        assert!(bounded.contains("run run-551fixture"), "{bounded}");
+        assert!(bounded.contains("step 3 · 1 patch(es)"), "{bounded}");
+        assert!(bounded.contains("task byte(s) omitted"), "{bounded}");
+        assert!(
+            bounded.contains("vibe-assembly-agent status run-551fixture --full"),
+            "{bounded}"
+        );
+        assert!(
+            bounded.contains("stop reason: verification_failed"),
+            "{bounded}"
+        );
+        assert!(
+            bounded.contains("next action: fix_task_then_resume"),
+            "{bounded}"
+        );
+        // Full is exact and a small status is untouched.
+        let full = render_status_human(&status, &style, true);
+        assert!(full.len() > RUNS_LIST_MAX_BYTES);
+        assert!(full.contains(&task), "full task whole");
+        assert!(full.contains(&error), "full error whole");
+        assert!(!full.contains("omitted"), "{full}");
+        let small = HumanStatus {
+            task: "fix the thing",
+            error: Some("boom"),
+            models: vec!["code=model-a".to_string()],
+            ..HumanStatus {
+                run_id: status.run_id,
+                status: status.status,
+                task: status.task,
+                current_step: status.current_step,
+                patches: status.patches,
+                verifications: status.verifications,
+                cost_label: status.cost_label.clone(),
+                elapsed_ms: status.elapsed_ms,
+                steering_queued: 0,
+                steering_pending: None,
+                steering_error: None,
+                current_action: status.current_action,
+                models: Vec::new(),
+                error: None,
+                resumes: 0,
+                stop_reason: status.stop_reason.clone(),
+                next_action: status.next_action.clone(),
+                next_action_detail: status.next_action_detail,
+            }
+        };
+        assert_eq!(
+            render_status_human(&small, &style, false),
+            render_status_human(&small, &style, true)
+        );
+    }
+
+    #[test]
+    fn human_status_bounded_sheds_models_tail_and_counts_omitted() {
+        // ADR-636: when the models list is the largest
+        // detail it sheds from the tail, counted, while
+        // the first entries and the structured ending
+        // survive; a next-action detail larger than the
+        // budget is never shed, so that status stays over
+        // with the omission stated rather than truncating
+        // the exact next move.
+        let style = Style::plain();
+        let base = |models: Vec<String>, detail: &'static str| HumanStatus {
+            run_id: "run-models",
+            status: "ok",
+            task: "fix the thing",
+            current_step: 1,
+            patches: 1,
+            verifications: 1,
+            cost_label: "0 µ$ (measured: no wire calls)".to_string(),
+            elapsed_ms: 10,
+            steering_queued: 0,
+            steering_pending: None,
+            steering_error: None,
+            current_action: Some("done"),
+            models,
+            error: None,
+            resumes: 0,
+            stop_reason: "completed".to_string(),
+            next_action: "none_complete".to_string(),
+            next_action_detail: detail,
+        };
+        let models: Vec<String> = (0..200)
+            .map(|i| format!("role{i:03}={}", "m".repeat(60)))
+            .collect();
+        let bounded = render_status_human(&base(models, "nothing left"), &style, false);
+        assert!(
+            bounded.len() <= RUNS_LIST_MAX_BYTES,
+            "bounded human status {} bytes over budget",
+            bounded.len()
+        );
+        assert!(bounded.contains("role000="), "first kept: {bounded}");
+        assert!(!bounded.contains("role199="), "tail shed: {bounded}");
+        let kept = bounded.matches("role").count();
+        assert!(kept > 0 && kept < 200, "{bounded}");
+        assert!(
+            bounded.contains(&format!("{} model(s) omitted", 200 - kept)),
+            "{bounded}"
+        );
+        let detail: &'static str = Box::leak("d".repeat(12_000).into_boxed_str());
+        let over = render_status_human(&base(Vec::new(), detail), &style, false);
+        assert!(over.contains(detail), "next move whole");
+        assert!(over.len() > RUNS_LIST_MAX_BYTES, "stays over, stated");
+        assert!(over.contains("task byte(s) omitted"), "{over}");
     }
 
     #[test]
