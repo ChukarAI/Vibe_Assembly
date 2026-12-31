@@ -40,7 +40,7 @@ use va_harness::agent_run::{
     should_auto_resume_with_stop_reason, AgentRunRequest, AgentRunResult, ResumeRequest,
 };
 use va_harness::agent_runs::{
-    boss_backfill, bounded_event_tail, bounded_run_document, bounded_runs_list,
+    boss_backfill, bounded_event_tail, bounded_run_document, bounded_run_result, bounded_runs_list,
     derive_run_next_action, floored_run_state, load_record, now_ms, queue_steer, read_events,
     read_run_lock, request_cancel, run_diff, savings_meter, scan_run_records, state_bounded_events,
     steer_status, summarize_run, CancelOutcome, RunRecord, RunSummary, SteerKind,
@@ -693,24 +693,49 @@ pub fn stream_sink(stream: bool) -> Option<EventSink> {
 /// When streaming, the result is one more compact JSON line (the event
 /// stream already carried the terminal `run_finished` event); otherwise
 /// `--json` prints it pretty and the human form prints a summary.
+/// The JSON result document is bounded by default to 8192
+/// pretty-printed bytes (ADR-633, same bound as MCP
+/// run_task/resume) with any omission counted; `--full` is the
+/// caller's own budget decision and prints it exactly, and a
+/// small result is byte-identical either way.
 pub fn finish_run(
     result: &AgentRunResult,
     mode: ExecutionMode,
     json: bool,
     streamed: bool,
+    full: bool,
     style: &Style,
 ) -> ExitCode {
-    if streamed {
-        if json {
-            println!("{}", serde_json::to_string(result).unwrap_or_default());
+    if json {
+        // A result inside the budget (or an explicit --full)
+        // prints exactly as before, field order included;
+        // only a bounded document goes through the Value
+        // form the omission accounting lives in.
+        let pretty = serde_json::to_string_pretty(result).unwrap_or_default();
+        if full || pretty.len() <= va_harness::agent_runs::RUN_DOCUMENT_MAX_BYTES {
+            if streamed {
+                println!("{}", serde_json::to_string(result).unwrap_or_default());
+            } else {
+                println!("{pretty}");
+            }
         } else {
-            print_run_summary(result, mode, style);
+            let doc = bounded_run_result(
+                serde_json::to_value(result).unwrap_or_default(),
+                &format!(
+                    "re-run with --json --full for the exact result document; `vibe-assembly-agent status {} --json --full` returns the exact record document, `logs {} --tail <n> --json` the exact events",
+                    result.run_id, result.run_id
+                ),
+                &format!(
+                    "vibe-assembly-agent logs {} --tail <n> --json returns exactly that many events",
+                    result.run_id
+                ),
+            );
+            if streamed {
+                println!("{}", serde_json::to_string(&doc).unwrap_or_default());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+            }
         }
-    } else if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(result).unwrap_or_default()
-        );
     } else {
         print_run_summary(result, mode, style);
     }
@@ -1987,9 +2012,15 @@ pub enum AgentCommand {
         /// `workspace_busy`. Default 0: refuse at once.
         #[arg(long)]
         wait_ms: Option<u64>,
-        /// Emit machine-readable JSON (errors as JSON too)
+        /// Emit machine-readable JSON (errors as JSON too); the result
+        /// document is bounded by default to 8192 pretty-printed bytes
+        /// with any omission counted in document_omitted (ADR-633)
         #[arg(long)]
         json: bool,
+        /// With --json: print the exact result document unbounded
+        /// (refuses without --json or beside --dry-run)
+        #[arg(long)]
+        full: bool,
     },
     /// Create a plan: an ordered list of steps for an external Boss to
     /// drive one by one (`plan-run` executes them; steps for an
@@ -2251,9 +2282,15 @@ pub enum AgentCommand {
         /// null-content (ADR-038). Default 0: a plain resume, no retry.
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=3), default_value_t = 0)]
         auto_resume: u8,
-        /// Emit machine-readable JSON (errors as JSON too)
+        /// Emit machine-readable JSON (errors as JSON too); the result
+        /// document is bounded by default to 8192 pretty-printed bytes
+        /// with any omission counted in document_omitted (ADR-633)
         #[arg(long)]
         json: bool,
+        /// With --json: print the exact result document unbounded
+        /// (refuses without --json)
+        #[arg(long)]
+        full: bool,
     },
     /// Cancel a running run by id
     Cancel {
@@ -3445,7 +3482,23 @@ pub fn run_agent(
             router_api_key,
             wait_ms,
             json,
+            full,
         } => {
+            // ADR-633: --full binds the JSON result document;
+            // beside the human summary or a preview it would
+            // drop silently, so it refuses naming --json.
+            if *full && !*json {
+                return agent_refuse_arguments(
+                    "`--full` binds the JSON result document and would be ignored beside the human summary; add --json for the exact document or drop --full",
+                    false,
+                );
+            }
+            if *full && *dry_run {
+                return agent_refuse_arguments(
+                    "`--full` would be ignored beside `--dry-run` (a preview returns no run result to bound); drop --full or drop --dry-run",
+                    *json,
+                );
+            }
             // ADR-343: a preview streams no run events; the
             // combination used to drop --stream-jsonl and print
             // the preview document at exit 0.
@@ -3515,7 +3568,7 @@ pub fn run_agent(
             }
             let sink = stream_sink(*stream_jsonl);
             let result = run_agent_task_with_sink(root, req, sink);
-            finish_run(&result, mode, *json, *stream_jsonl, style)
+            finish_run(&result, mode, *json, *stream_jsonl, *full, style)
         }
         AgentCommand::PlanCreate { file, steps, json } => {
             let file = resolve_stated_opt(stated_root, file.as_deref());
@@ -4310,7 +4363,15 @@ pub fn run_agent(
             wait_ms,
             auto_resume,
             json,
+            full,
         } => {
+            // ADR-633: --full binds the JSON result document.
+            if *full && !*json {
+                return agent_refuse_arguments(
+                    "`--full` binds the JSON result document and would be ignored beside the human summary; add --json for the exact document or drop --full",
+                    false,
+                );
+            }
             let mode = match load_record(root, run_id) {
                 Ok(r) => match r.mode.parse::<ExecutionMode>() {
                     Ok(m) => m,
@@ -4367,7 +4428,7 @@ pub fn run_agent(
                 }
             });
             result.auto_resume_attempts = attempts;
-            finish_run(&result, mode, *json, *stream_jsonl, style)
+            finish_run(&result, mode, *json, *stream_jsonl, *full, style)
         }
         AgentCommand::Cancel { run_id, json } => match request_cancel(root, run_id) {
             Ok(CancelOutcome::Requested) => {
@@ -6590,6 +6651,7 @@ mod tests {
                 wait_ms: None,
                 auto_resume: 0,
                 json: true,
+                full: false,
             },
             &Style::plain(),
         );

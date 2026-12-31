@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1823 tests in the workspace (1821 passing locally; the 2
+**Current status:** 1825 tests in the workspace (1823 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -1354,7 +1354,7 @@ vibe-assembly-agent run --file task.md --mode chat --offline-mock --json
 vibe-assembly-agent runs                       # list known runs, bounded by default to 8192 bytes keeping the newest runs with any omission counted (--full exact, ADR-632; + locked_by: the run holding the workspace lock, if any)
 vibe-assembly-agent status run-9f2c41ab77     # state, step, cost, elapsed, models (--json bounded by default to 8192 pretty-printed bytes with any omission counted in document_omitted; --json --full returns the exact document, ADR-631)
 vibe-assembly-agent logs run-9f2c41ab77        # the run's event log, bounded by default to the newest 8192 pretty-printed bytes with the omission counted (--tail <n> returns exactly that many; --json states malformed_lines_skipped when the log held malformed lines)
-vibe-assembly-agent resume run-9f2c41ab77      # continue an interrupted/cancelled/failed run
+vibe-assembly-agent resume run-9f2c41ab77      # continue an interrupted/cancelled/failed run (--json result bounded by default to 8192 pretty-printed bytes with any omission counted; --json --full exact, ADR-633; same for run --json)
 vibe-assembly-agent cancel run-9f2c41ab77      # stop a running run
 vibe-assembly-agent steer run-9f2c41ab77 --kind clarification --message "Use the smaller patch." --message-id msg-1 --json  # applies once at the next step boundary
 vibe-assembly-agent runs summary run-9f2c41ab77  # compact digest: what happened, what failed, what is left open (--json bounded by default like status; --json --full exact, ADR-631)
@@ -1404,9 +1404,9 @@ unknown argument refuses even when its value is `null`:
 `vibe_assembly_agent_roles` (get / validate / set), `vibe_assembly_router_models`,
 `vibe_assembly_recommend_models`, `vibe_assembly_run_task` (with
 `stream_events: true` it emits `notifications/message` lines as the run
-works; otherwise it returns the event log in the result, bounded to the newest 8192 pretty-printed bytes with any omission counted (ADR-630; `agent_runs` logs with an explicit tail returns exactly that many events); `dry_run: true`
+works; otherwise it returns the event log inside the result document, bounded by default to 8192 pretty-printed bytes in total with any omission counted in `document_omitted` and the exact retrieval named in `document_full`, `full: true` returns the exact result and whole event log (ADR-630/633; `agent_runs` logs with an explicit tail returns exactly that many events); `dry_run: true`
 returns a side-effect-free preview instead of running),
-`vibe_assembly_agent_runs` (list / status / logs / summary / steer / cancel / resume; list, status and summary documents are bounded by default to 8192 pretty-printed bytes with any omission counted in `document_omitted` and the exact retrieval named in `document_full`, `full: true` returns the exact document, ADR-631/632),
+`vibe_assembly_agent_runs` (list / status / logs / summary / steer / cancel / resume; list, status, summary and resume-result documents are bounded by default to 8192 pretty-printed bytes with any omission counted in `document_omitted` and the exact retrieval named in `document_full`, `full: true` returns the exact document, ADR-631/632/633),
 `vibe_assembly_plan` (create / run / step / status / cancel / preview),
 `vibe_assembly_agent_doctor`,
 `vibe_assembly_chat_list` / `vibe_assembly_chat_show` /
@@ -1922,7 +1922,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1823 tests (1821 passing locally; 2 pre-existing sandbox
+Current workspace: **1825 tests (1823 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

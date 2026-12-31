@@ -8387,7 +8387,76 @@ fn pretty_len(value: &serde_json::Value) -> usize {
 /// never shed; if they alone exceeded the budget the
 /// document would state the omission and stay over, rather
 /// than drop the next move.
-pub fn bounded_run_document(mut doc: serde_json::Value, full_retrieval: &str) -> serde_json::Value {
+pub fn bounded_run_document(doc: serde_json::Value, full_retrieval: &str) -> serde_json::Value {
+    bounded_document(doc, full_retrieval, &[])
+}
+
+/// Bound one run result document (MCP `run_task` / `resume`,
+/// CLI `run` / `resume --json`) to RUN_DOCUMENT_MAX_BYTES
+/// pretty-printed bytes (ADR-633). The embedded event log
+/// was already tail-bounded on its own (ADR-630), but the
+/// result around it was not, so every long run returned the
+/// log budget plus unbounded `error` / `files_touched` /
+/// `models_used` / `usage_by_role` detail. Shedding reuses
+/// `bounded_run_document`'s machinery so the surfaces cannot
+/// drift, with two more fields protected: `answer`, the one
+/// result field no later read can retrieve exactly (it lives
+/// only in this document, never in the record), and
+/// `next_action_detail`, the exact next command beside
+/// `next_action`. Every sheddable field has an exact
+/// retrieval the caller names in `full_retrieval` (the full
+/// status/summary document and the explicit-tail log). When
+/// bounding sheds embedded events, the `events_*` accounting
+/// is reconciled to the events actually shown, so it never
+/// states a shown count the document no longer carries; a
+/// result already inside the budget is byte-identical.
+pub fn bounded_run_result(
+    doc: serde_json::Value,
+    full_retrieval: &str,
+    full_log: &str,
+) -> serde_json::Value {
+    let events_total = doc
+        .get("events_total")
+        .and_then(|total| total.as_u64())
+        .map(|total| total as usize)
+        .or_else(|| {
+            doc.get("events")
+                .and_then(|events| events.as_array())
+                .map(|events| events.len())
+        });
+    let mut bounded = bounded_document(
+        doc,
+        full_retrieval,
+        &["answer", "next_action_detail", "events_full_log"],
+    );
+    if bounded.get("document_omitted").is_some() {
+        if let (Some(total), Some(shown)) = (
+            events_total,
+            bounded
+                .get("events")
+                .and_then(|events| events.as_array())
+                .map(|events| events.len()),
+        ) {
+            let dropped = total.saturating_sub(shown);
+            if dropped > 0 {
+                bounded["events_total"] = serde_json::json!(total);
+                bounded["events_shown"] = serde_json::json!(shown);
+                bounded["events_dropped"] = serde_json::json!(dropped);
+                bounded["events_budget_bytes"] = serde_json::json!(RUN_DOCUMENT_MAX_BYTES);
+                if bounded.get("events_full_log").is_none() {
+                    bounded["events_full_log"] = serde_json::json!(full_log);
+                }
+            }
+        }
+    }
+    bounded
+}
+
+fn bounded_document(
+    mut doc: serde_json::Value,
+    full_retrieval: &str,
+    extra_protected: &[&str],
+) -> serde_json::Value {
     let full_bytes = pretty_len(&doc);
     if full_bytes <= RUN_DOCUMENT_MAX_BYTES {
         return doc;
@@ -8440,6 +8509,7 @@ pub fn bounded_run_document(mut doc: serde_json::Value, full_retrieval: &str) ->
             fields.sort();
             for field in fields {
                 if RUN_DOCUMENT_PROTECTED.contains(&field.as_str())
+                    || extra_protected.contains(&field.as_str())
                     || field.starts_with("document_")
                 {
                     continue;
@@ -21253,6 +21323,130 @@ mod tests {
         // A small list is whole and states nothing extra.
         let small = serde_json::json!({"runs": [{"run_id": "run-small", "created_at_ms": 1}]});
         assert_eq!(bounded_runs_list(small.clone(), "full"), small);
+    }
+
+    #[test]
+    fn bounded_run_result_fits_budget_keeps_answer_and_reconciles_events() {
+        // ADR-633: the run result around the tail-bounded
+        // embedded log (ADR-630) was unbounded, so a long
+        // run returned the log budget plus whole error /
+        // files_touched detail (fixture 25,039 pretty-printed
+        // bytes on the shipped shape). The bounded result
+        // fits 8192 bytes, counts every omission, names the
+        // exact retrieval, never sheds identity, the next
+        // move, or the answer (the one field no later read
+        // retrieves), reconciles events_* to the events
+        // actually shown, and leaves a small result
+        // byte-identical.
+        let doc = serde_json::json!({
+            "status": "error",
+            "mode": "code",
+            "run_id": "run-bounded-result",
+            "models_used": {"boss": "boss-model", "code": "code-model", "debug": "debug-model", "judge": "judge-model"},
+            "steps": 50,
+            "patches": 40,
+            "verifications": 30,
+            "judge_rejections": 2,
+            "cost_micros": 123456,
+            "duration_ms": 600000,
+            "files_touched": (0..200)
+                .map(|i| format!("crates/module-{i:03}/src/component_file_{i:03}.rs"))
+                .collect::<Vec<_>>(),
+            "error": "gate output detail ".repeat(120),
+            "error_kind": "gate_failure",
+            "stop_reason": "verification_failed",
+            "resumable": true,
+            "next_action": "inspect",
+            "next_action_detail": "inspect the run summary and logs, then resume",
+            "events": (0..80)
+                .map(|i| serde_json::json!({"seq": i, "kind": "step_finished", "detail": "step detail text ".repeat(4)}))
+                .collect::<Vec<_>>(),
+            "events_total": 404,
+            "events_shown": 80,
+            "events_dropped": 324,
+            "events_budget_bytes": 8192,
+            "events_full_log": "logs tail exact",
+        });
+        let full_bytes = serde_json::to_string_pretty(&doc).unwrap().len();
+        assert!(
+            full_bytes > RUN_DOCUMENT_MAX_BYTES * 3,
+            "fixture must dwarf the budget: {full_bytes}"
+        );
+        let bounded = bounded_run_result(
+            doc,
+            "pass full:true for the exact result",
+            "logs tail exact",
+        );
+        let rendered = serde_json::to_string_pretty(&bounded).unwrap();
+        assert!(
+            rendered.len() <= RUN_DOCUMENT_MAX_BYTES,
+            "bounded result {} bytes over budget",
+            rendered.len()
+        );
+        eprintln!(
+            "bounded run result fixture: full {full_bytes} bytes, bounded {} bytes",
+            rendered.len()
+        );
+        assert_eq!(bounded["run_id"], "run-bounded-result");
+        assert_eq!(bounded["next_action"], "inspect");
+        assert_eq!(
+            bounded["next_action_detail"],
+            "inspect the run summary and logs, then resume"
+        );
+        assert_eq!(bounded["resumable"], true);
+        assert_eq!(bounded["document_full_bytes"], full_bytes);
+        assert_eq!(
+            bounded["document_full"],
+            "pass full:true for the exact result"
+        );
+        let omitted = bounded["document_omitted"].as_object().unwrap();
+        assert!(!omitted.is_empty(), "{bounded}");
+        for (field, count) in omitted {
+            assert!(count["dropped"].as_u64().unwrap() > 0, "{field}: {count}");
+        }
+        // events_* states exactly the events still shown.
+        let shown = bounded["events"].as_array().unwrap().len();
+        assert_eq!(bounded["events_total"], 404);
+        assert_eq!(bounded["events_shown"].as_u64().unwrap() as usize, shown);
+        assert_eq!(
+            bounded["events_dropped"].as_u64().unwrap() as usize,
+            404 - shown
+        );
+        assert_eq!(bounded["events_full_log"], "logs tail exact");
+        // Newest events survive an events shed.
+        if shown < 80 {
+            assert_eq!(
+                bounded["events"].as_array().unwrap().last().unwrap()["seq"],
+                79
+            );
+            assert_eq!(
+                omitted["events"]["dropped"].as_u64().unwrap() as usize,
+                80 - shown
+            );
+        }
+        // The answer is never shed: it has no exact
+        // retrieval after this document.
+        let chat = serde_json::json!({
+            "status": "ok",
+            "mode": "chat",
+            "run_id": "run-bounded-chat",
+            "answer": "the considered answer ".repeat(120),
+            "files_touched": (0..200)
+                .map(|i| format!("crates/module-{i:03}/src/component_file_{i:03}.rs"))
+                .collect::<Vec<_>>(),
+            "resumable": false,
+            "next_action": "none_complete",
+            "next_action_detail": "run complete",
+        });
+        let bounded_chat = bounded_run_result(chat.clone(), "full", "logs");
+        assert_eq!(bounded_chat["answer"], chat["answer"]);
+        assert!(
+            serde_json::to_string_pretty(&bounded_chat).unwrap().len() <= RUN_DOCUMENT_MAX_BYTES,
+            "{bounded_chat}"
+        );
+        // A small result is whole and states nothing extra.
+        let small = serde_json::json!({"run_id": "run-small", "status": "ok"});
+        assert_eq!(bounded_run_result(small.clone(), "full", "logs"), small);
     }
 
     #[test]
