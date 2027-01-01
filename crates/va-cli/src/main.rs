@@ -365,17 +365,28 @@ enum Command {
     },
     /// Output the hash-anchored repository symbol map (a
     /// secret-denylisted file is never indexed or listed,
-    /// ADR-485; the skip is counted in the stale reason)
+    /// ADR-485; the skip is counted in the stale reason;
+    /// the --json document is bounded by default to 8192
+    /// bytes with any omission counted, --full exact,
+    /// ADR-639)
     Repomap {
         /// Maximum token budget for the map output (default
-        /// 2048; text rendering only, refused beside --json)
+        /// 2048; text rendering only, refused beside --json
+        /// and --full)
         #[arg(long)]
         max_tokens: Option<usize>,
         /// Priority file paths to emphasize at the top
         /// (root-relative as listed by repomap, or absolute
-        /// under the root; an unmatched path refuses)
+        /// under the root; an unmatched path refuses; beside
+        /// --json they are kept first in the bounded
+        /// document, refused beside --full)
         #[arg(long)]
         priority: Vec<PathBuf>,
+        /// Exact unbounded map: with --json the full
+        /// structured document, without it the full text
+        /// rendering (ADR-639)
+        #[arg(long)]
+        full: bool,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1410,10 +1421,11 @@ fn real_main() -> ExitCode {
         Some(Command::Repomap {
             max_tokens,
             priority,
+            full,
             json,
         }) => {
             let root = any_tree_root(cli.root.as_deref(), &start);
-            return run_repomap(&root, *max_tokens, priority, cli.json || *json);
+            return run_repomap(&root, *max_tokens, priority, *full, cli.json || *json);
         }
         Some(Command::Explore { budget_bytes, json }) => {
             let root = any_tree_root(cli.root.as_deref(), &start);
@@ -5661,19 +5673,27 @@ fn run_repomap(
     root: &Path,
     max_tokens: Option<usize>,
     priority: &[PathBuf],
+    full: bool,
     json: bool,
 ) -> ExitCode {
     // ADR-342: a stated bound binds or refuses. Zero used to
     // render at the 2048 default, and the JSON map ignored a
-    // stated budget and priority while returning everything.
+    // stated budget while returning everything. ADR-639:
+    // the JSON document is bounded by default and --full is
+    // the exact read, so a stated priority now binds in the
+    // bounded document (kept first) and refuses only beside
+    // --full, where it would be ignored.
     if max_tokens == Some(0) {
         return refuse(json, 2, "--max-tokens must be at least 1 (default 2048); a zero budget is refused, not defaulted");
     }
     if json && max_tokens.is_some() {
-        return refuse(json, 2, "--max-tokens bounds the text rendering only and would be ignored beside --json, which returns the full structured map; drop --max-tokens or drop --json");
+        return refuse(json, 2, "--max-tokens bounds the text rendering only and would be ignored beside --json; drop --max-tokens or drop --json");
     }
-    if json && !priority.is_empty() {
-        return refuse(json, 2, "--priority orders the text rendering only and would be ignored beside --json, which returns the full structured map; drop --priority or drop --json");
+    if full && max_tokens.is_some() {
+        return refuse(json, 2, "--max-tokens would be ignored beside --full, which renders the exact unbounded map; drop --max-tokens or drop --full");
+    }
+    if full && json && !priority.is_empty() {
+        return refuse(json, 2, "--priority would be ignored beside --json --full, which returns the full structured map; drop --priority or drop --full to keep priority files first in the bounded document");
     }
     let repomap = va_harness::repomap::RepoMap::scan(root);
     // A stated priority binds to a scanned file or refuses
@@ -5685,7 +5705,12 @@ fn run_repomap(
         Err(message) => return refuse(json, 2, &message),
     };
     if json {
-        match serde_json::to_string_pretty(&repomap) {
+        let document = if full {
+            serde_json::to_value(&repomap).unwrap_or(serde_json::Value::Null)
+        } else {
+            repomap.bounded_json_document(&priority, "vibe-assembly repomap --json --full")
+        };
+        match serde_json::to_string_pretty(&document) {
             Ok(s) => {
                 println!("{s}");
                 ExitCode::SUCCESS
@@ -5696,7 +5721,12 @@ fn run_repomap(
             }
         }
     } else {
-        let rendered = repomap.render_within_budget(max_tokens.unwrap_or(2048), &priority);
+        let budget = if full {
+            usize::MAX
+        } else {
+            max_tokens.unwrap_or(2048)
+        };
+        let rendered = repomap.render_within_budget(budget, &priority);
         print!("{rendered}");
         let p = Palette::detect();
         println!(

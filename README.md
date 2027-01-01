@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1837 tests in the workspace (1835 passing locally; the 2
+**Current status:** 1840 tests in the workspace (1838 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -772,7 +772,7 @@ Chat / Architect remains a hard read-only boundary.
 | `init <name>` / `init .` | Create a workspace, or initialise the current directory in place; optionally with `--template <name>` (shipped starters planner, todo, and website are embedded in the binary; `--templates-dir` binds alone when stated) |
 | `reset [--force]` | Reset volatile `.ai/` state to pristine template defaults, stating every file reset; stated state that differs from the template (the ticket queue and archive among it) refuses by name unless `--force` overwrites it (ADR-445) |
 | `up` | Ensure Vibe Router + Vibe Local readiness, report authentication status, and discover LAN workers |
-| `repomap` | Print the token-budgeted, hash-anchored repository symbol map; a secret-denylisted file is never indexed or listed (the skip is counted in the stale reason, ADR-485), so `graph` and `orient` over the same scan never reveal it either |
+| `repomap` | Print the token-budgeted, hash-anchored repository symbol map; a secret-denylisted file is never indexed or listed (the skip is counted in the stale reason, ADR-485), so `graph` and `orient` over the same scan never reveal it either; the `--json` document is bounded by default to 8192 bytes with any omission counted and `--priority` files kept first, `--full` exact on either shape (ADR-639) |
 | `explore` | Cheap exploration (ADR-490): byte-budgeted module map plus hub symbols, no file contents, before orienting; switch on next_action orient \| light_entry \| raise_budget \| inspect |
 | `orient` | Boss orientation (ADR-422): ranked file/symbol map in receipted chunks inside an explicit total byte budget, before cutting a slice |
 | `prior-art` | Prior-art gate (ADR-425): search experience/decisions/changelog/known-bugs/incidents for what was already tried, before implementing an idea; workspace-bound, outside a workspace it refuses with next_action init_workspace and creates nothing (ADR-486) |
@@ -1447,7 +1447,8 @@ with `enable_live: true` plus an app allowlist), plus the fixed
 `vibe_assembly_auto_combo` (now allocates from the real pool — live Router
 models, else `.ai/model_combo.txt`, plus Vibe Local when the Router is
 offline — and reports `source` + `models_available`, counting only usable distinct model ids, never duplicates, blanks, or unusable ids, ADR-488) and
-`vibe_assembly_repomap` with `format: "json"`.
+`vibe_assembly_repomap` with `format: "json"` (bounded by default to
+8192 bytes with any omission counted, `full: true` exact, ADR-639).
 
 **Minimal MCP wire example.** One JSON-RPC frame per line on stdio.
 Send `initialize`, read the reply (the server answers with the
@@ -1931,7 +1932,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1837 tests (1835 passing locally; 2 pre-existing sandbox
+Current workspace: **1840 tests (1838 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

@@ -160,6 +160,11 @@ impl GraphRefresh {
 /// states itself stale instead of sweeping without bound.
 pub const MAX_GRAPH_FILES: usize = 10_000;
 
+/// Default byte budget for the structured map document
+/// (ADR-639), the same 8192 every other default agent-facing
+/// document carries since ADR-630.
+pub const REPOMAP_DOCUMENT_MAX_BYTES: usize = 8192;
+
 /// Hostile-repo bounds (ADR-184). The scan used to follow
 /// symlinks (a link cycle exploded into thousands of duplicate
 /// entries; a link out of the workspace indexed outside files
@@ -465,6 +470,217 @@ impl RepoMap {
     /// Total files indexed.
     pub fn total_files(&self) -> usize {
         self.files.len()
+    }
+
+    /// The structured map as one JSON document, bounded to
+    /// REPOMAP_DOCUMENT_MAX_BYTES pretty-printed bytes by
+    /// default (ADR-639). The unbounded document was the
+    /// largest default agent-facing surface in the tree
+    /// (10,741,444 bytes over MCP on this repo, census wave
+    /// 554): every block and symbol of every file, while the
+    /// text rendering beside it was already token-budgeted.
+    /// A map already inside the budget is returned unchanged,
+    /// byte-identical. A larger one keeps the map identity
+    /// (root, generation, stamps, stale reason) and the
+    /// file/block/symbol totals, sheds block/symbol detail
+    /// first (priority files keep their full entry while it
+    /// fits, then a symbol prefix beside their identity),
+    /// then whole file
+    /// identities, keeping priority files first and the
+    /// most-symbol files after them (ties by blocks, then
+    /// path), so the bytes kept are the files an outer agent
+    /// most likely orients on. Nothing is shed silently:
+    /// `document_omitted` counts every shed file entry and
+    /// block/symbol item, `document_full_bytes` states the
+    /// unbounded size, and `document_full` names the exact
+    /// full retrieval the caller states. An explicit full
+    /// read never calls this; it is the caller's own budget
+    /// decision and stays exact.
+    pub fn bounded_json_document(
+        &self,
+        priority_files: &[PathBuf],
+        full_retrieval: &str,
+    ) -> serde_json::Value {
+        let full = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        let full_bytes = serde_json::to_string_pretty(&full).map_or(usize::MAX, |t| t.len());
+        if full_bytes <= REPOMAP_DOCUMENT_MAX_BYTES {
+            return full;
+        }
+        let total_files = self.total_files();
+        let total_blocks = self.total_blocks();
+        let total_symbols = self.total_symbols();
+        // Ranked candidates: stated priority files first, in
+        // stated order, then the rest by symbols, blocks,
+        // path. Only bound priority paths reach here.
+        let mut ranked: Vec<&PathBuf> = Vec::with_capacity(total_files);
+        for path in priority_files {
+            if self.files.contains_key(path) && !ranked.contains(&path) {
+                ranked.push(path);
+            }
+        }
+        let priority_count = ranked.len();
+        let mut rest: Vec<&PathBuf> = self
+            .files
+            .keys()
+            .filter(|path| !ranked.contains(path))
+            .collect();
+        rest.sort_by(|a, b| {
+            let (fa, fb) = (&self.files[*a], &self.files[*b]);
+            fb.symbols
+                .len()
+                .cmp(&fa.symbols.len())
+                .then_with(|| fb.blocks.len().cmp(&fa.blocks.len()))
+                .then_with(|| a.cmp(b))
+        });
+        ranked.extend(rest);
+
+        let identity = |entry: &FileMapEntry| {
+            serde_json::json!({
+                "file_path": entry.file_path,
+                "file_hash": entry.file_hash,
+                "file_short_hash": entry.file_short_hash,
+                "blocks_total": entry.blocks.len(),
+                "symbols_total": entry.symbols.len(),
+            })
+        };
+        // Placeholder accounting at its widest (the totals),
+        // so the exact counts written after selection can
+        // only shrink the document, never push it back over.
+        let mut doc = serde_json::json!({
+            "root": self.root,
+            "generation": self.generation,
+            "updated_at_ms": self.updated_at_ms,
+            "checked_at_ms": self.checked_at_ms,
+            "totals": {
+                "files": total_files,
+                "blocks": total_blocks,
+                "symbols": total_symbols,
+            },
+            "files_shown": total_files,
+            "files": {},
+            "document_budget_bytes": REPOMAP_DOCUMENT_MAX_BYTES,
+            "document_full_bytes": full_bytes,
+            "document_full": full_retrieval,
+            "document_omitted": {
+                "files": {"dropped": total_files, "unit": "entries"},
+                "blocks": {"dropped": total_blocks, "unit": "items"},
+                "symbols": {"dropped": total_symbols, "unit": "items"},
+            },
+        });
+        if let Some(reason) = &self.stale_reason {
+            doc["stale_reason"] = serde_json::json!(reason);
+            doc["document_omitted"]["stale_reason"] =
+                serde_json::json!({"dropped": reason.len(), "unit": "bytes"});
+        }
+        let pretty_len = |value: &serde_json::Value| {
+            serde_json::to_string_pretty(value).map_or(usize::MAX, |t| t.len())
+        };
+        // A stale reason alone past the budget keeps its
+        // prefix; the shed bytes join the omission count.
+        let mut stale_dropped = 0usize;
+        while pretty_len(&doc) > REPOMAP_DOCUMENT_MAX_BYTES {
+            let Some(reason) = doc
+                .get("stale_reason")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                break;
+            };
+            if reason.is_empty() {
+                break;
+            }
+            let keep = reason.len() / 2;
+            let mut end = keep;
+            while end > 0 && !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            stale_dropped += reason.len() - end;
+            doc["stale_reason"] = serde_json::json!(&reason[..end]);
+        }
+        if stale_dropped > 0 {
+            doc["document_omitted"]["stale_reason"] =
+                serde_json::json!({"dropped": stale_dropped, "unit": "bytes"});
+        } else if let Some(omitted) = doc["document_omitted"].as_object_mut() {
+            omitted.remove("stale_reason");
+        }
+
+        let mut shown = 0usize;
+        let mut shown_blocks = 0usize;
+        let mut shown_symbols = 0usize;
+        for (index, path) in ranked.iter().enumerate() {
+            let entry = &self.files[*path];
+            let key = path.display().to_string();
+            // Priority files keep their full entry while it
+            // fits; every other shown file keeps its identity
+            // and counts, its detail counted as omitted.
+            // Candidates carry the block/symbol detail they
+            // actually state, so the omission counts reconcile
+            // whatever survives.
+            let mut candidates: Vec<(serde_json::Value, usize, usize)> =
+                vec![(identity(entry), 0, 0)];
+            if index < priority_count {
+                candidates.insert(
+                    0,
+                    (
+                        serde_json::to_value(entry).unwrap_or(serde_json::Value::Null),
+                        entry.blocks.len(),
+                        entry.symbols.len(),
+                    ),
+                );
+                // A priority entry too large whole keeps its
+                // identity plus the longest symbol prefix that
+                // fits beside the document as it stands; the
+                // shed symbols stay counted, never silent.
+                let symbols = serde_json::to_value(&entry.symbols)
+                    .unwrap_or(serde_json::Value::Array(Vec::new()));
+                let prefix = |keep: usize| {
+                    let mut value = identity(entry);
+                    value["symbols"] = serde_json::Value::Array(
+                        symbols
+                            .as_array()
+                            .map(|items| items[..keep.min(items.len())].to_vec())
+                            .unwrap_or_default(),
+                    );
+                    value
+                };
+                let (mut lo, mut hi) = (0usize, entry.symbols.len());
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    doc["files"][&key] = prefix(mid);
+                    let fits = pretty_len(&doc) <= REPOMAP_DOCUMENT_MAX_BYTES;
+                    if let Some(files) = doc["files"].as_object_mut() {
+                        files.remove(&key);
+                    }
+                    if fits {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if lo > 0 {
+                    candidates.insert(1, (prefix(lo), 0, lo));
+                }
+            }
+            for (value, blocks_shown, symbols_shown) in candidates {
+                doc["files"][&key] = value;
+                if pretty_len(&doc) <= REPOMAP_DOCUMENT_MAX_BYTES {
+                    shown += 1;
+                    shown_blocks += blocks_shown;
+                    shown_symbols += symbols_shown;
+                    break;
+                }
+                if let Some(files) = doc["files"].as_object_mut() {
+                    files.remove(&key);
+                }
+            }
+        }
+        doc["files_shown"] = serde_json::json!(shown);
+        doc["document_omitted"]["files"]["dropped"] = serde_json::json!(total_files - shown);
+        doc["document_omitted"]["blocks"]["dropped"] =
+            serde_json::json!(total_blocks - shown_blocks);
+        doc["document_omitted"]["symbols"]["dropped"] =
+            serde_json::json!(total_symbols - shown_symbols);
+        doc
     }
 
     /// Find symbols matching a query name (substring or exact).
@@ -8438,5 +8654,99 @@ mod edge_tests {
         let mut wrapped_len = varint((2u64 << 3) | 2);
         wrapped_len.extend(varint(u64::MAX));
         assert!(proto_fields(&wrapped_len).is_err());
+    }
+
+    #[test]
+    fn bounded_json_document_fits_budget_counts_omitted_and_keeps_priority() {
+        // ADR-639: the structured map was the largest default
+        // agent-facing document in the tree. The bounded
+        // default fits 8192 pretty-printed bytes, keeps the
+        // map identity and totals, keeps a priority file's
+        // full entry, and counts every shed file/block/symbol
+        // beside the exact full retrieval; a small map is
+        // byte-identical to the unbounded document.
+        let mut map = RepoMap {
+            root: PathBuf::from("/fixture"),
+            generation: 7,
+            ..RepoMap::default()
+        };
+        for i in 0..201 {
+            let mut content = String::new();
+            for j in 0..40 {
+                content.push_str(&format!(
+                    "pub fn func_{i}_{j}(x: i32) -> i32 {{ x + {j} }}\n"
+                ));
+            }
+            map.add_file(Path::new(&format!("src/mod{i:03}.rs")), &content);
+        }
+        let priority = vec![PathBuf::from("src/mod200.rs")];
+        let bounded = map.bounded_json_document(&priority, "repomap --json --full");
+        let text = serde_json::to_string_pretty(&bounded).unwrap();
+        assert!(
+            text.len() <= REPOMAP_DOCUMENT_MAX_BYTES,
+            "bounded document is {} bytes",
+            text.len()
+        );
+        assert_eq!(bounded["root"], "/fixture");
+        assert_eq!(bounded["generation"], 7);
+        assert_eq!(bounded["totals"]["files"], 201);
+        assert_eq!(bounded["totals"]["symbols"], map.total_symbols());
+        assert_eq!(bounded["totals"]["blocks"], map.total_blocks());
+        assert_eq!(bounded["document_budget_bytes"], 8192);
+        assert_eq!(bounded["document_full"], "repomap --json --full");
+        assert!(
+            bounded["document_full_bytes"].as_u64().unwrap() as usize > REPOMAP_DOCUMENT_MAX_BYTES
+        );
+        let shown = bounded["files_shown"].as_u64().unwrap() as usize;
+        assert_eq!(shown, bounded["files"].as_object().unwrap().len());
+        assert!(shown < 201, "shown {shown}");
+        assert_eq!(bounded["document_omitted"]["files"]["dropped"], 201 - shown);
+        // The priority file keeps a symbol prefix (its full
+        // entry alone passes the budget); every other shown
+        // file keeps identity and counts only, so the omitted
+        // block/symbol counts reconcile exactly.
+        let priority_entry = &bounded["files"]["src/mod200.rs"];
+        let priority_symbols = priority_entry["symbols"].as_array().unwrap().len();
+        assert!(
+            (1..40).contains(&priority_symbols),
+            "priority symbols {priority_symbols}"
+        );
+        assert_eq!(priority_entry["symbols_total"], 40);
+        let mut detailed_blocks = 0usize;
+        let mut detailed_symbols = 0usize;
+        for (path, entry) in bounded["files"].as_object().unwrap() {
+            if let Some(blocks) = entry.get("blocks").and_then(|v| v.as_array()) {
+                detailed_blocks += blocks.len();
+            }
+            if let Some(symbols) = entry.get("symbols").and_then(|v| v.as_array()) {
+                detailed_symbols += symbols.len();
+            }
+            if entry.get("blocks").is_none() {
+                assert!(entry["blocks_total"].as_u64().unwrap() > 0, "{path}");
+                assert_eq!(entry["symbols_total"], 40, "{path}");
+            }
+        }
+        assert_eq!(
+            bounded["document_omitted"]["blocks"]["dropped"]
+                .as_u64()
+                .unwrap() as usize,
+            map.total_blocks() - detailed_blocks
+        );
+        assert_eq!(
+            bounded["document_omitted"]["symbols"]["dropped"]
+                .as_u64()
+                .unwrap() as usize,
+            map.total_symbols() - detailed_symbols
+        );
+
+        // Small map: byte-identical, no omission accounting.
+        let mut small = RepoMap::default();
+        small.add_file(Path::new("lib.rs"), "pub fn a() {}\n");
+        let bounded_small = small.bounded_json_document(&[], "repomap --json --full");
+        assert_eq!(
+            serde_json::to_string_pretty(&bounded_small).unwrap(),
+            serde_json::to_string_pretty(&serde_json::to_value(&small).unwrap()).unwrap()
+        );
+        assert!(bounded_small.get("document_omitted").is_none());
     }
 }

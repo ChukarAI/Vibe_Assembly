@@ -586,8 +586,12 @@ fn numeric_bounds_bind_or_refuse_never_reinterpret() {
             "--max-tokens",
         ),
         (
-            vec!["repomap", "--json", "--priority", "code.rs"],
+            vec!["repomap", "--json", "--full", "--priority", "code.rs"],
             "--priority",
+        ),
+        (
+            vec!["repomap", "--full", "--max-tokens", "10"],
+            "--max-tokens",
         ),
         (
             vec![
@@ -632,6 +636,86 @@ fn numeric_bounds_bind_or_refuse_never_reinterpret() {
         stdout.contains("\"status\": \"error\"") || stdout.contains("\"status\":\"error\""),
         "{stdout}"
     );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn repomap_json_bounded_by_default_full_exact() {
+    // ADR-639: `repomap --json` returned every block and
+    // symbol of every file (10,742,142 stdout bytes on this
+    // repo) while the text rendering beside it was already
+    // token-budgeted. The default document now fits 8192
+    // pretty-printed bytes with the omission counted and the
+    // exact retrieval named; --full is the exact document,
+    // --full without --json the exact text rendering, and a
+    // small map is byte-identical either way.
+    let base = std::env::temp_dir().join(format!("va-repomap-bounded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("src")).unwrap();
+    for i in 0..201 {
+        let mut content = String::new();
+        for j in 0..40 {
+            content.push_str(&format!(
+                "pub fn func_{i}_{j}(x: i32) -> i32 {{ x + {j} }}\n"
+            ));
+        }
+        std::fs::write(base.join(format!("src/mod{i:03}.rs")), content).unwrap();
+    }
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["repomap", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.len() <= 8192 + 1,
+        "default document is {} stdout bytes",
+        stdout.len()
+    );
+    assert!(stdout.contains("\"document_omitted\""), "{stdout}");
+    assert!(
+        stdout.contains("vibe-assembly repomap --json --full"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"files\": 201"), "{stdout}");
+
+    // A stated priority binds in the bounded document: the
+    // priority file keeps its full entry.
+    let (code, stdout, stderr) =
+        run_cli_full(&base, &["repomap", "--json", "--priority", "src/mod200.rs"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.len() <= 8192 + 1, "{}", stdout.len());
+    assert!(stdout.contains("func_200_0"), "{stdout}");
+
+    // --full is exact: every file, no omission accounting.
+    let (code, stdout, stderr) = run_cli_full(&base, &["repomap", "--json", "--full"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.len() > 8192, "{}", stdout.len());
+    assert!(stdout.contains("src/mod200.rs"), "full map truncated");
+    assert!(!stdout.contains("document_omitted"), "full map bounded");
+
+    // --full without --json is the exact text rendering.
+    let (code, stdout, stderr) = run_cli_full(&base, &["repomap", "--full"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("func_200_39"), "full text truncated");
+    assert!(stdout.len() > 8192, "{}", stdout.len());
+
+    // Small map: default and --full byte-identical.
+    let small = base.join("small");
+    std::fs::create_dir_all(&small).unwrap();
+    std::fs::write(small.join("lib.rs"), "pub fn a() {}\n").unwrap();
+    let (code, default_out, stderr) = run_cli_full(&small, &["repomap", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (code, full_out, stderr) = run_cli_full(&small, &["repomap", "--json", "--full"]);
+    assert_eq!(code, 0, "{stderr}");
+    // Byte-identical apart from the scan stamps two separate
+    // processes state.
+    let unstamped = |text: &str| {
+        text.lines()
+            .filter(|line| !line.contains("_at_ms"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(unstamped(&default_out), unstamped(&full_out));
+    assert!(!default_out.contains("document_omitted"), "{default_out}");
 
     let _ = std::fs::remove_dir_all(&base);
 }

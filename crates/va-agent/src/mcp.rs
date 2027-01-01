@@ -724,13 +724,18 @@ fn tool_catalog() -> Value {
                     "priority": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Priority file paths to render first (text format only; each entry must bind to a scanned file: root-relative as listed by the map, ./-prefixed, lexically normalisable, or absolute under the root; an entry matching no scanned file refuses -32602 naming it instead of dropping silently)"
+                        "description": "Priority file paths kept first (each entry must bind to a scanned file: root-relative as listed by the map, ./-prefixed, lexically normalisable, or absolute under the root; an entry matching no scanned file refuses -32602 naming it instead of dropping silently; refused beside full with format json)"
                     },
                     "format": {
                         "type": "string",
                         "enum": ["text", "json"],
                         "default": "text",
-                        "description": "text (default text): human rendering; json: the structured map, same shape as `vibe-assembly repomap --json`"
+                        "description": "text (default text): human rendering; json: the structured map, bounded by default to 8192 bytes with any omission counted (ADR-639), same shape as `vibe-assembly repomap --json`"
+                    },
+                    "full": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Exact unbounded map instead of the bounded default (default false, ADR-639)"
                     }
                 }
             }
@@ -4694,17 +4699,31 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 .get("format")
                 .and_then(|v| v.as_str())
                 .unwrap_or("text");
-            // ADR-342: the structured map is unbounded, so a
-            // stated budget or priority beside format json
-            // refuses instead of dropping silently.
+            let full = match args.get("full") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    json!({"code": -32602, "message": "`full` must be a boolean (default false: the bounded document, ADR-639)"})
+                })?,
+            };
+            // ADR-342: a stated bound binds or refuses.
+            // ADR-639: the structured map is bounded by
+            // default and full:true is the exact read, so a
+            // stated priority binds in the bounded document
+            // (kept first) and refuses only beside full with
+            // format json, where it would be ignored.
             if format == "json" && args.get("max_tokens").is_some() {
                 return Err(
-                    json!({"code": -32602, "message": "`max_tokens` bounds the text rendering only and would be ignored with format json, which returns the full structured map; drop `max_tokens` or use format text"}),
+                    json!({"code": -32602, "message": "`max_tokens` bounds the text rendering only and would be ignored with format json; drop `max_tokens` or use format text"}),
                 );
             }
-            if format == "json" && !priority_files.is_empty() {
+            if full && args.get("max_tokens").is_some() {
                 return Err(
-                    json!({"code": -32602, "message": "`priority` orders the text rendering only and would be ignored with format json, which returns the full structured map; drop `priority` or use format text"}),
+                    json!({"code": -32602, "message": "`max_tokens` would be ignored beside full:true, which renders the exact unbounded map; drop `max_tokens` or drop `full`"}),
+                );
+            }
+            if format == "json" && full && !priority_files.is_empty() {
+                return Err(
+                    json!({"code": -32602, "message": "`priority` would be ignored beside full:true with format json, which returns the full structured map; drop `priority` or drop `full` to keep priority files first in the bounded document"}),
                 );
             }
             if format != "text" && format != "json" {
@@ -4726,12 +4745,21 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 }
             };
             if format == "json" {
-                // Structured map, same shape as `vibe-assembly repomap --json`.
-                return Ok(tool_text(
-                    &serde_json::to_value(&repomap).unwrap_or(Value::Null),
-                ));
+                // Structured map, same shape as
+                // `vibe-assembly repomap --json`: bounded by
+                // default, exact beside full:true (ADR-639).
+                let document = if full {
+                    serde_json::to_value(&repomap).unwrap_or(Value::Null)
+                } else {
+                    repomap.bounded_json_document(
+                        &priority_files,
+                        "vibe_assembly_repomap with format json and full:true",
+                    )
+                };
+                return Ok(tool_text(&document));
             }
-            let rendered = repomap.render_within_budget(budget, &priority_files);
+            let rendered = repomap
+                .render_within_budget(if full { usize::MAX } else { budget }, &priority_files);
 
             Ok(json!({
                 "content": [{
@@ -6847,18 +6875,28 @@ mod tests {
         // ADR-342: format json returned the full structured map
         // while max_tokens and priority dropped silently, and a
         // huge max_tokens overflowed the render char limit.
+        // ADR-639: the json document is bounded by default, so
+        // priority binds in it and refuses only beside
+        // full:true, where it would be ignored.
         let root = mcp_temp_root("repomap-bounds");
         for args in [
             json!({"format": "json", "max_tokens": 10}),
-            json!({"format": "json", "priority": ["lib.rs"]}),
+            json!({"format": "json", "full": true, "priority": ["lib.rs"]}),
+            json!({"full": true, "max_tokens": 10}),
+            json!({"format": "json", "full": "yes"}),
         ] {
             let resp = call_tool(&root, "vibe_assembly_repomap", args);
             assert_eq!(resp["error"]["code"], -32602, "{resp}");
         }
-        // Survivors: plain json, budgeted text, and a huge
-        // budget saturates instead of panicking or wrapping.
+        // Survivors: plain json, priority kept first in the
+        // bounded json, exact full json, budgeted text, and a
+        // huge budget saturates instead of panicking or
+        // wrapping.
         for args in [
             json!({"format": "json"}),
+            json!({"format": "json", "priority": ["lib.rs"]}),
+            json!({"format": "json", "full": true}),
+            json!({"full": true}),
             json!({"max_tokens": 64}),
             json!({"max_tokens": 18446744073709551615u64}),
         ] {
@@ -6866,6 +6904,66 @@ mod tests {
             assert!(resp.get("error").is_none(), "{resp}");
             assert_eq!(resp["result"]["isError"], false, "{resp}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_repomap_json_bounded_by_default_full_exact() {
+        // ADR-639: format json returned the whole structured
+        // map (10,741,444 text bytes on this repo). The
+        // default now fits 8192 pretty-printed bytes with the
+        // omission counted and full:true named; full:true is
+        // exact, and a small map is unchanged.
+        let root = mcp_temp_root("repomap-bounded");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for i in 0..201 {
+            let mut content = String::new();
+            for j in 0..40 {
+                content.push_str(&format!(
+                    "pub fn func_{i}_{j}(x: i32) -> i32 {{ x + {j} }}\n"
+                ));
+            }
+            std::fs::write(root.join(format!("src/mod{i:03}.rs")), content).unwrap();
+        }
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_repomap",
+            json!({"format": "json", "priority": ["src/mod200.rs"]}),
+        );
+        assert!(resp.get("error").is_none(), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() <= 8192, "bounded text is {} bytes", text.len());
+        let doc: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(doc["totals"]["files"], 202);
+        assert!(
+            doc["document_omitted"]["files"]["dropped"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(
+            doc["document_full"],
+            "vibe_assembly_repomap with format json and full:true"
+        );
+        let priority_symbols = doc["files"]["src/mod200.rs"]["symbols"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert!(
+            (1..40).contains(&priority_symbols),
+            "priority symbols {priority_symbols}"
+        );
+
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_repomap",
+            json!({"format": "json", "full": true}),
+        );
+        assert!(resp.get("error").is_none(), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() > 8192, "full text is {} bytes", text.len());
+        assert!(text.contains("src/mod200.rs"), "full map truncated");
+        assert!(!text.contains("document_omitted"), "full map bounded");
         let _ = std::fs::remove_dir_all(&root);
     }
 
