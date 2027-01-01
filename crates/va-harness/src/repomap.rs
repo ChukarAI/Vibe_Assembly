@@ -165,6 +165,11 @@ pub const MAX_GRAPH_FILES: usize = 10_000;
 /// document carries since ADR-630.
 pub const REPOMAP_DOCUMENT_MAX_BYTES: usize = 8192;
 
+/// Default byte budget for a graph document (ADR-641), the
+/// same 8192 every other default agent-facing document
+/// carries since ADR-630.
+pub const GRAPH_DOCUMENT_MAX_BYTES: usize = 8192;
+
 /// Hostile-repo bounds (ADR-184). The scan used to follow
 /// symlinks (a link cycle exploded into thousands of duplicate
 /// entries; a link out of the workspace indexed outside files
@@ -5589,6 +5594,341 @@ pub fn render_graph_text(graph: &GraphData) -> String {
     out
 }
 
+/// Bound one graph document to GRAPH_DOCUMENT_MAX_BYTES
+/// pretty-printed bytes by default (ADR-641). The whole
+/// dependency graph printed unbounded on the CLI (348,088
+/// JSON stdout bytes on this repo, census wave 556): every
+/// node, edge, cycle, and dead-code candidate, while every
+/// other default agent-facing document already fits 8192.
+/// A document already inside the budget is returned
+/// unchanged, byte-identical. A larger one keeps the graph
+/// identity (fingerprint, generation, stamps, ambiguous
+/// count, stale reason, resolved outcome) and every section
+/// total, and keeps section detail as deterministic prefixes
+/// in stored order, allocated edges first, then nodes, then
+/// cycles, then dead-code candidates, so health detail is
+/// shed first and the edges that are the graph itself last.
+/// Nothing is shed silently: `document_omitted` counts every
+/// shed row per section (and shed stale/resolved-reason
+/// bytes when a reason prefix is kept), `document_full_bytes`
+/// states the unbounded size, `document_full` names the
+/// exact full retrieval, and shown/omitted counts reconcile
+/// to the totals. An explicit full read never calls this; it
+/// is the caller's own budget decision and stays exact.
+pub fn bounded_graph_document(
+    document: serde_json::Value,
+    full_retrieval: &str,
+) -> serde_json::Value {
+    let pretty_len = |value: &serde_json::Value| {
+        serde_json::to_string_pretty(value).map_or(usize::MAX, |text| text.len())
+    };
+    let full_bytes = pretty_len(&document);
+    if full_bytes <= GRAPH_DOCUMENT_MAX_BYTES {
+        return document;
+    }
+    // Keep order: edges, nodes, cycles, dead candidates.
+    const SECTIONS: [&str; 4] = ["edges", "nodes", "cycles", "dead_candidates"];
+    let rows: Vec<Vec<serde_json::Value>> = SECTIONS
+        .iter()
+        .map(|section| {
+            document
+                .get(section)
+                .and_then(|value| value.as_array())
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    let totals: Vec<usize> = rows.iter().map(Vec::len).collect();
+    // Placeholder accounting at its widest (the totals), so
+    // the exact counts written after selection can only
+    // shrink the document, never push it back over.
+    let candidate =
+        |shown: &[usize; 4], stale_reason: Option<&str>, resolved_reason: Option<&str>| {
+            let mut doc = document.clone();
+            for (index, section) in SECTIONS.iter().enumerate() {
+                doc[section] = serde_json::Value::Array(rows[index][..shown[index]].to_vec());
+                doc[format!("{section}_total")] = serde_json::json!(totals[index]);
+                doc[format!("{section}_shown")] = serde_json::json!(totals[index]);
+            }
+            if let Some(reason) = stale_reason {
+                doc["stale_reason"] = serde_json::json!(reason);
+            }
+            if let Some(reason) = resolved_reason {
+                doc["resolved"]["reason"] = serde_json::json!(reason);
+            }
+            let mut omitted = serde_json::json!({});
+            for (index, section) in SECTIONS.iter().enumerate() {
+                omitted[section] = serde_json::json!({ "dropped": totals[index], "unit": "items" });
+            }
+            doc["document_budget_bytes"] = serde_json::json!(GRAPH_DOCUMENT_MAX_BYTES);
+            doc["document_full_bytes"] = serde_json::json!(full_bytes);
+            doc["document_full"] = serde_json::json!(full_retrieval);
+            doc["document_omitted"] = omitted;
+            doc
+        };
+    // A stale or resolved reason alone past the budget keeps
+    // its prefix; the shed bytes join the omission count.
+    let stale_full = document
+        .get("stale_reason")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let resolved_full = document
+        .get("resolved")
+        .and_then(|value| value.get("reason"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let mut stale_keep = stale_full.as_ref().map_or(0, String::len);
+    let mut resolved_keep = resolved_full.as_ref().map_or(0, String::len);
+    fn trim_to(text: &str, keep: usize) -> &str {
+        let mut end = keep.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    }
+    while pretty_len(&candidate(
+        &[0; 4],
+        stale_full.as_deref().map(|text| trim_to(text, stale_keep)),
+        resolved_full
+            .as_deref()
+            .map(|text| trim_to(text, resolved_keep)),
+    )) > GRAPH_DOCUMENT_MAX_BYTES
+    {
+        if stale_keep > 0 {
+            stale_keep /= 2;
+        } else if resolved_keep > 0 {
+            resolved_keep /= 2;
+        } else {
+            break;
+        }
+    }
+    let stale_shown = stale_full.as_deref().map(|text| trim_to(text, stale_keep));
+    let resolved_shown = resolved_full
+        .as_deref()
+        .map(|text| trim_to(text, resolved_keep));
+    let stale_dropped = stale_full
+        .as_ref()
+        .map_or(0, |text| text.len() - stale_shown.map_or(0, str::len));
+    let resolved_dropped = resolved_full
+        .as_ref()
+        .map_or(0, |text| text.len() - resolved_shown.map_or(0, str::len));
+
+    let mut shown = [0usize; 4];
+    for index in 0..SECTIONS.len() {
+        let (mut lo, mut hi) = (0usize, totals[index]);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let mut trial = shown;
+            trial[index] = mid;
+            if pretty_len(&candidate(&trial, stale_shown, resolved_shown))
+                <= GRAPH_DOCUMENT_MAX_BYTES
+            {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        shown[index] = lo;
+    }
+    let mut doc = candidate(&shown, stale_shown, resolved_shown);
+    for (index, section) in SECTIONS.iter().enumerate() {
+        doc[format!("{section}_shown")] = serde_json::json!(shown[index]);
+        doc["document_omitted"][section]["dropped"] =
+            serde_json::json!(totals[index] - shown[index]);
+    }
+    if stale_dropped > 0 {
+        doc["document_omitted"]["stale_reason"] =
+            serde_json::json!({ "dropped": stale_dropped, "unit": "bytes" });
+    }
+    if resolved_dropped > 0 {
+        doc["document_omitted"]["resolved_reason"] =
+            serde_json::json!({ "dropped": resolved_dropped, "unit": "bytes" });
+    }
+    doc
+}
+
+/// Render graph data as compact text bounded to
+/// GRAPH_DOCUMENT_MAX_BYTES by default (ADR-641), the human
+/// twin of `bounded_graph_document`: the unbounded render
+/// was 98,827 stdout bytes on this repo. A render already
+/// inside the budget is returned unchanged, byte-identical.
+/// A larger one keeps the header identity and the cycle /
+/// dead-candidate total lines, keeps detail lines as
+/// deterministic prefixes allocated group summary first,
+/// then edges, then cycles, then dead-code candidates (the
+/// existing 20-cycle / 50-candidate detail ceilings still
+/// apply), and ends with one omission line counting every
+/// shed group, edge, cycle, and candidate beside the exact
+/// full retrieval, so shown plus omitted reconciles to each
+/// total. An explicit full read never calls this.
+pub fn render_graph_text_bounded(graph: &GraphData, full_retrieval: &str) -> String {
+    let full = render_graph_text(graph);
+    if full.len() <= GRAPH_DOCUMENT_MAX_BYTES {
+        return full;
+    }
+    let age_s = if graph.updated_at_ms == 0 {
+        0
+    } else {
+        graph_now_ms().saturating_sub(graph.updated_at_ms) / 1000
+    };
+    let header = |stale_reason: Option<&str>| {
+        format!(
+            "graph: {} files, {} file edges, {} ambiguous symbol edges (no target claimed), generation {}, age {}s{}\n",
+            graph.nodes.len(),
+            graph.edges.len(),
+            graph.ambiguous_edges,
+            graph.generation,
+            age_s,
+            match stale_reason {
+                Some(reason) => format!(", STALE: {reason}"),
+                None => String::new(),
+            }
+        )
+    };
+    let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
+    for node in &graph.nodes {
+        *groups.entry(node.group.as_str()).or_default() += 1;
+    }
+    let group_lines: Vec<String> = groups
+        .iter()
+        .map(|(group, count)| format!("  {group}: {count} files\n"))
+        .collect();
+    let edge_lines: Vec<String> = graph
+        .edges
+        .iter()
+        .map(|edge| {
+            format!(
+                "{} -> {} ({}, {}, x{})\n",
+                edge.from,
+                edge.to,
+                edge.kind.as_str(),
+                edge.confidence.as_str(),
+                edge.count
+            )
+        })
+        .collect();
+    let cycle_lines: Vec<String> = graph
+        .cycles
+        .iter()
+        .take(20)
+        .map(|cycle| format!("  cycle: {{{}}}\n", cycle.join(", ")))
+        .collect();
+    let candidate_lines: Vec<String> = graph
+        .dead_candidates
+        .iter()
+        .take(50)
+        .map(|candidate| {
+            format!(
+                "  candidate: {}:{} ({}){}\n",
+                candidate.file,
+                candidate.name,
+                candidate.kind.as_str(),
+                if candidate.ambiguous_inbound > 0 {
+                    format!(
+                        " [ambiguous inbound x{}, target not claimed]",
+                        candidate.ambiguous_inbound
+                    )
+                } else {
+                    String::new()
+                }
+            )
+        })
+        .collect();
+    let cycles_header = format!(
+        "dependency cycles: {} (strongly connected file sets, exact/resolved import edges only)\n",
+        graph.cycles.len()
+    );
+    let candidates_header = format!(
+        "dead-code candidates: {} (zero exact/resolved inbound, not main/pub/test; candidates only, never proven dead)\n",
+        graph.dead_candidates.len()
+    );
+    // Totals at their widest in the omission placeholder, so
+    // the exact counts written after selection can only
+    // shrink the render, never push it back over.
+    let omission = |shown: &[usize; 4], stale_dropped: usize| {
+        format!(
+            "(graph document bounded to {GRAPH_DOCUMENT_MAX_BYTES} bytes: {} of {} groups omitted, {} of {} edges omitted, {} of {} cycles omitted, {} of {} dead-code candidates omitted{}; exact graph: {full_retrieval})\n",
+            group_lines.len() - shown[0],
+            group_lines.len(),
+            edge_lines.len() - shown[1],
+            edge_lines.len(),
+            graph.cycles.len() - shown[2],
+            graph.cycles.len(),
+            graph.dead_candidates.len() - shown[3],
+            graph.dead_candidates.len(),
+            if stale_dropped > 0 {
+                format!(", {stale_dropped} stale-reason bytes omitted")
+            } else {
+                String::new()
+            }
+        )
+    };
+    let sections: [&Vec<String>; 4] = [&group_lines, &edge_lines, &cycle_lines, &candidate_lines];
+    let render = |shown: &[usize; 4], stale_reason: Option<&str>, stale_dropped: usize| {
+        let mut out = header(stale_reason);
+        for line in &group_lines[..shown[0]] {
+            out.push_str(line);
+        }
+        for line in &edge_lines[..shown[1]] {
+            out.push_str(line);
+        }
+        out.push_str(&cycles_header);
+        for line in &cycle_lines[..shown[2]] {
+            out.push_str(line);
+        }
+        out.push_str(&candidates_header);
+        for line in &candidate_lines[..shown[3]] {
+            out.push_str(line);
+        }
+        out.push_str(&omission(shown, stale_dropped));
+        out
+    };
+    // A stale reason alone past the budget keeps its prefix;
+    // the shed bytes are counted in the omission line.
+    let stale_full = graph.stale_reason.as_deref();
+    let mut stale_keep = stale_full.map_or(0, str::len);
+    let stale_prefix = |keep: usize| {
+        stale_full.map(|text| {
+            let mut end = keep.min(text.len());
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &text[..end]
+        })
+    };
+    while stale_keep > 0
+        && render(
+            &[0; 4],
+            stale_prefix(stale_keep),
+            stale_full.map_or(0, |text| {
+                text.len() - stale_prefix(stale_keep).map_or(0, str::len)
+            }),
+        )
+        .len()
+            > GRAPH_DOCUMENT_MAX_BYTES
+    {
+        stale_keep /= 2;
+    }
+    let stale_shown = stale_prefix(stale_keep);
+    let stale_dropped = stale_full.map_or(0, |text| text.len() - stale_shown.map_or(0, str::len));
+    let mut shown = [0usize; 4];
+    for index in 0..sections.len() {
+        let (mut lo, mut hi) = (0usize, sections[index].len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let mut trial = shown;
+            trial[index] = mid;
+            if render(&trial, stale_shown, stale_dropped).len() <= GRAPH_DOCUMENT_MAX_BYTES {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        shown[index] = lo;
+    }
+    render(&shown, stale_shown, stale_dropped)
+}
+
 /// Trait method names that are entry points via dispatch;
 /// dead-code candidacy never applies (ADR-100).
 const TRAIT_METHOD_NAMES: &[&str] = &[
@@ -7499,6 +7839,146 @@ mod edge_tests {
         assert!(graph.nodes.iter().all(|n| n.group == "src"));
         let text = render_graph_text(&graph);
         assert!(text.contains("ambiguous"), "{text}");
+    }
+
+    #[test]
+    fn bounded_graph_document_fits_budget_counts_omitted_keeps_identity() {
+        // ADR-641: the whole graph printed unbounded (348,088
+        // JSON / 98,827 human stdout bytes on this repo). The
+        // bounded default fits 8192 bytes on both shapes,
+        // keeps identity and every section total, allocates
+        // detail edges first and health detail last with each
+        // omission counted beside the exact retrieval, and a
+        // small graph is byte-identical on both shapes.
+        let nodes: Vec<serde_json::Value> = (0..201)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("src/mod_{i}.rs"),
+                    "group": "src",
+                    "symbols": 3,
+                })
+            })
+            .collect();
+        let edges: Vec<serde_json::Value> = (0..201)
+            .map(|i| {
+                serde_json::json!({
+                    "from": format!("src/mod_{i}.rs"),
+                    "to": format!("src/mod_{}.rs", (i + 1) % 201),
+                    "kind": "call",
+                    "confidence": "exact",
+                    "count": 1,
+                })
+            })
+            .collect();
+        let candidates: Vec<serde_json::Value> = (0..201)
+            .map(|i| {
+                serde_json::json!({
+                    "name": format!("unused_{i}"),
+                    "file": format!("src/mod_{i}.rs"),
+                    "kind": "function",
+                    "ambiguous_inbound": 0,
+                })
+            })
+            .collect();
+        let document = serde_json::json!({
+            "nodes": nodes,
+            "edges": edges,
+            "ambiguous_edges": 7,
+            "fingerprint": 42,
+            "generation": 1,
+            "updated_at_ms": 1000,
+            "checked_at_ms": 1000,
+            "dead_candidates": candidates,
+            "cycles": [["src/mod_0.rs", "src/mod_1.rs"]],
+        });
+        let bounded = bounded_graph_document(document.clone(), "vibe-assembly graph --json --full");
+        let text = serde_json::to_string_pretty(&bounded).unwrap();
+        assert!(
+            text.len() <= GRAPH_DOCUMENT_MAX_BYTES,
+            "bounded document is {} bytes",
+            text.len()
+        );
+        assert_eq!(bounded["fingerprint"], 42);
+        assert_eq!(bounded["ambiguous_edges"], 7);
+        assert_eq!(bounded["document_budget_bytes"], 8192);
+        assert_eq!(
+            bounded["document_full"],
+            "vibe-assembly graph --json --full"
+        );
+        assert_eq!(
+            bounded["document_full_bytes"].as_u64().unwrap() as usize,
+            serde_json::to_string_pretty(&document).unwrap().len()
+        );
+        for section in ["nodes", "edges", "cycles", "dead_candidates"] {
+            let total = bounded[format!("{section}_total")].as_u64().unwrap() as usize;
+            let shown = bounded[format!("{section}_shown")].as_u64().unwrap() as usize;
+            assert_eq!(
+                shown,
+                bounded[section].as_array().unwrap().len(),
+                "{section}"
+            );
+            assert_eq!(
+                bounded["document_omitted"][section]["dropped"]
+                    .as_u64()
+                    .unwrap() as usize,
+                total - shown,
+                "{section} counts do not reconcile"
+            );
+        }
+        // Edges are allocated first: some survive, and the
+        // prefix is the stored order, never a re-ranked subset.
+        let edges_shown = bounded["edges_shown"].as_u64().unwrap() as usize;
+        assert!((1..201).contains(&edges_shown), "edges shown {edges_shown}");
+        assert_eq!(bounded["edges"][0], document["edges"][0]);
+        assert_eq!(
+            bounded["edges"][edges_shown - 1],
+            document["edges"][edges_shown - 1]
+        );
+
+        // Human twin: same bound, header identity and totals
+        // kept, omission counted with the retrieval named.
+        let graph: GraphData = serde_json::from_value(document.clone()).unwrap();
+        let human = render_graph_text_bounded(&graph, "vibe-assembly graph --full");
+        assert!(
+            human.len() <= GRAPH_DOCUMENT_MAX_BYTES,
+            "bounded human is {} bytes",
+            human.len()
+        );
+        assert!(
+            human.starts_with("graph: 201 files, 201 file edges, 7 ambiguous"),
+            "{human}"
+        );
+        assert!(human.contains("edges omitted"), "{human}");
+        assert!(
+            human.contains("exact graph: vibe-assembly graph --full)"),
+            "{human}"
+        );
+        assert!(human.contains("dead-code candidates: 201"), "{human}");
+
+        // Small graph: byte-identical on both shapes, no
+        // omission accounting.
+        let small = serde_json::json!({
+            "nodes": [{"id": "a.rs", "group": ".", "symbols": 1}],
+            "edges": [],
+            "ambiguous_edges": 0,
+            "fingerprint": 1,
+            "generation": 1,
+            "updated_at_ms": 0,
+            "checked_at_ms": 0,
+            "dead_candidates": [],
+            "cycles": [],
+        });
+        let bounded_small = bounded_graph_document(small.clone(), "exact retrieval");
+        assert_eq!(
+            serde_json::to_string_pretty(&bounded_small).unwrap(),
+            serde_json::to_string_pretty(&small).unwrap()
+        );
+        assert!(bounded_small.get("document_omitted").is_none());
+        let small_graph: GraphData = serde_json::from_value(small).unwrap();
+        assert_eq!(
+            render_graph_text_bounded(&small_graph, "exact retrieval"),
+            render_graph_text(&small_graph)
+        );
     }
 
     #[test]

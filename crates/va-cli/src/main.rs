@@ -393,12 +393,20 @@ enum Command {
     },
     /// Output the dependency graph (import/call edges, ADR-082;
     /// cycles + dead-code candidates, ADR-100; a
-    /// secret-denylisted file is never indexed, ADR-485)
+    /// secret-denylisted file is never indexed, ADR-485),
+    /// bounded by default to 8192 bytes with any omission
+    /// counted, --full exact (ADR-641)
     Graph {
-        /// Emit machine-readable JSON (nodes, edges, groups,
+        /// Emit machine-readable JSON (nodes, edges,
         /// dead_candidates, cycles)
         #[arg(long)]
         json: bool,
+        /// Exact unbounded graph document on either shape
+        /// (the default is bounded to 8192 bytes with any
+        /// omission counted, ADR-641; refused beside `path`
+        /// and `export-diagram`)
+        #[arg(long)]
+        full: bool,
         /// Try rust-analyzer SCIP for type-resolved edges first
         /// (time-boxed; falls back to text edges with the reason;
         /// --json states the outcome in a `resolved` field)
@@ -1549,6 +1557,7 @@ fn real_main() -> ExitCode {
         }
         Some(Command::Graph {
             json,
+            full,
             resolved,
             action,
         }) => {
@@ -1557,6 +1566,7 @@ fn real_main() -> ExitCode {
                 &root,
                 cli.root.as_deref(),
                 cli.json || *json,
+                *full,
                 *resolved,
                 action.as_ref(),
             );
@@ -5920,9 +5930,33 @@ fn run_graph(
     root: &Path,
     stated_root: Option<&Path>,
     json: bool,
+    full: bool,
     resolved: bool,
     action: Option<&GraphAction>,
 ) -> ExitCode {
+    // ADR-641: --full states the exact graph document; beside
+    // a subcommand that prints no graph document it would be
+    // ignored, so it refuses by name like --resolved beside
+    // export-diagram (ADR-341).
+    if full {
+        match action {
+            Some(GraphAction::Path { .. }) => {
+                return refuse(
+                    json,
+                    2,
+                    "--full applies to the graph document only and would be ignored beside `graph path`; drop --full or drop path",
+                );
+            }
+            Some(GraphAction::ExportDiagram { .. }) => {
+                return refuse(
+                    json,
+                    2,
+                    "--full applies to the graph document only and would be ignored beside `graph export-diagram`; drop --full or drop export-diagram",
+                );
+            }
+            None => {}
+        }
+    }
     // ADR-342: the stated hop bound binds or refuses; values
     // outside 1..=8 used to clamp silently.
     if let Some(GraphAction::Path { max_hops, .. }) = action {
@@ -5953,8 +5987,9 @@ fn run_graph(
         return run_export_diagram(root, out.as_deref(), check.as_deref(), json);
     }
     use va_harness::repomap::{
-        load_graph_cache, render_graph_text, resolve_rust_analyzer_timeout_ms, rust_analyzer_edges,
-        store_graph_cache, RepoMap, RUST_ANALYZER_TIMEOUT_ENV,
+        bounded_graph_document, load_graph_cache, render_graph_text, render_graph_text_bounded,
+        resolve_rust_analyzer_timeout_ms, rust_analyzer_edges, store_graph_cache, RepoMap,
+        RUST_ANALYZER_TIMEOUT_ENV,
     };
     let repomap = RepoMap::scan(root);
     let fingerprint = repomap.fingerprint();
@@ -6116,11 +6151,26 @@ fn run_graph(
         };
     }
     let graph = repomap.graph(&resolved_edges);
+    // ADR-641: the default graph document is bounded to
+    // 8192 bytes on both shapes (348,088 JSON / 98,827 human
+    // stdout bytes unbounded on this repo); --full is the
+    // caller's own budget decision and prints it exact. The
+    // named retrieval restates --resolved when the caller
+    // stated it, so it retrieves this same graph.
+    let resolved_suffix = if resolved { " --resolved" } else { "" };
     if json {
         let mut doc = serde_json::to_value(&graph).unwrap_or_default();
         if let Some(outcome) = &resolved_outcome {
             doc["resolved"] = outcome.clone();
         }
+        let doc = if full {
+            doc
+        } else {
+            bounded_graph_document(
+                doc,
+                &format!("vibe-assembly graph --json --full{resolved_suffix}"),
+            )
+        };
         match serde_json::to_string_pretty(&doc) {
             Ok(text) => {
                 println!("{text}");
@@ -6131,8 +6181,17 @@ fn run_graph(
                 ExitCode::from(1)
             }
         }
-    } else {
+    } else if full {
         print!("{}", render_graph_text(&graph));
+        ExitCode::SUCCESS
+    } else {
+        print!(
+            "{}",
+            render_graph_text_bounded(
+                &graph,
+                &format!("vibe-assembly graph --full{resolved_suffix}")
+            )
+        );
         ExitCode::SUCCESS
     }
 }

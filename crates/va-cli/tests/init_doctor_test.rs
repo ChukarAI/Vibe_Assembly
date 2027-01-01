@@ -3663,6 +3663,127 @@ fn blocks_bounded_by_default_full_exact() {
 }
 
 #[test]
+fn graph_bounded_by_default_full_exact() {
+    // ADR-641: `graph` printed the whole dependency graph
+    // unbounded on both shapes (348,088 JSON / 98,827 human
+    // stdout bytes on this repo). The default now fits 8192
+    // bytes keeping identity and totals with every omission
+    // counted and --full named, --full is exact on both
+    // shapes, --full beside `path` / `export-diagram` refuses
+    // instead of dropping, and a small graph is unchanged.
+    let base = std::env::temp_dir().join(format!("va-graph-bounded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    for i in 0..60 {
+        let mut content =
+            format!("pub fn func_{i}() {{}}\nfn unused_{i}() {{}}\npub fn call_{i}() {{\n");
+        for j in 0..60 {
+            content.push_str(&format!("    func_{j}();\n"));
+        }
+        content.push_str("}\n");
+        std::fs::write(base.join(format!("mod_{i}.rs")), &content).unwrap();
+    }
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["graph", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.len() <= 8192,
+        "bounded JSON is {} bytes",
+        stdout.len()
+    );
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["edges_total"], 60 * 59, "{doc}");
+    assert_eq!(doc["nodes_total"], 60, "{doc}");
+    assert_eq!(doc["dead_candidates_total"], 60, "{doc}");
+    assert_eq!(doc["cycles_total"], 0, "{doc}");
+    assert!(doc["fingerprint"].as_u64().is_some(), "{doc}");
+    assert_eq!(doc["document_budget_bytes"], 8192, "{doc}");
+    assert_eq!(
+        doc["document_full"], "vibe-assembly graph --json --full",
+        "{doc}"
+    );
+    assert!(doc["document_full_bytes"].as_u64().unwrap() > 8192, "{doc}");
+    for section in ["nodes", "edges", "cycles", "dead_candidates"] {
+        let total = doc[format!("{section}_total")].as_u64().unwrap() as usize;
+        let shown = doc[format!("{section}_shown")].as_u64().unwrap() as usize;
+        assert_eq!(shown, doc[section].as_array().unwrap().len(), "{section}");
+        assert_eq!(
+            doc["document_omitted"][section]["dropped"]
+                .as_u64()
+                .unwrap() as usize,
+            total - shown,
+            "{section} counts do not reconcile"
+        );
+    }
+    let edges_shown = doc["edges_shown"].as_u64().unwrap() as usize;
+    assert!(edges_shown > 0 && edges_shown < 60 * 59, "{doc}");
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["graph"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.len() <= 8192,
+        "bounded human is {} bytes",
+        stdout.len()
+    );
+    assert!(
+        stdout.starts_with("graph: 60 files, 3540 file edges,"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("edges omitted"), "{stdout}");
+    assert!(
+        stdout.contains("exact graph: vibe-assembly graph --full)"),
+        "{stdout}"
+    );
+
+    // --full is exact on both shapes.
+    let (code, stdout, stderr) = run_cli_full(&base, &["graph", "--json", "--full"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.len() > 8192, "full JSON is {} bytes", stdout.len());
+    let full_doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(full_doc["edges"].as_array().unwrap().len(), 60 * 59);
+    assert_eq!(full_doc["nodes"].as_array().unwrap().len(), 60);
+    assert!(full_doc.get("document_omitted").is_none(), "{stdout}");
+    assert!(full_doc.get("edges_total").is_none(), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["graph", "--full"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.len() > 8192, "full human is {} bytes", stdout.len());
+    assert!(!stdout.contains("edges omitted"), "full human bounded");
+    assert!(
+        stdout.contains("dead-code candidates: 60"),
+        "full human truncated"
+    );
+
+    // --full beside a subcommand that cannot honour it refuses.
+    for args in [
+        vec!["graph", "--full", "path", "func_0", "func_1"],
+        vec!["graph", "--full", "export-diagram"],
+    ] {
+        let (code, stdout, stderr) = run_cli_full(&base, &args);
+        assert_eq!(code, 2, "{args:?} {stdout} {stderr}");
+        assert!(
+            stdout.contains("--full") || stderr.contains("--full"),
+            "{args:?} {stdout} {stderr}"
+        );
+    }
+
+    // Small graph: unchanged, no omission accounting.
+    let small = base.join("small");
+    std::fs::create_dir_all(&small).unwrap();
+    std::fs::write(small.join("a.rs"), "pub fn aye() { bee(); }\n").unwrap();
+    std::fs::write(small.join("b.rs"), "pub fn bee() {}\n").unwrap();
+    let (code, stdout, stderr) = run_cli_full(&small, &["graph", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(!stdout.contains("document_omitted"), "{stdout}");
+    assert!(!stdout.contains("edges_total"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&small, &["graph"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("a.rs -> b.rs"), "{stdout}");
+    assert!(!stdout.contains("omitted"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn broken_ai_marker_refuses_by_name_instead_of_absent() {
     // ADR-477: a `.ai` that exists but is not a directory (a
     // regular file, a symlink to a file, a dangling symlink)

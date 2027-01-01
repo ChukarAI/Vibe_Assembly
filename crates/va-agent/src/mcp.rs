@@ -1061,12 +1061,13 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_graph_health",
-            "description": "Graph health (ADR-100) over text edges: dependency cycles (strongly connected file sets over exact/resolved import edges) and dead-code CANDIDATES (zero exact/resolved inbound, not an entry point — candidates only, never claimed dead; macros, reflection, FFI, trait dispatch, and external callers are invisible to text edges). Ambiguous edges are counted, never given a target; per-candidate ambiguous inbound is stated. Output is bounded with totals and omissions stated. SCIP-resolved edges are not consulted. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Graph health (ADR-100) over text edges: dependency cycles (strongly connected file sets over exact/resolved import edges) and dead-code CANDIDATES (zero exact/resolved inbound, not an entry point — candidates only, never claimed dead; macros, reflection, FFI, trait dispatch, and external callers are invisible to text edges). Ambiguous edges are counted, never given a target; per-candidate ambiguous inbound is stated. The default document is bounded to 8192 bytes with any omission counted and the exact retrieval named (ADR-641); full:true returns every cycle and candidate exact, and a stated max_cycles/max_candidates binds exactly that many, while full beside a stated count refuses. SCIP-resolved edges are not consulted. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "max_cycles": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20, "description": "Max cycles returned (1..=200, default 20)" },
-                    "max_candidates": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Max dead-code candidates returned (1..=500, default 50)" }
+                    "max_cycles": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20, "description": "Max cycles returned (1..=200, default 20); a stated count binds exactly" },
+                    "max_candidates": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Max dead-code candidates returned (1..=500, default 50); a stated count binds exactly" },
+                    "full": { "type": "boolean", "default": false, "description": "Exact unbounded health document instead of the bounded default (default false, ADR-641); refuses beside a stated max count" }
                 }
             }
         },
@@ -1677,7 +1678,7 @@ fn tool_summary(name: &str) -> &'static str {
             "Import a sync bundle; requires confirm:true, inspect first. [workspace]"
         }
         "vibe_assembly_graph_health" => {
-            "Import-edge cycles and dead-code candidates (never claimed dead). [workspace]"
+            "Import-edge cycles and dead-code candidates, never claimed dead (bounded; full:true exact). [workspace]"
         }
         "vibe_assembly_explore" => {
             "Cheap exploration: byte-budgeted module map plus hub symbols, no file contents; switch on next_action. [workspace]"
@@ -5646,6 +5647,22 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             Ok(tool_text(&doc))
         }
         "vibe_assembly_graph_health" => {
+            let full = match args.get("full") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    json!({"code": -32602, "message": "`full` must be a boolean (default false: the bounded health document, ADR-641)"})
+                })?,
+            };
+            let stated_cycles = args.get("max_cycles").is_some();
+            let stated_candidates = args.get("max_candidates").is_some();
+            if full && (stated_cycles || stated_candidates) {
+                // ADR-641: full states every row; a stated max
+                // count beside it would be ignored or would
+                // silently win, so the pair refuses by name.
+                return Err(
+                    json!({"code": -32602, "message": "`full` returns every cycle and candidate and cannot bind beside a stated `max_cycles`/`max_candidates`; drop the count for the exact document, or drop `full` for exactly that many"}),
+                );
+            }
             let r = workspace_root(root, start, name)?;
             let max_cycles = mcp_bounded_count_arg(args, "max_cycles", 20, 200)?;
             let max_candidates = mcp_bounded_count_arg(args, "max_candidates", 50, 500)?;
@@ -5655,53 +5672,156 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             // an MCP call, and the report says so.
             let graph = repomap.graph(&[]);
             let cycles_total = graph.cycles.len();
-            let cycles: Vec<Value> = graph
-                .cycles
-                .iter()
-                .take(max_cycles)
-                .map(|cycle| json!(cycle))
-                .collect();
             let candidates_total = graph.dead_candidates.len();
             let ambiguous_inbound_total: usize = graph
                 .dead_candidates
                 .iter()
                 .map(|candidate| candidate.ambiguous_inbound)
                 .sum();
-            let candidates: Vec<Value> = graph
-                .dead_candidates
-                .iter()
-                .take(max_candidates)
-                .map(|candidate| {
-                    json!({
-                        "name": candidate.name,
-                        "file": candidate.file,
-                        "kind": candidate.kind,
-                        "ambiguous_inbound": candidate.ambiguous_inbound,
+            let health_doc = |cycles_shown: usize, candidates_shown: usize| {
+                let cycles: Vec<Value> = graph
+                    .cycles
+                    .iter()
+                    .take(cycles_shown)
+                    .map(|cycle| json!(cycle))
+                    .collect();
+                let candidates: Vec<Value> = graph
+                    .dead_candidates
+                    .iter()
+                    .take(candidates_shown)
+                    .map(|candidate| {
+                        json!({
+                            "name": candidate.name,
+                            "file": candidate.file,
+                            "kind": candidate.kind,
+                            "ambiguous_inbound": candidate.ambiguous_inbound,
+                        })
                     })
+                    .collect();
+                json!({
+                    "files": repomap.total_files(),
+                    "symbols": repomap.total_symbols(),
+                    "ambiguous_edges": graph.ambiguous_edges,
+                    "edges": "text edges only; SCIP-resolved edges not consulted",
+                    "stale_reason": graph.stale_reason,
+                    "cycles": {
+                        "total": cycles_total,
+                        "shown": cycles.len(),
+                        "omitted": cycles_total - cycles.len(),
+                        "basis": "strongly connected file sets over exact/resolved import edges only",
+                        "items": cycles,
+                    },
+                    "dead_code_candidates": {
+                        "total": candidates_total,
+                        "shown": candidates.len(),
+                        "omitted": candidates_total - candidates.len(),
+                        "ambiguous_inbound_total": ambiguous_inbound_total,
+                        "note": "candidates only — never claimed dead; macros, reflection, FFI, trait dispatch, and external callers are invisible to text edges, and ambiguous inbound targets are counted, not claimed",
+                        "items": candidates,
+                    },
                 })
-                .collect();
-            Ok(tool_text(&json!({
-                "files": repomap.total_files(),
-                "symbols": repomap.total_symbols(),
-                "ambiguous_edges": graph.ambiguous_edges,
-                "edges": "text edges only; SCIP-resolved edges not consulted",
-                "stale_reason": graph.stale_reason,
-                "cycles": {
-                    "total": cycles_total,
-                    "shown": cycles.len(),
-                    "omitted": cycles_total - cycles.len(),
-                    "basis": "strongly connected file sets over exact/resolved import edges only",
-                    "items": cycles,
-                },
-                "dead_code_candidates": {
-                    "total": candidates_total,
-                    "shown": candidates.len(),
-                    "omitted": candidates_total - candidates.len(),
-                    "ambiguous_inbound_total": ambiguous_inbound_total,
-                    "note": "candidates only — never claimed dead; macros, reflection, FFI, trait dispatch, and external callers are invisible to text edges, and ambiguous inbound targets are counted, not claimed",
-                    "items": candidates,
-                },
-            })))
+            };
+            if full {
+                // The exact unbounded health document: every
+                // cycle and candidate, no omission accounting.
+                return Ok(tool_text(&health_doc(cycles_total, candidates_total)));
+            }
+            if stated_cycles || stated_candidates {
+                // A stated count is the caller's own budget
+                // decision and binds exactly, as before.
+                return Ok(tool_text(&health_doc(max_cycles, max_candidates)));
+            }
+            // ADR-641: the default health document fits 8192
+            // pretty-printed bytes. Its row counts were
+            // already bounded (20 cycles / 50 candidates) but
+            // its bytes were not (9,297 text bytes on this
+            // repo). Candidate detail is shed first, then
+            // cycle detail, as deterministic prefixes; totals
+            // and identity are never shed, every omission is
+            // counted, and full:true is named. A document
+            // already inside the budget is unchanged.
+            let pretty_len = |value: &Value| {
+                serde_json::to_string_pretty(value).map_or(usize::MAX, |text| text.len())
+            };
+            let mut doc = health_doc(max_cycles, max_candidates);
+            if pretty_len(&doc) <= va_harness::repomap::GRAPH_DOCUMENT_MAX_BYTES {
+                return Ok(tool_text(&doc));
+            }
+            let full_bytes = pretty_len(&health_doc(cycles_total, candidates_total));
+            let bounded_doc = |cycles_shown: usize,
+                               candidates_shown: usize,
+                               stale_reason: Option<&str>| {
+                let mut doc = health_doc(cycles_shown, candidates_shown);
+                if let Some(reason) = stale_reason {
+                    doc["stale_reason"] = json!(reason);
+                }
+                doc["document_budget_bytes"] = json!(va_harness::repomap::GRAPH_DOCUMENT_MAX_BYTES);
+                doc["document_full_bytes"] = json!(full_bytes);
+                doc["document_full"] = json!("vibe_assembly_graph_health with full:true");
+                doc["document_omitted"] = json!({
+                    "cycles": { "dropped": cycles_total, "unit": "items" },
+                    "dead_code_candidates": { "dropped": candidates_total, "unit": "items" },
+                });
+                doc
+            };
+            // A stale reason alone past the budget keeps its
+            // prefix; the shed bytes join the omission count.
+            let stale_full = graph.stale_reason.as_deref();
+            let mut stale_keep = stale_full.map_or(0, str::len);
+            let stale_prefix = |keep: usize| {
+                stale_full.map(|text| {
+                    let mut end = keep.min(text.len());
+                    while end > 0 && !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    &text[..end]
+                })
+            };
+            while stale_keep > 0
+                && pretty_len(&bounded_doc(0, 0, stale_prefix(stale_keep)))
+                    > va_harness::repomap::GRAPH_DOCUMENT_MAX_BYTES
+            {
+                stale_keep /= 2;
+            }
+            let stale_shown = stale_prefix(stale_keep);
+            let stale_dropped =
+                stale_full.map_or(0, |text| text.len() - stale_shown.map_or(0, str::len));
+            // Candidate detail is shed first: the longest
+            // cycle prefix that fits is kept first, then the
+            // longest candidate prefix beside it.
+            let (mut lo, mut hi) = (0usize, max_cycles.min(cycles_total));
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if pretty_len(&bounded_doc(mid, 0, stale_shown))
+                    <= va_harness::repomap::GRAPH_DOCUMENT_MAX_BYTES
+                {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let cycles_shown = lo;
+            let (mut lo, mut hi) = (0usize, max_candidates.min(candidates_total));
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if pretty_len(&bounded_doc(cycles_shown, mid, stale_shown))
+                    <= va_harness::repomap::GRAPH_DOCUMENT_MAX_BYTES
+                {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let candidates_shown = lo;
+            doc = bounded_doc(cycles_shown, candidates_shown, stale_shown);
+            doc["document_omitted"]["cycles"]["dropped"] = json!(cycles_total - cycles_shown);
+            doc["document_omitted"]["dead_code_candidates"]["dropped"] =
+                json!(candidates_total - candidates_shown);
+            if stale_dropped > 0 {
+                doc["document_omitted"]["stale_reason"] =
+                    json!({ "dropped": stale_dropped, "unit": "bytes" });
+            }
+            Ok(tool_text(&doc))
         }
         "vibe_assembly_explore" => {
             let r = workspace_root(root, start, name)?;
@@ -7061,6 +7181,90 @@ mod tests {
         let small: Value = serde_json::from_str(text).unwrap();
         assert!(small.is_array(), "small list gained a wrapper: {text}");
         assert!(!text.contains("document_omitted"), "small list bounded");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_graph_health_bounded_by_default_full_exact() {
+        // ADR-641: graph_health bounded its row counts but
+        // not its bytes (9,297 text bytes at the defaults on
+        // this repo, past the 8192 every other default
+        // document carries). The default now fits 8192
+        // pretty-printed bytes with the omission counted and
+        // full:true named; full:true is the exact unbounded
+        // health document, a stated max count still binds
+        // exactly, full beside a stated count or a non-boolean
+        // full refuses, and a small graph is unchanged.
+        let root = mcp_temp_root("graph-health-bounded");
+        for i in 0..201 {
+            std::fs::write(
+                root.join(format!("module_with_a_longer_name_{i}.rs")),
+                format!(
+                    "fn unused_candidate_alpha_{i}() {{}}\nfn unused_candidate_beta_{i}() {{}}\nfn unused_candidate_gamma_{i}() {{}}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let resp = call_tool(&root, "vibe_assembly_graph_health", json!({}));
+        assert!(resp.get("error").is_none(), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() <= 8192, "bounded text is {} bytes", text.len());
+        let doc: Value = serde_json::from_str(text).unwrap();
+        let candidates = &doc["dead_code_candidates"];
+        let total = candidates["total"].as_u64().unwrap() as usize;
+        let shown = candidates["shown"].as_u64().unwrap() as usize;
+        assert!(total > 50, "total {total}");
+        assert!(shown > 0 && shown < total, "shown {shown} total {total}");
+        assert_eq!(shown, candidates["items"].as_array().unwrap().len());
+        assert_eq!(
+            candidates["omitted"].as_u64().unwrap() as usize,
+            total - shown
+        );
+        assert_eq!(doc["document_budget_bytes"], 8192, "{doc}");
+        assert_eq!(
+            doc["document_full"], "vibe_assembly_graph_health with full:true",
+            "{doc}"
+        );
+        assert_eq!(
+            doc["document_omitted"]["dead_code_candidates"]["dropped"]
+                .as_u64()
+                .unwrap() as usize,
+            total - shown
+        );
+
+        let resp = call_tool(&root, "vibe_assembly_graph_health", json!({"full": true}));
+        assert!(resp.get("error").is_none(), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() > 8192, "full text is {} bytes", text.len());
+        let full_doc: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            full_doc["dead_code_candidates"]["shown"].as_u64().unwrap() as usize,
+            total
+        );
+        assert_eq!(full_doc["dead_code_candidates"]["omitted"], 0);
+        assert!(!text.contains("document_omitted"), "full health bounded");
+
+        // A stated count binds exactly, as before.
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_graph_health",
+            json!({"max_candidates": 1}),
+        );
+        assert!(resp.get("error").is_none(), "{resp}");
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["dead_code_candidates"]["shown"], 1, "{doc}");
+
+        // full beside a stated count, and a non-boolean full,
+        // refuse instead of one silently winning.
+        for args in [
+            json!({"full": true, "max_candidates": 1}),
+            json!({"full": true, "max_cycles": 1}),
+            json!({"full": "yes"}),
+        ] {
+            let resp = call_tool(&root, "vibe_assembly_graph_health", args.clone());
+            assert_eq!(resp["error"]["code"], -32602, "{args} {resp}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

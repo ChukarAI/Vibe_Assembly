@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1843 tests in the workspace (1841 passing locally; the 2
+**Current status:** 1846 tests in the workspace (1844 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -778,7 +778,7 @@ Chat / Architect remains a hard read-only boundary.
 | `prior-art` | Prior-art gate (ADR-425): search experience/decisions/changelog/known-bugs/incidents for what was already tried, before implementing an idea; workspace-bound, outside a workspace it refuses with next_action init_workspace and creates nothing (ADR-486) |
 | `incident-record` / `incident-list` | Incident knowledge base (ADR-427): record symptom/root cause/verified fix/regression guard once, searchable through prior-art; workspace-bound, outside a workspace they refuse and create no partial `.ai/` (ADR-486) |
 | `archive-baseline` | Archive-as-baseline (ADR-429): fingerprint archive + environment; a canary is owed only on drift (`--record` writes the baseline); workspace-bound, outside a workspace it refuses and creates nothing (ADR-486) |
-| `graph` | Dependency graph: import/call edges, cycles, dead-code candidates, symbol path (`graph --json path` names `next_action`: `fix_arguments` for an unknown endpoint, `inspect` for no path within the hop bound, `none` when found, ADR-479), `export-diagram` architecture spec from the workspace manifests (ADR-201, drift-guarded; a secret-looking or `.ai/` state `--check` file refuses with `fix_arguments`, symlink included, ADR-476); `--resolved` serves cached rust-analyzer edges only when every cached edge coheres with the current scan, else it recomputes or falls back to text edges (ADR-389) |
+| `graph` | Dependency graph, bounded by default to 8192 bytes on either shape with any omission counted, `--full` exact (refused beside `path`/`export-diagram`, ADR-641): import/call edges, cycles, dead-code candidates, symbol path (`graph --json path` names `next_action`: `fix_arguments` for an unknown endpoint, `inspect` for no path within the hop bound, `none` when found, ADR-479), `export-diagram` architecture spec from the workspace manifests (ADR-201, drift-guarded; a secret-looking or `.ai/` state `--check` file refuses with `fix_arguments`, symlink included, ADR-476); `--resolved` serves cached rust-analyzer edges only when every cached edge coheres with the current scan, else it recomputes or falls back to text edges (ADR-389) |
 | `sync export\|import\|inspect` | Local-first sync bundle (beta): conversations, run metadata, workspace manifest in one checksummed plaintext file; no transport, no encryption, not authenticated (checksums detect corruption, not an editor who reseals them); secret-shaped contents omitted and stated |
 | `diagnose` | Run compiler checks and pinpoint errors to block hashes; a failure that pins nothing, or pins only some of its errors, states the bounded command output and the unpinned error count instead of a bare verdict (ADR-444) |
 | `run` | Run the harness execution loop |
@@ -1426,7 +1426,9 @@ call record),
 `vibe_assembly_sync_import` (the sync bundle; import requires an
 explicit `confirm: true` and never overwrites),
 `vibe_assembly_graph_health` (dependency cycles and dead-code
-candidates — candidates only, never claimed dead),
+candidates — candidates only, never claimed dead; bounded by
+default to 8192 bytes with any omission counted, `full: true`
+exact and a stated max count exactly that many, ADR-641),
 `vibe_assembly_explore` (cheap exploration: byte-budgeted module map plus hub symbols, no file contents),
 `vibe_assembly_orient` (Boss orientation: ranked map in receipted
 chunks inside an explicit byte budget),
@@ -1934,7 +1936,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1843 tests (1841 passing locally; 2 pre-existing sandbox
+Current workspace: **1846 tests (1844 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
