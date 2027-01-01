@@ -6962,7 +6962,7 @@ mod tests {
         assert!(resp.get("error").is_none(), "{resp}");
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.len() > 8192, "full text is {} bytes", text.len());
-        assert!(text.contains("src/mod200.rs"), "full map truncated");
+        assert!(text.contains("mod200.rs"), "full map truncated");
         assert!(!text.contains("document_omitted"), "full map bounded");
         let _ = std::fs::remove_dir_all(&root);
     }

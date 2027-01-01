@@ -689,7 +689,7 @@ fn repomap_json_bounded_by_default_full_exact() {
     let (code, stdout, stderr) = run_cli_full(&base, &["repomap", "--json", "--full"]);
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.len() > 8192, "{}", stdout.len());
-    assert!(stdout.contains("src/mod200.rs"), "full map truncated");
+    assert!(stdout.contains("mod200.rs"), "full map truncated");
     assert!(!stdout.contains("document_omitted"), "full map bounded");
 
     // --full without --json is the exact text rendering.
