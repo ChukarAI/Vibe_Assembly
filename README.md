@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1834 tests in the workspace (1832 passing locally; the 2
+**Current status:** 1837 tests in the workspace (1835 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -521,7 +521,9 @@ conversation continues it. Each reply states its measured model, latency,
 and prompt bytes when a model call produced it. **Turn into task** hands
 the conversation to Agent mode as a bounded summary prefilled in the
 composer for review — nothing runs until you send it. The CLI mirrors the
-store: `chat list`, `chat show <id>`, `chat handoff <id>`, and
+store: `chat list`, `chat show <id>` (both bounded by default to 8192
+printed bytes with any omission counted; `--full` exact, `chat show
+--tail <n>` exactly that many newest messages, ADR-638), `chat handoff <id>`, and
 `chat --continue <id>`; a CLI chat that asks nothing persists no
 conversation and never overwrites the recorded session trajectory
 (ADR-468). Chat mode stays labelled beta until its Windows
@@ -781,7 +783,7 @@ Chat / Architect remains a hard read-only boundary.
 | `diagnose` | Run compiler checks and pinpoint errors to block hashes; a failure that pins nothing, or pins only some of its errors, states the bounded command output and the unpinned error count instead of a bare verdict (ADR-444) |
 | `run` | Run the harness execution loop |
 | `prompt <text>` | Run one task in a chosen mode and print the result |
-| `chat` | Interactive read-only architect chat (beta); `chat list\|show\|handoff` inspect persisted conversations; a conversation file that cannot bind where it sits is stated, never dropped |
+| `chat` | Interactive read-only architect chat (beta); `chat list\|show\|handoff` inspect persisted conversations (list/show bounded by default to 8192 bytes, `--full` exact, ADR-638); a conversation file that cannot bind where it sits is stated, never dropped |
 | `tui` / `top` | Launch the terminal dashboard with mode, language, and model selectors |
 | `profile` | Display detected hardware capabilities and storage strategy |
 | `session` | Inspect or mutate the transactional session DAG (a stated trajectory that cannot bind where it sits refuses by name instead of reading as empty) |
@@ -1414,8 +1416,12 @@ returns a side-effect-free preview instead of running),
 `vibe_assembly_agent_doctor`,
 `vibe_assembly_chat_list` / `vibe_assembly_chat_show` /
 `vibe_assembly_chat_ask` (read-only chat over the persisted
-conversations; ask appends to a new or continued thread and returns
-the model/latency/prompt-bytes call record),
+conversations; list/show documents are bounded by default to 8192
+pretty-printed bytes with any omission counted in `document_omitted`
+and the exact retrieval named in `document_full`, `full: true` exact
+and an explicit limit/tail exactly that many, ADR-638; ask appends to
+a new or continued thread and returns the model/latency/prompt-bytes
+call record),
 `vibe_assembly_sync_export` / `vibe_assembly_sync_inspect` /
 `vibe_assembly_sync_import` (the sync bundle; import requires an
 explicit `confirm: true` and never overwrites),
@@ -1925,7 +1931,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1834 tests (1832 passing locally; 2 pre-existing sandbox
+Current workspace: **1837 tests (1835 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

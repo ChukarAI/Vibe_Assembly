@@ -528,7 +528,7 @@ prepared; nothing below is published, bumped, or tagged.
   input sits behind an explicit per-session enable plus an app
   allowlist, with the Windows live trial pending.
 - Numbers, one set across README, release notes, this plan,
-  current_state, and eval/README: suite 1834 tests (1832 passing locally,
+  current_state, and eval/README: suite 1837 tests (1835 passing locally,
   2 sandbox UDP failures); matcher tuning precision
   45/145 recall 45/52, held-out precision 24/94 recall 24/28
   (ADR-608); cold-agent prompt bytes small 51,402 / medium

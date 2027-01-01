@@ -115,9 +115,9 @@ use va_harness::agent_runs::{
     CancelOutcome, SteerKind,
 };
 use va_harness::chat_store::{
-    append_message, conversation_path, create_conversation, list_conversations, load_conversation,
-    new_conversation_id, title_from_text, valid_conversation_id, ChatCall, ChatMessage, ChatRole,
-    Conversation,
+    append_message, bounded_chat_document, conversation_path, create_conversation,
+    list_conversations, load_conversation, new_conversation_id, title_from_text,
+    valid_conversation_id, ChatCall, ChatMessage, ChatRole, Conversation,
 };
 use va_harness::computer_use::{
     parse_actions_value, parse_target_value, ComputerUseRunner, DryRunDriver, PolicyDecision,
@@ -973,22 +973,24 @@ fn tool_catalog() -> Value {
         },
         {
             "name": "vibe_assembly_chat_list",
-            "description": "List persisted chat conversations (.ai/chats/, ADR-112), newest activity first: id, title, created/updated ms, user turns, message count. Corrupt or misplaced conversation files (wrong suffix or folder) are named in `errors`, never silently dropped. Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "List persisted chat conversations (.ai/chats/, ADR-112), newest activity first: id, title, created/updated ms, user turns, message count. Corrupt or misplaced conversation files (wrong suffix or folder) are named in `errors`, never silently dropped. The default document is bounded to 8192 pretty-printed bytes with any omission counted in document_omitted and the exact retrieval named in document_full (ADR-638); an explicit limit returns exactly that many rows unbounded, and full:true returns every conversation and error unbounded (refuses beside limit). Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Max conversations returned (1..=500, default 50); the total and any omission are stated" }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Max conversations returned (1..=500, default 50); the total and any omission are stated. Omitted bounds the document to 8192 pretty-printed bytes (ADR-638); an explicit limit returns exactly that many rows unbounded and refuses beside full" },
+                    "full": { "type": "boolean", "default": false, "description": "Return every conversation and error unbounded (default false bounds the default-limit document to 8192 pretty-printed bytes with any omission counted in document_omitted; refuses beside an explicit limit)" }
                 }
             }
         },
         {
             "name": "vibe_assembly_chat_show",
-            "description": "Show one persisted conversation by id: header plus messages in append order, each assistant reply carrying its model/latency/prompt-bytes call record when one was measured. Unknown or corrupt ids fail closed with a structured error. Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "Show one persisted conversation by id: header plus messages in append order, each assistant reply carrying its model/latency/prompt-bytes call record when one was measured. The default document is bounded to 8192 pretty-printed bytes keeping the newest messages, with any omission counted in document_omitted and the exact retrieval named in document_full (ADR-638); an explicit tail returns exactly that many messages unbounded, and full:true returns the exact conversation unbounded (refuses beside tail). Unknown or corrupt ids fail closed with a structured error. Read-only. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "chat_id": { "type": "string", "description": "Conversation id from vibe_assembly_chat_list" },
-                    "tail": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Only the last N messages (1..=1000; omitted returns every message); totals are stated either way" }
+                    "tail": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Only the last N messages (1..=1000), exactly and unbounded; omitted bounds the document to 8192 pretty-printed bytes keeping the newest messages (ADR-638); totals are stated either way; refuses beside full" },
+                    "full": { "type": "boolean", "default": false, "description": "Return the exact conversation unbounded (default false bounds it to 8192 pretty-printed bytes with any omission counted in document_omitted; refuses beside tail)" }
                 },
                 "required": ["chat_id"]
             }
@@ -5237,16 +5239,24 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
         // of merge, denylist, checksum, or candidate rules.
         "vibe_assembly_chat_list" => {
             let r = workspace_root(root, start, name)?;
+            let full = mcp_bool_arg(args, "full")?;
+            if full && args.get("limit").is_some() {
+                return Err(json!({
+                    "code": -32602,
+                    "message": "`full` and `limit` state opposite budgets for chat_list; drop `limit` for every conversation unbounded, or drop `full` for exactly that many rows"
+                }));
+            }
             let limit = mcp_bounded_count_arg(args, "limit", 50, 500)?;
             let list = list_conversations(r);
             let total = list.conversations.len();
+            let take = if full { total } else { limit };
             let rows: Vec<Value> = list
                 .conversations
                 .iter()
-                .take(limit)
+                .take(take)
                 .map(chat_summary_json)
                 .collect();
-            Ok(tool_text(&json!({
+            let doc = json!({
                 "conversations": rows,
                 "total": total,
                 "shown": rows.len(),
@@ -5254,13 +5264,32 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 // Corrupt files are reported, never dropped
                 // (the CLI exits non-zero on the same list).
                 "errors": list.errors,
-            })))
+            });
+            // ADR-638: the default-limit document is bounded
+            // to 8192 pretty-printed bytes; an explicit limit
+            // or full:true is the caller's own budget
+            // decision and returns exactly what it states.
+            if full || args.get("limit").is_some() {
+                Ok(tool_text(&doc))
+            } else {
+                Ok(tool_text(&bounded_chat_document(
+                    doc,
+                    "call vibe_assembly_chat_list with full:true for every conversation and error unbounded, or with an explicit limit for exactly that many rows",
+                )))
+            }
         }
         "vibe_assembly_chat_show" => {
             let r = workspace_root(root, start, name)?;
             let chat_id = args.get("chat_id").and_then(|v| v.as_str()).ok_or_else(
                 || json!({"code": -32602, "message": "Missing required argument `chat_id`"}),
             )?;
+            let full = mcp_bool_arg(args, "full")?;
+            if full && args.get("tail").is_some() {
+                return Err(json!({
+                    "code": -32602,
+                    "message": "`full` and `tail` state opposite budgets for chat_show; drop `tail` for the exact conversation unbounded, or drop `full` for exactly that many messages"
+                }));
+            }
             let tail = match args.get("tail") {
                 None => None,
                 Some(_) => Some(mcp_bounded_count_arg(args, "tail", 1, 1000)?),
@@ -5275,7 +5304,20 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             doc["messages"] = serde_json::to_value(shown).unwrap_or(Value::Null);
             doc["messages_total"] = json!(total);
             doc["messages_shown"] = json!(shown.len());
-            Ok(tool_text(&doc))
+            // ADR-638: the default document is bounded to
+            // 8192 pretty-printed bytes keeping the newest
+            // messages; an explicit tail or full:true is the
+            // caller's own budget decision, exact unbounded.
+            if full || tail.is_some() {
+                Ok(tool_text(&doc))
+            } else {
+                Ok(tool_text(&bounded_chat_document(
+                    doc,
+                    &format!(
+                        "call vibe_assembly_chat_show with chat_id {chat_id} and full:true for the exact conversation unbounded, or with an explicit tail for exactly that many newest messages"
+                    ),
+                )))
+            }
         }
         "vibe_assembly_chat_ask" => {
             let r = workspace_root(root, start, name)?;
@@ -9563,6 +9605,122 @@ mod tests {
             json!({"chat_id": "chat-broken"}),
         );
         assert_eq!(corrupt["error"]["data"]["kind"], "corrupt_chat");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_chat_documents_default_bounded_full_and_explicit_counts_exact() {
+        // ADR-638: chat list/show defaults were unbounded
+        // (seeded fixture on the shipped binary: show text
+        // 112,989 bytes, list text 34,042, against the slim
+        // tools/list 22,128 response). Defaults now fit 8192
+        // pretty-printed bytes with the omission counted and
+        // the exact retrieval named; full:true and explicit
+        // limit/tail counts return exactly what they state,
+        // and full beside a count refuses.
+        let root = mcp_temp_root("chat-bounded");
+        let chats = root.join(".ai").join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        for i in 0..60 {
+            std::fs::write(
+                chats.join(format!("chat-{i:03}.jsonl")),
+                format!(
+                    "{{\"type\":\"conversation\",\"id\":\"chat-{i:03}\",\"title\":\"{}\",\"created_ms\":{}}}\n{{\"type\":\"message\",\"role\":\"user\",\"text\":\"hello\",\"at_ms\":{}}}\n",
+                    "t".repeat(500),
+                    1000 + i,
+                    1000 + i
+                ),
+            )
+            .unwrap();
+        }
+        let mut thread = String::from(
+            "{\"type\":\"conversation\",\"id\":\"chat-census\",\"title\":\"census\",\"created_ms\":1}\n",
+        );
+        for i in 0..200 {
+            thread.push_str(&format!(
+                "{{\"type\":\"message\",\"role\":\"{}\",\"text\":\"message {i} {}\",\"at_ms\":{}}}\n",
+                if i % 2 == 0 { "user" } else { "assistant" },
+                "x".repeat(480),
+                i + 2
+            ));
+        }
+        std::fs::write(chats.join("chat-census.jsonl"), thread).unwrap();
+
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_chat_show",
+            json!({"chat_id": "chat-census"}),
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() <= 8192, "bounded show {} bytes", text.len());
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["messages_total"], 200);
+        assert_eq!(
+            doc["messages_shown"].as_u64().unwrap() as usize,
+            doc["messages"].as_array().unwrap().len()
+        );
+        assert!(
+            doc["document_omitted"]["messages"]["dropped"]
+                .as_u64()
+                .unwrap()
+                > 0,
+            "{doc}"
+        );
+        assert!(
+            doc["document_full"].as_str().unwrap().contains("full:true"),
+            "{doc}"
+        );
+        let full = call_tool(
+            &root,
+            "vibe_assembly_chat_show",
+            json!({"chat_id": "chat-census", "full": true}),
+        );
+        let full_doc = tool_doc(&full);
+        assert_eq!(full_doc["messages_shown"], 200);
+        assert!(full_doc.get("document_omitted").is_none(), "{full_doc}");
+        let tail = call_tool(
+            &root,
+            "vibe_assembly_chat_show",
+            json!({"chat_id": "chat-census", "tail": 200}),
+        );
+        assert_eq!(tool_doc(&tail)["messages_shown"], 200);
+        let both = call_tool(
+            &root,
+            "vibe_assembly_chat_show",
+            json!({"chat_id": "chat-census", "tail": 1, "full": true}),
+        );
+        assert_eq!(both["error"]["code"], -32602, "{both}");
+
+        let resp = call_tool(&root, "vibe_assembly_chat_list", json!({}));
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() <= 8192, "bounded list {} bytes", text.len());
+        let doc = tool_doc(&resp);
+        assert_eq!(doc["total"], 61);
+        assert_eq!(
+            doc["shown"].as_u64().unwrap() as usize,
+            doc["conversations"].as_array().unwrap().len()
+        );
+        assert_eq!(
+            doc["omitted"].as_u64().unwrap(),
+            61 - doc["shown"].as_u64().unwrap()
+        );
+        assert!(
+            doc["document_omitted"]["conversations"]["dropped"]
+                .as_u64()
+                .unwrap()
+                > 0,
+            "{doc}"
+        );
+        let full = call_tool(&root, "vibe_assembly_chat_list", json!({"full": true}));
+        assert_eq!(tool_doc(&full)["shown"], 61);
+        let limited = call_tool(&root, "vibe_assembly_chat_list", json!({"limit": 60}));
+        assert_eq!(tool_doc(&limited)["shown"], 60);
+        let both = call_tool(
+            &root,
+            "vibe_assembly_chat_list",
+            json!({"limit": 1, "full": true}),
+        );
+        assert_eq!(both["error"]["code"], -32602, "{both}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

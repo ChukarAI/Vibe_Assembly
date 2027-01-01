@@ -28,9 +28,9 @@ use va_core::router_client::{
 use va_core::runtime::detect_system_specs;
 use va_core::state::Workspace;
 use va_harness::chat_store::{
-    append_message, create_conversation, list_conversations, load_conversation,
-    new_conversation_id, valid_conversation_id, ChatMessage, ChatRole, Conversation,
-    HANDOFF_MAX_BYTES,
+    append_message, bounded_chat_document, create_conversation, list_conversations,
+    load_conversation, new_conversation_id, valid_conversation_id, ChatMessage, ChatRole,
+    Conversation, CHAT_DOCUMENT_MAX_BYTES, HANDOFF_MAX_BYTES,
 };
 use va_harness::computer_use::{
     parse_actions_value, parse_target_value, AppApprovalMode, ComputerAction, ComputerUseRunner,
@@ -190,13 +190,16 @@ enum GraphAction {
 
 #[derive(Subcommand)]
 enum ChatAction {
-    /// List persisted conversations (.ai/chats/), newest first; a conversation file that cannot be read or cannot bind where it sits is stated, never dropped
+    /// List persisted conversations (.ai/chats/), newest first, bounded by default to 8192 printed bytes with any omission counted (--full exact, ADR-638); a conversation file that cannot be read or cannot bind where it sits is stated, never dropped
     List {
-        /// Emit machine-readable JSON (a bare array when every file reads, or an object stating conversations and errors beside unreadable files)
+        /// Emit machine-readable JSON (a bare array when every file reads and fits, or an object stating conversations and errors beside unreadable files or a bounded omission)
         #[arg(long)]
         json: bool,
+        /// Return every conversation and error unbounded (default bounds the list to 8192 bytes with any omission counted)
+        #[arg(long)]
+        full: bool,
     },
-    /// Show one conversation with per-reply model/latency/prompt bytes;
+    /// Show one conversation with per-reply model/latency/prompt bytes, bounded by default to 8192 printed bytes keeping the newest messages (--full exact, --tail <n> exactly that many, ADR-638);
     /// a stated field no reader binds refuses instead of being dropped
     Show {
         /// Conversation id (see `chat list`)
@@ -204,6 +207,12 @@ enum ChatAction {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Only the last N messages (1..=1000), exactly and unbounded; refuses beside --full
+        #[arg(long)]
+        tail: Option<usize>,
+        /// Return the exact conversation unbounded (default bounds it to 8192 bytes with any omission counted; refuses beside --tail)
+        #[arg(long)]
+        full: bool,
     },
     /// Print the bounded chat-to-task handoff summary for a
     /// conversation (pipe it to `prompt` to run it as a task)
@@ -1076,7 +1085,7 @@ fn command_wants_json(cli: &Cli) -> bool {
         Some(Command::Run { stream_jsonl, .. }) => *stream_jsonl,
         Some(Command::Agent { action, .. }) => va_agent::commands::agent_command_json(action),
         Some(Command::Chat {
-            action: Some(ChatAction::List { json } | ChatAction::Show { json, .. }),
+            action: Some(ChatAction::List { json, .. } | ChatAction::Show { json, .. }),
             ..
         }) => *json,
         Some(Command::Sync { action }) => match action {
@@ -4918,13 +4927,228 @@ fn run_sync(
     }
 }
 
+/// Cut a kept chat detail prefix by up to `chunk` bytes on
+/// a char boundary, always making progress (ADR-638).
+fn cut_chat_prefix(text: &str, keep: usize, chunk: usize) -> usize {
+    let mut next = keep.saturating_sub(chunk.max(1));
+    while next > 0 && !text.is_char_boundary(next) {
+        next -= 1;
+    }
+    if next == keep && keep > 0 {
+        next = text[..keep]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+    }
+    next
+}
+
+/// The human chat list, bounded by default (ADR-638): a
+/// list whose exact printed text (stdout rows plus stderr
+/// unreadable-file warnings) fits CHAT_DOCUMENT_MAX_BYTES,
+/// or an explicit full list, is byte-identical to the
+/// unbounded list. A larger one sheds oldest conversation
+/// rows first (newest activity first, so the newest row
+/// survives), then unreadable-file warnings from the tail,
+/// then the longest remaining line's prefix, counting every
+/// omission in one line that names the exact full
+/// retrieval. Returns (stdout, stderr).
+fn render_chat_list_human(
+    list: &va_harness::chat_store::ConversationList,
+    full: bool,
+) -> (String, String) {
+    let rows: Vec<String> = list
+        .conversations
+        .iter()
+        .map(|conversation| conversation.summary_line())
+        .collect();
+    let render = |rows: &[String], errors: &[String], omission: Option<&str>| -> (String, String) {
+        let stderr: String = errors.iter().map(|error| format!("⚠ {error}\n")).collect();
+        let mut stdout = String::new();
+        if rows.is_empty() && errors.is_empty() && omission.is_none() {
+            stdout
+                .push_str("No persisted conversations yet (.ai/chats/). Start one with `chat`.\n");
+            return (stdout, stderr);
+        }
+        for row in rows {
+            stdout.push_str(row);
+            stdout.push('\n');
+        }
+        if let Some(note) = omission {
+            stdout.push_str(note);
+            stdout.push('\n');
+        }
+        if !list.errors.is_empty() {
+            // ADR-393: never claim an empty registry beside
+            // a file that could not be read.
+            stdout.push_str(&format!(
+                "{} conversation file(s) in .ai/chats/ could not be read (named above).\n",
+                list.errors.len()
+            ));
+        }
+        (stdout, stderr)
+    };
+    let exact = render(&rows, &list.errors, None);
+    if full || exact.0.len() + exact.1.len() <= CHAT_DOCUMENT_MAX_BYTES {
+        return exact;
+    }
+    let mut kept_rows = rows;
+    let mut kept_errors = list.errors.clone();
+    let mut omitted_rows = 0usize;
+    let mut omitted_errors = 0usize;
+    let mut omitted_bytes = 0usize;
+    loop {
+        let mut parts: Vec<String> = Vec::new();
+        if omitted_rows > 0 {
+            parts.push(format!("{omitted_rows} older conversation(s) omitted"));
+        }
+        if omitted_errors > 0 {
+            parts.push(format!(
+                "{omitted_errors} unreadable-file warning(s) omitted"
+            ));
+        }
+        if omitted_bytes > 0 {
+            parts.push(format!("{omitted_bytes} detail byte(s) omitted"));
+        }
+        let note = format!(
+            "[... {} to fit {CHAT_DOCUMENT_MAX_BYTES} bytes; full list: `vibe-assembly chat list --full` ...]",
+            if parts.is_empty() {
+                "no detail sheddable".to_string()
+            } else {
+                parts.join(", ")
+            }
+        );
+        let current = render(&kept_rows, &kept_errors, Some(&note));
+        if current.0.len() + current.1.len() <= CHAT_DOCUMENT_MAX_BYTES {
+            return current;
+        }
+        if kept_rows.len() > 1 {
+            kept_rows.pop();
+            omitted_rows += 1;
+        } else if kept_errors.len() > 1 {
+            kept_errors.pop();
+            omitted_errors += 1;
+        } else {
+            // One row and/or one warning left: shed the
+            // longest line's prefix, counted in bytes.
+            let row_len = kept_rows.first().map_or(0, |row| row.len());
+            let error_len = kept_errors.first().map_or(0, |error| error.len());
+            if row_len == 0 && error_len == 0 {
+                return current;
+            }
+            let needed = current.0.len() + current.1.len() - CHAT_DOCUMENT_MAX_BYTES;
+            if row_len >= error_len {
+                let keep = cut_chat_prefix(&kept_rows[0], row_len, needed);
+                omitted_bytes += row_len - keep;
+                kept_rows[0].truncate(keep);
+            } else {
+                let keep = cut_chat_prefix(&kept_errors[0], error_len, needed);
+                omitted_bytes += error_len - keep;
+                kept_errors[0].truncate(keep);
+            }
+        }
+    }
+}
+
+/// The human chat show, bounded by default (ADR-638): a
+/// conversation whose exact printed text fits
+/// CHAT_DOCUMENT_MAX_BYTES, an explicit full show, or an
+/// explicit tail count is byte-identical to the unbounded
+/// rendering of the stated messages. A larger default
+/// sheds oldest messages first (the newest message always
+/// survives), then the title / newest message text prefix,
+/// counting every omission in one line that names the
+/// exact full retrieval.
+fn render_chat_show_human(
+    conversation: &Conversation,
+    messages: &[ChatMessage],
+    exact: bool,
+) -> String {
+    let title = conversation.display_title();
+    let render = |title_keep: usize,
+                  kept: &[ChatMessage],
+                  text_keep: Option<usize>,
+                  omission: Option<&str>|
+     -> String {
+        let mut text = format!("{} · {}\n", conversation.id, &title[..title_keep]);
+        for (index, message) in kept.iter().enumerate() {
+            let body = match text_keep {
+                Some(keep) if index + 1 == kept.len() => &message.text[..keep],
+                _ => &message.text,
+            };
+            text.push_str(&format!("\n{}> {}\n", message.role.as_str(), body));
+            if let Some(call) = &message.call {
+                text.push_str(&format!("  [{}]\n", call.label()));
+            }
+        }
+        if let Some(note) = omission {
+            text.push_str(note);
+            text.push('\n');
+        }
+        text
+    };
+    let exact_text = render(title.len(), messages, None, None);
+    if exact || exact_text.len() <= CHAT_DOCUMENT_MAX_BYTES {
+        return exact_text;
+    }
+    let mut start = 0usize;
+    let mut title_keep = title.len();
+    let mut text_keep: Option<usize> = None;
+    loop {
+        let kept = &messages[start..];
+        let omitted_messages = start;
+        let omitted_bytes = (title.len() - title_keep)
+            + text_keep.map_or(0, |keep| {
+                kept.last().map_or(0, |message| message.text.len() - keep)
+            });
+        let mut parts: Vec<String> = Vec::new();
+        if omitted_messages > 0 {
+            parts.push(format!("{omitted_messages} older message(s) omitted"));
+        }
+        if omitted_bytes > 0 {
+            parts.push(format!("{omitted_bytes} detail byte(s) omitted"));
+        }
+        let note = format!(
+            "[... {} to fit {CHAT_DOCUMENT_MAX_BYTES} bytes; exact conversation: `vibe-assembly chat show {} --full` (or --tail <n> for exactly that many newest messages) ...]",
+            if parts.is_empty() {
+                "no detail sheddable".to_string()
+            } else {
+                parts.join(", ")
+            },
+            conversation.id
+        );
+        let current = render(title_keep, kept, text_keep, Some(&note));
+        if current.len() <= CHAT_DOCUMENT_MAX_BYTES {
+            return current;
+        }
+        if kept.len() > 1 {
+            start += 1;
+        } else {
+            let needed = current.len() - CHAT_DOCUMENT_MAX_BYTES;
+            let newest_len = kept
+                .last()
+                .map_or(0, |message| text_keep.unwrap_or(message.text.len()));
+            if title_keep > newest_len && title_keep > 0 {
+                title_keep = cut_chat_prefix(&title, title_keep, needed);
+            } else if let Some(message) = kept.last() {
+                if newest_len == 0 && title_keep == 0 {
+                    return current;
+                }
+                text_keep = Some(cut_chat_prefix(&message.text, newest_len, needed));
+            } else if title_keep > 0 {
+                title_keep = cut_chat_prefix(&title, title_keep, needed);
+            } else {
+                return current;
+            }
+        }
+    }
+}
+
 fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitCode {
     match action {
-        ChatAction::List { json } => {
+        ChatAction::List { json, full } => {
             let list = list_conversations(root);
-            for error in &list.errors {
-                eprintln!("⚠ {error}");
-            }
             if global_json || *json {
                 let rows: Vec<serde_json::Value> = list
                     .conversations
@@ -4948,7 +5172,10 @@ fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitC
                 // registries keep the bare array; beside
                 // unreadable files the document states the
                 // readable rows and the errors under the MCP
-                // field names.
+                // field names. ADR-638: the default document
+                // is bounded to 8192 pretty-printed bytes (a
+                // bounded clean list gains the object shape
+                // that states its omission); --full is exact.
                 let document = if list.errors.is_empty() {
                     serde_json::Value::Array(rows)
                 } else {
@@ -4957,6 +5184,24 @@ fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitC
                         "errors": list.errors,
                     })
                 };
+                let document = if *full {
+                    document
+                } else {
+                    bounded_chat_document(
+                        document,
+                        "run `vibe-assembly chat list --full --json` for every conversation and error unbounded",
+                    )
+                };
+                // A bounded document already counts the
+                // unreadable files it omits; repeating every
+                // warning on stderr would re-tax the caller
+                // the bound just saved. A small or full list
+                // keeps the exact stderr warnings.
+                if document.get("document_omitted").is_none() {
+                    for error in &list.errors {
+                        eprintln!("⚠ {error}");
+                    }
+                }
                 match serde_json::to_string_pretty(&document) {
                     Ok(text) => println!("{text}"),
                     Err(e) => {
@@ -4964,21 +5209,10 @@ fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitC
                         return ExitCode::from(1);
                     }
                 }
-            } else if list.conversations.is_empty() && list.errors.is_empty() {
-                println!("No persisted conversations yet (.ai/chats/). Start one with `chat`.");
             } else {
-                for conversation in &list.conversations {
-                    println!("{}", conversation.summary_line());
-                }
-                if !list.errors.is_empty() {
-                    // ADR-393: never claim an empty registry
-                    // beside a file that could not be read;
-                    // the stderr warnings name each one.
-                    println!(
-                        "{} conversation file(s) in .ai/chats/ could not be read (named above).",
-                        list.errors.len()
-                    );
-                }
+                let (stdout, stderr) = render_chat_list_human(&list, *full);
+                print!("{stdout}");
+                va_core::process::print_stderr(format_args!("{stderr}"), false);
             }
             // Corrupt files are reported, not hidden: a
             // scripting caller must see the failure.
@@ -4988,41 +5222,79 @@ fn run_chat_action(root: &Path, action: &ChatAction, global_json: bool) -> ExitC
                 ExitCode::from(1)
             }
         }
-        ChatAction::Show { id, json } if !valid_conversation_id(id) => refuse(
+        ChatAction::Show { id, json, .. } if !valid_conversation_id(id) => refuse(
             global_json || *json,
             2,
             &invalid_conversation_id_refusal(id),
         ),
-        ChatAction::Show { id, json } => match load_conversation(root, id) {
-            Ok(conversation) => {
-                if global_json || *json {
-                    match serde_json::to_string_pretty(&serde_json::json!({
-                        "id": conversation.id,
-                        "title": conversation.display_title(),
-                        "created_ms": conversation.created_ms,
-                        "updated_ms": conversation.updated_ms(),
-                        "workspace_id": conversation.workspace_id,
-                        "messages": conversation.messages,
-                    })) {
-                        Ok(text) => println!("{text}"),
-                        Err(e) => {
-                            eprintln!("❌ Serialization error: {e}");
-                            return ExitCode::from(1);
-                        }
-                    }
-                } else {
-                    println!("{} · {}", conversation.id, conversation.display_title());
-                    for message in &conversation.messages {
-                        println!("\n{}> {}", message.role.as_str(), message.text);
-                        if let Some(call) = &message.call {
-                            println!("  [{}]", call.label());
-                        }
-                    }
-                }
-                ExitCode::SUCCESS
+        ChatAction::Show {
+            id,
+            json,
+            tail,
+            full,
+        } => {
+            if *full && tail.is_some() {
+                return refuse(
+                    global_json || *json,
+                    2,
+                    "--full and --tail state opposite budgets for chat show; drop --tail for the exact conversation unbounded, or drop --full for exactly that many messages",
+                );
             }
-            Err(e) => refuse(global_json || *json, 1, &e.to_string()),
-        },
+            if let Some(n) = tail {
+                if *n == 0 || *n > 1000 {
+                    return refuse(
+                        global_json || *json,
+                        2,
+                        "--tail must be in 1..=1000; state exactly how many newest messages to show, or drop --tail for the bounded default",
+                    );
+                }
+            }
+            match load_conversation(root, id) {
+                Ok(conversation) => {
+                    let total = conversation.messages.len();
+                    let shown: &[ChatMessage] = match tail {
+                        Some(n) => &conversation.messages[total.saturating_sub(*n)..],
+                        None => &conversation.messages,
+                    };
+                    if global_json || *json {
+                        let document = serde_json::json!({
+                            "id": conversation.id,
+                            "title": conversation.display_title(),
+                            "created_ms": conversation.created_ms,
+                            "updated_ms": conversation.updated_ms(),
+                            "workspace_id": conversation.workspace_id,
+                            "messages": shown,
+                        });
+                        // ADR-638: default bounded, --full /
+                        // --tail exact (see chat list).
+                        let document = if *full || tail.is_some() {
+                            document
+                        } else {
+                            bounded_chat_document(
+                                document,
+                                &format!(
+                                    "run `vibe-assembly chat show {id} --full --json` for the exact conversation unbounded, or --tail <n> for exactly that many newest messages"
+                                ),
+                            )
+                        };
+                        match serde_json::to_string_pretty(&document) {
+                            Ok(text) => println!("{text}"),
+                            Err(e) => {
+                                eprintln!("❌ Serialization error: {e}");
+                                return ExitCode::from(1);
+                            }
+                        }
+                    } else {
+                        print!(
+                            "{}",
+                            render_chat_show_human(&conversation, shown, *full || tail.is_some())
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => refuse(global_json || *json, 1, &e.to_string()),
+            }
+        }
         // ADR-342: a zero byte bound printed nothing at exit
         // 0, an empty task for the pipe; refuse it by name.
         ChatAction::Handoff { max_bytes, .. } if *max_bytes == 0 => refuse(

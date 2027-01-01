@@ -2685,6 +2685,129 @@ fn graph_resolved_json_states_the_resolved_outcome() {
 }
 
 #[test]
+fn chat_list_and_show_default_bounded_full_and_tail_exact() {
+    // ADR-638: CLI chat list/show printed unbounded (seeded
+    // fixture on the shipped binary: list human 105,237
+    // bytes, list --json 128,550, show human 100,412, show
+    // --json 112,919). Defaults now fit 8192 printed bytes
+    // with the omission counted and the exact retrieval
+    // named; --full and --tail return exactly what they
+    // state, and --full beside --tail refuses.
+    let base = std::env::temp_dir().join(format!("va-chat-bounded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (code, _, stderr) = run_cli_full(&base, &["init", "."]);
+    assert_eq!(code, 0, "{stderr}");
+    let chats = base.join(".ai").join("chats");
+    std::fs::create_dir_all(&chats).unwrap();
+    for i in 0..60 {
+        std::fs::write(
+            chats.join(format!("chat-{i:03}.jsonl")),
+            format!(
+                "{{\"type\":\"conversation\",\"id\":\"chat-{i:03}\",\"title\":\"{}\",\"created_ms\":{}}}\n{{\"type\":\"message\",\"role\":\"user\",\"text\":\"hello\",\"at_ms\":{}}}\n",
+                "t".repeat(500),
+                1000 + i,
+                1000 + i
+            ),
+        )
+        .unwrap();
+    }
+    let mut thread = String::from(
+        "{\"type\":\"conversation\",\"id\":\"chat-census\",\"title\":\"census\",\"created_ms\":1}\n",
+    );
+    for i in 0..200 {
+        thread.push_str(&format!(
+            "{{\"type\":\"message\",\"role\":\"{}\",\"text\":\"message {i} {}\",\"at_ms\":{}}}\n",
+            if i % 2 == 0 { "user" } else { "assistant" },
+            "x".repeat(480),
+            i + 2
+        ));
+    }
+    std::fs::write(chats.join("chat-census.jsonl"), thread).unwrap();
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["chat", "list"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.len() + stderr.len() <= 8192,
+        "bounded human list {} bytes",
+        stdout.len() + stderr.len()
+    );
+    assert!(stdout.contains("chat list --full"), "{stdout}");
+    let (code, stdout, _) = run_cli_full(&base, &["chat", "list", "--full"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(
+        stdout.len() > 8192,
+        "full list exact: {} bytes",
+        stdout.len()
+    );
+    assert_eq!(stdout.lines().count(), 61, "{stdout}");
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["chat", "list", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.len() <= 8193,
+        "bounded JSON list {} bytes",
+        stdout.len()
+    );
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["total"], 61, "{stdout}");
+    assert!(
+        doc["document_omitted"]["conversations"]["dropped"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{stdout}"
+    );
+    let (code, stdout, _) = run_cli_full(&base, &["chat", "list", "--json", "--full"]);
+    assert_eq!(code, 0, "{stdout}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc.as_array().unwrap().len(), 61, "{stdout}");
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["chat", "show", "chat-census"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.len() <= 8192,
+        "bounded human show {} bytes",
+        stdout.len()
+    );
+    assert!(stdout.contains("message 199"), "{stdout}");
+    assert!(stdout.contains("chat show chat-census --full"), "{stdout}");
+    let (code, stdout, _) = run_cli_full(&base, &["chat", "show", "chat-census", "--full"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("message 0"), "{stdout}");
+    let (code, stdout, _) = run_cli_full(&base, &["chat", "show", "chat-census", "--tail", "200"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("message 0"), "{stdout}");
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["chat", "show", "chat-census", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.len() <= 8193,
+        "bounded JSON show {} bytes",
+        stdout.len()
+    );
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["messages_total"], 200, "{stdout}");
+    assert!(
+        doc["document_omitted"]["messages"]["dropped"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &["chat", "show", "chat-census", "--full", "--tail", "1"],
+    );
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(stderr.contains("--full and --tail"), "{stdout} {stderr}");
+    let (code, stdout, stderr) =
+        run_cli_full(&base, &["chat", "show", "chat-census", "--tail", "0"]);
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn chat_list_states_unreadable_conversations() {
     // ADR-393: a corrupt conversation vanished from the CLI
     // chat list document. The MCP chat list states its errors

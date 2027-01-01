@@ -1001,14 +1001,14 @@ fn catalog_ranges_and_defaults_match_their_producers() {
         expect_default(tool, key, &default.to_string());
     }
     // chat_show tail: the bounded call's default slot is never
-    // used (omitted returns every message), so range only, and
-    // the schema must NOT invent a default.
+    // used (omitted bounds the document to 8192 bytes, ADR-638),
+    // so range only, and the schema must NOT invent a default.
     let (_, tail_max) = bounded_call("tail");
     expect_range("vibe_assembly_chat_show", "tail", 1, tail_max);
     assert_eq!(
         arg(&specs, "vibe_assembly_chat_show", "tail").default,
         None,
-        "chat_show.tail omitted means every message; a schema default would lie"
+        "chat_show.tail omitted means the bounded default; a schema default would lie"
     );
 
     // Handler unwrap_or defaults: the producer snippet must exist

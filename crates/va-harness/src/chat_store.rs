@@ -1290,6 +1290,301 @@ pub fn list_conversations(root: &Path) -> ConversationList {
     list
 }
 
+/// Chat-document budget (ADR-638): the most a default chat
+/// list/show document states, in pretty-printed bytes, the
+/// same 8192 bytes as the other agent documents. A stored
+/// conversation may hold 16 MiB and a list 1,000 threads, so
+/// one default read must not tax an outer agent's context
+/// with all of it. An explicit full read (or an explicit
+/// tail/limit count) is the caller's own budget decision and
+/// is honoured exactly by the caller.
+pub const CHAT_DOCUMENT_MAX_BYTES: usize = 8192;
+
+fn chat_pretty_len(value: &serde_json::Value) -> usize {
+    serde_json::to_string_pretty(value)
+        .map(|text| text.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Bound one chat list/show document to
+/// CHAT_DOCUMENT_MAX_BYTES pretty-printed bytes (ADR-638).
+/// A document already inside the budget is returned
+/// unchanged, byte-identical (a bare CLI list array stays a
+/// bare array). A larger one sheds its largest detail first
+/// in chunks, re-ranking after each chunk as the ADR-631
+/// document bound does: oldest messages first (the newest
+/// message always survives while any message does, shedding
+/// its call record, then text bytes, before its identity),
+/// conversation rows from the tail (newest activity first,
+/// so the newest row survives), unreadable-file errors from
+/// the tail, and title/error/text strings keep their
+/// prefixes. Identity and totals are never shed, and the
+/// shown/omitted counts are reconciled to what the bounded
+/// document actually carries. Nothing is shed silently:
+/// `document_omitted` counts every shed item/byte per field,
+/// `document_full_bytes` states the unbounded size, and
+/// `document_full` names the exact full retrieval, so a cold
+/// agent never reads a bounded chat as the whole thread or
+/// guesses how to get the rest.
+pub fn bounded_chat_document(
+    mut doc: serde_json::Value,
+    full_retrieval: &str,
+) -> serde_json::Value {
+    let full_bytes = chat_pretty_len(&doc);
+    if full_bytes <= CHAT_DOCUMENT_MAX_BYTES {
+        return doc;
+    }
+    // The CLI clean list is a bare array; only a bounded one
+    // gains the object shape that can state its omission.
+    if let serde_json::Value::Array(rows) = doc {
+        let total = rows.len();
+        doc = serde_json::json!({
+            "conversations": rows,
+            "total": total,
+            "shown": total,
+            "omitted": 0,
+            "errors": [],
+        });
+    }
+    if doc.as_object().is_none() {
+        return doc;
+    }
+    // A bounded document states the counts its exact form
+    // may not carry (the CLI list/show shapes), so the
+    // omission is never read as the whole registry/thread.
+    if let Some(object) = doc.as_object_mut() {
+        if let Some(rows) = object.get("conversations").and_then(|c| c.as_array()) {
+            let total = rows.len();
+            object
+                .entry("total".to_string())
+                .or_insert_with(|| serde_json::json!(total));
+            object
+                .entry("shown".to_string())
+                .or_insert_with(|| serde_json::json!(total));
+            object
+                .entry("omitted".to_string())
+                .or_insert_with(|| serde_json::json!(0));
+        }
+        if let Some(messages) = object.get("messages").and_then(|m| m.as_array()) {
+            let total = messages.len();
+            object
+                .entry("messages_total".to_string())
+                .or_insert_with(|| serde_json::json!(total));
+            object
+                .entry("messages_shown".to_string())
+                .or_insert_with(|| serde_json::json!(total));
+        }
+    }
+    let mut omitted: std::collections::BTreeMap<String, (&'static str, usize)> =
+        std::collections::BTreeMap::new();
+    if let Some(object) = doc.as_object_mut() {
+        object.insert(
+            "document_budget_bytes".to_string(),
+            serde_json::json!(CHAT_DOCUMENT_MAX_BYTES),
+        );
+        object.insert(
+            "document_full_bytes".to_string(),
+            serde_json::json!(full_bytes),
+        );
+        object.insert(
+            "document_full".to_string(),
+            serde_json::json!(full_retrieval),
+        );
+    }
+    loop {
+        // Reconcile the stated counts to the rows/messages
+        // actually carried, and state the omission inside
+        // the measured document, so the budget covers the
+        // accounting itself.
+        if let Some(object) = doc.as_object_mut() {
+            if let Some(messages) = object.get("messages").and_then(|m| m.as_array()) {
+                let shown = messages.len();
+                if object.contains_key("messages_shown") {
+                    object.insert("messages_shown".to_string(), serde_json::json!(shown));
+                }
+            }
+            if let Some(rows) = object.get("conversations").and_then(|c| c.as_array()) {
+                let shown = rows.len();
+                if object.contains_key("shown") {
+                    object.insert("shown".to_string(), serde_json::json!(shown));
+                }
+                if let Some(total) = object.get("total").and_then(|t| t.as_u64()) {
+                    if object.contains_key("omitted") {
+                        object.insert(
+                            "omitted".to_string(),
+                            serde_json::json!(total.saturating_sub(shown as u64)),
+                        );
+                    }
+                }
+            }
+            let stated: serde_json::Map<String, serde_json::Value> = omitted
+                .iter()
+                .map(|(field, (unit, dropped))| {
+                    (
+                        field.clone(),
+                        serde_json::json!({"dropped": dropped, "unit": unit}),
+                    )
+                })
+                .collect();
+            object.insert(
+                "document_omitted".to_string(),
+                serde_json::Value::Object(stated),
+            );
+        }
+        let current = chat_pretty_len(&doc);
+        if current <= CHAT_DOCUMENT_MAX_BYTES {
+            break;
+        }
+        let needed = current - CHAT_DOCUMENT_MAX_BYTES;
+        // Candidate detail fields, largest first; the field
+        // name is the deterministic tie-break.
+        let mut candidates: Vec<(usize, &'static str)> = Vec::new();
+        if let Some(object) = doc.as_object() {
+            if let Some(messages) = object.get("messages").and_then(|m| m.as_array()) {
+                if messages.len() > 1 {
+                    candidates.push((chat_pretty_len(&object["messages"]), "messages"));
+                }
+                if let Some(last) = messages.last() {
+                    if let Some(call) = last.get("call").filter(|c| !c.is_null()) {
+                        candidates.push((chat_pretty_len(call), "messages.call"));
+                    }
+                    if let Some(text) = last.get("text").and_then(|t| t.as_str()) {
+                        if !text.is_empty() {
+                            candidates.push((text.len(), "messages.text"));
+                        }
+                    }
+                }
+            }
+            if let Some(rows) = object.get("conversations").and_then(|c| c.as_array()) {
+                if rows.len() > 1 {
+                    candidates.push((chat_pretty_len(&object["conversations"]), "conversations"));
+                }
+                if let Some(title) = rows
+                    .first()
+                    .and_then(|row| row.get("title"))
+                    .and_then(|t| t.as_str())
+                {
+                    if !title.is_empty() {
+                        candidates.push((title.len(), "conversations.title"));
+                    }
+                }
+            }
+            if let Some(errors) = object.get("errors").and_then(|e| e.as_array()) {
+                if errors.len() > 1 {
+                    candidates.push((chat_pretty_len(&object["errors"]), "errors"));
+                }
+                if let Some(first) = errors.first().and_then(|e| e.as_str()) {
+                    if !first.is_empty() {
+                        candidates.push((first.len(), "errors.text"));
+                    }
+                }
+            }
+            if let Some(title) = object.get("title").and_then(|t| t.as_str()) {
+                if !title.is_empty() {
+                    candidates.push((title.len(), "title"));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let Some((field_size, field)) = candidates.first().copied() else {
+            break;
+        };
+        // Shed in chunks, re-ranking after each: shedding
+        // the whole excess from one field would empty the
+        // messages while a long title kept kilobytes.
+        let chunk = needed.min((field_size / 4).max(1024));
+        let Some(object) = doc.as_object_mut() else {
+            break;
+        };
+        let record = |omitted: &mut std::collections::BTreeMap<String, (&'static str, usize)>,
+                      unit: &'static str,
+                      dropped: usize| {
+            let entry = omitted.entry(field.to_string()).or_insert((unit, 0));
+            entry.1 += dropped;
+        };
+        match field {
+            "messages" => {
+                let Some(messages) = object.get_mut("messages").and_then(|m| m.as_array_mut())
+                else {
+                    break;
+                };
+                let mut shed = 0usize;
+                let mut drop = 0usize;
+                while messages.len() - drop > 1 && shed < chunk {
+                    shed += chat_pretty_len(&messages[drop]) + 4;
+                    drop += 1;
+                }
+                messages.drain(..drop);
+                record(&mut omitted, "items", drop);
+            }
+            "conversations" | "errors" => {
+                let Some(items) = object.get_mut(field).and_then(|v| v.as_array_mut()) else {
+                    break;
+                };
+                let mut shed = 0usize;
+                let mut drop = 0usize;
+                while items.len() - drop > 1 && shed < chunk {
+                    shed += chat_pretty_len(&items[items.len() - 1 - drop]) + 4;
+                    drop += 1;
+                }
+                items.truncate(items.len() - drop);
+                record(&mut omitted, "items", drop);
+            }
+            "messages.call" => {
+                let Some(last) = object
+                    .get_mut("messages")
+                    .and_then(|m| m.as_array_mut())
+                    .and_then(|messages| messages.last_mut())
+                    .and_then(|message| message.as_object_mut())
+                else {
+                    break;
+                };
+                last.remove("call");
+                record(&mut omitted, "items", 1);
+            }
+            _ => {
+                // A string detail keeps its prefix.
+                let text = match field {
+                    "messages.text" => object
+                        .get_mut("messages")
+                        .and_then(|m| m.as_array_mut())
+                        .and_then(|messages| messages.last_mut())
+                        .and_then(|message| message.get_mut("text")),
+                    "conversations.title" => object
+                        .get_mut("conversations")
+                        .and_then(|c| c.as_array_mut())
+                        .and_then(|rows| rows.first_mut())
+                        .and_then(|row| row.get_mut("title")),
+                    "errors.text" => object
+                        .get_mut("errors")
+                        .and_then(|e| e.as_array_mut())
+                        .and_then(|errors| errors.first_mut()),
+                    _ => object.get_mut("title"),
+                };
+                let Some(serde_json::Value::String(text)) = text else {
+                    break;
+                };
+                let keep = text.len().saturating_sub(chunk.max(1));
+                let mut cut = keep;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                if cut == text.len() && !text.is_empty() {
+                    cut = text
+                        .char_indices()
+                        .next_back()
+                        .map(|(index, _)| index)
+                        .unwrap_or(0);
+                }
+                let dropped = text.len() - cut;
+                text.truncate(cut);
+                record(&mut omitted, "bytes", dropped);
+            }
+        }
+    }
+    doc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2072,5 +2367,132 @@ mod tests {
             2
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn bounded_chat_document_fits_budget_counts_omission_and_keeps_small_exact() {
+        // ADR-638: a default chat read was unbounded (seeded
+        // fixture on the shipped binary: chat_show text
+        // 112,989 bytes, chat_list text 34,042). The bounded
+        // document fits 8192 pretty-printed bytes, keeps the
+        // newest message / newest conversation, reconciles
+        // its shown counts, counts every omission, and names
+        // the exact retrieval; a small document is unchanged.
+        let messages: Vec<serde_json::Value> = (0..200)
+            .map(|i| {
+                serde_json::json!({
+                    "role": if i % 2 == 0 { "user" } else { "assistant" },
+                    "text": format!("message {i} {}", "x".repeat(480)),
+                    "at_ms": i,
+                })
+            })
+            .collect();
+        let show = serde_json::json!({
+            "id": "chat-census",
+            "title": "census",
+            "messages": messages,
+            "messages_total": 200,
+            "messages_shown": 200,
+        });
+        let bounded = bounded_chat_document(show.clone(), "full:true exact");
+        let bytes = serde_json::to_string_pretty(&bounded).unwrap().len();
+        assert!(
+            bytes <= CHAT_DOCUMENT_MAX_BYTES,
+            "bounded show {bytes} bytes"
+        );
+        assert_eq!(bounded["id"], "chat-census");
+        assert_eq!(bounded["messages_total"], 200);
+        assert_eq!(
+            bounded["messages_shown"].as_u64().unwrap() as usize,
+            bounded["messages"].as_array().unwrap().len()
+        );
+        assert!(
+            bounded["messages"].as_array().unwrap().last().unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("message 199 "),
+            "newest message survives: {bounded}"
+        );
+        assert_eq!(bounded["document_budget_bytes"], CHAT_DOCUMENT_MAX_BYTES);
+        assert_eq!(
+            bounded["document_full_bytes"].as_u64().unwrap() as usize,
+            serde_json::to_string_pretty(&show).unwrap().len()
+        );
+        assert_eq!(bounded["document_full"], "full:true exact");
+        assert!(
+            bounded["document_omitted"]["messages"]["dropped"]
+                .as_u64()
+                .unwrap()
+                > 0,
+            "{bounded}"
+        );
+
+        let rows: Vec<serde_json::Value> = (0..50)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("chat-{i:03}"),
+                    "title": "t".repeat(500),
+                    "created_ms": 1000 + i,
+                    "updated_ms": 1000 + i,
+                    "user_turns": 1,
+                    "messages": 1,
+                    "workspace_id": null,
+                })
+            })
+            .collect();
+        let list = serde_json::json!({
+            "conversations": rows,
+            "total": 201,
+            "shown": 50,
+            "omitted": 151,
+            "errors": ["e".repeat(600)],
+        });
+        let bounded = bounded_chat_document(list, "full:true exact");
+        let bytes = serde_json::to_string_pretty(&bounded).unwrap().len();
+        assert!(
+            bytes <= CHAT_DOCUMENT_MAX_BYTES,
+            "bounded list {bytes} bytes"
+        );
+        assert_eq!(bounded["conversations"][0]["id"], "chat-000");
+        assert_eq!(
+            bounded["shown"].as_u64().unwrap() as usize,
+            bounded["conversations"].as_array().unwrap().len()
+        );
+        assert_eq!(
+            bounded["omitted"].as_u64().unwrap(),
+            201 - bounded["shown"].as_u64().unwrap()
+        );
+        assert!(
+            bounded["document_omitted"]["conversations"]["dropped"]
+                .as_u64()
+                .unwrap()
+                > 0,
+            "{bounded}"
+        );
+
+        // One huge newest message sheds text bytes, never the
+        // message identity, and still fits.
+        let huge = serde_json::json!({
+            "id": "chat-huge",
+            "title": "huge",
+            "messages": [{"role": "assistant", "text": "y".repeat(20_000), "at_ms": 7}],
+            "messages_total": 1,
+            "messages_shown": 1,
+        });
+        let bounded = bounded_chat_document(huge, "full:true exact");
+        assert!(
+            serde_json::to_string_pretty(&bounded).unwrap().len() <= CHAT_DOCUMENT_MAX_BYTES,
+            "{bounded}"
+        );
+        assert_eq!(bounded["messages"][0]["role"], "assistant");
+        assert!(
+            bounded["document_omitted"]["messages.text"]["dropped"]
+                .as_u64()
+                .unwrap()
+                > 0,
+            "{bounded}"
+        );
+
+        let small = serde_json::json!({"id": "chat-small", "messages": []});
+        assert_eq!(bounded_chat_document(small.clone(), "full"), small);
     }
 }
