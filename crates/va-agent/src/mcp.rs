@@ -433,13 +433,18 @@ fn tool_catalog() -> Value {
     let mut catalog = json!([
         {
             "name": "vibe_assembly_list_blocks",
-            "description": "List hash-anchored indentation-scoped code blocks for a file. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
+            "description": "List hash-anchored indentation-scoped code blocks for a file, bounded by default to 8192 bytes keeping the longest prefix in file order with any omission counted and the exact retrieval named (ADR-640); full:true returns the exact unbounded list. Workspace-bound: outside a workspace it refuses with next_action init_workspace and creates nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": {
                         "type": "string",
                         "description": "Path to the file to inspect"
+                    },
+                    "full": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Exact unbounded block list instead of the bounded default (default false, ADR-640)"
                     }
                 },
                 "required": ["file"]
@@ -1601,7 +1606,7 @@ fn validate_arg_value(
 fn tool_summary(name: &str) -> &'static str {
     match name {
         "vibe_assembly_list_blocks" => {
-            "List hash-anchored code blocks of a file. [workspace]"
+            "List hash-anchored code blocks of a file (bounded; full:true exact). [workspace]"
         }
         "vibe_assembly_patch_block" => {
             "Patch one hash-anchored block (hash from list_blocks). [workspace]"
@@ -3038,6 +3043,12 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
             let file_str = args.get("file").and_then(|v| v.as_str()).ok_or_else(
                 || json!({"code": -32602, "message": "Missing required argument `file`"}),
             )?;
+            let full = match args.get("full") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    json!({"code": -32602, "message": "`full` must be a boolean (default false: the bounded list, ADR-640)"})
+                })?,
+            };
             let r = workspace_root(root, start, name)?;
             let relative = workspace_relative_path(file_str, r)?;
             // ADR-214: confined, bounded, secret-refusing read;
@@ -3063,11 +3074,22 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                     })
                 })
                 .collect();
+            // ADR-640: bounded by default, exact beside
+            // full:true; a small list stays the bare array.
+            let document = if full {
+                Value::Array(items)
+            } else {
+                va_harness::patcher::bounded_blocks_document(
+                    Value::Array(items),
+                    json!({ "file": relative.display().to_string() }),
+                    "vibe_assembly_list_blocks with full:true",
+                )
+            };
 
             Ok(json!({
                 "content": [{
                     "type": "text",
-                    "text": serde_json::to_string_pretty(&items).unwrap_or_default()
+                    "text": serde_json::to_string_pretty(&document).unwrap_or_default()
                 }],
                 "isError": false
             }))
@@ -6964,6 +6986,81 @@ mod tests {
         assert!(text.len() > 8192, "full text is {} bytes", text.len());
         assert!(text.contains("mod200.rs"), "full map truncated");
         assert!(!text.contains("document_omitted"), "full map bounded");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_list_blocks_bounded_by_default_full_exact() {
+        // ADR-640: list_blocks returned every block of the
+        // file (1,024,984 text bytes on this repo's largest
+        // source file). The default now fits 8192
+        // pretty-printed bytes keeping the file-order prefix
+        // with the omission counted and full:true named;
+        // full:true is the exact bare array, a non-boolean
+        // full refuses, and a small file is unchanged.
+        let root = mcp_temp_root("list-blocks-bounded");
+        let mut content = String::new();
+        for i in 0..201 {
+            content.push_str(&format!(
+                "pub fn func_{i}(x: i32) -> i32 {{\n    x + {i}\n}}\n"
+            ));
+        }
+        std::fs::write(root.join("big.rs"), &content).unwrap();
+        std::fs::write(root.join("small.rs"), "pub fn a() {}\n").unwrap();
+
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_list_blocks",
+            json!({"file": "big.rs"}),
+        );
+        assert!(resp.get("error").is_none(), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() <= 8192, "bounded text is {} bytes", text.len());
+        let doc: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(doc["file"], "big.rs");
+        let total = doc["blocks_total"].as_u64().unwrap() as usize;
+        let shown = doc["blocks_shown"].as_u64().unwrap() as usize;
+        assert!(total > shown && shown > 0, "total {total} shown {shown}");
+        assert_eq!(shown, doc["blocks"].as_array().unwrap().len());
+        assert_eq!(doc["document_omitted"]["blocks"]["dropped"], total - shown);
+        assert_eq!(
+            doc["document_full"],
+            "vibe_assembly_list_blocks with full:true"
+        );
+        assert_eq!(
+            doc["blocks"][0]["signature"],
+            "pub fn func_0(x: i32) -> i32 {"
+        );
+
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_list_blocks",
+            json!({"file": "big.rs", "full": true}),
+        );
+        assert!(resp.get("error").is_none(), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() > 8192, "full text is {} bytes", text.len());
+        let full_doc: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(full_doc.as_array().unwrap().len(), total);
+        assert!(!text.contains("document_omitted"), "full list bounded");
+
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_list_blocks",
+            json!({"file": "big.rs", "full": "yes"}),
+        );
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+
+        let resp = call_tool(
+            &root,
+            "vibe_assembly_list_blocks",
+            json!({"file": "small.rs"}),
+        );
+        assert!(resp.get("error").is_none(), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let small: Value = serde_json::from_str(text).unwrap();
+        assert!(small.is_array(), "small list gained a wrapper: {text}");
+        assert!(!text.contains("document_omitted"), "small list bounded");
         let _ = std::fs::remove_dir_all(&root);
     }
 

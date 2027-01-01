@@ -740,15 +740,24 @@ enum Command {
         /// Show the file's block hashes and exit
         #[arg(long)]
         list: bool,
+        /// Exact unbounded block list beside --list (the
+        /// default list is bounded to 8192 bytes with any
+        /// omission counted, ADR-640; refused without --list)
+        #[arg(long)]
+        full: bool,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// List the block hashes in a file
-    /// (a secret-looking or .ai/ state file refuses, symlink included)
+    /// List the block hashes in a file, bounded by default
+    /// to 8192 bytes with any omission counted, --full exact
+    /// (a secret-looking or .ai/ state file refuses, symlink included, ADR-640)
     Blocks {
         /// File to inspect (never a secret-looking or .ai/ state file)
         file: PathBuf,
+        /// Exact unbounded block list (ADR-640)
+        #[arg(long)]
+        full: bool,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1618,15 +1627,16 @@ fn real_main() -> ExitCode {
             let root = Workspace::discover(&start).unwrap_or(start);
             return run_computer_use(&root, cli.root.as_deref(), action, cli.json);
         }
-        Some(Command::Blocks { file, json }) => {
+        Some(Command::Blocks { file, full, json }) => {
             let file = resolve_under_root(cli.root.as_deref(), file);
-            return run_blocks(&file, cli.json || *json);
+            return run_blocks(&file, cli.json || *json, *full, "blocks");
         }
         Some(Command::Patch {
             file,
             target,
             replacement,
             list,
+            full,
             json,
         }) => {
             let file = resolve_under_root(cli.root.as_deref(), file);
@@ -1635,6 +1645,7 @@ fn real_main() -> ExitCode {
                 target.as_deref(),
                 replacement.as_deref(),
                 *list,
+                *full,
                 cli.json || *json,
             );
         }
@@ -3413,9 +3424,19 @@ fn blocks_patch_file_error(file: &Path) -> Option<String> {
     None
 }
 
-/// Print every block in a file with its hash and line range - the discovery
-/// step an agent performs before patching.
-fn run_blocks(file: &Path, json: bool) -> ExitCode {
+/// Print the blocks in a file with hash and line range - the
+/// discovery step an agent performs before patching. The
+/// default list is bounded to 8192 bytes on both shapes
+/// (ADR-640): a large file's whole list was 774,827 compact
+/// JSON / 362,292 human stdout bytes on this repo's largest
+/// source file. A list inside the budget is byte-identical;
+/// a larger one keeps the longest prefix in file order, with
+/// the omission counted and the exact full retrieval named.
+/// `--full` is the caller's own budget decision and prints
+/// the exact list. `surface` is the command the caller
+/// stated (`blocks`, or `patch --list`), so the named
+/// retrieval is the command that actually retrieves it.
+fn run_blocks(file: &Path, json: bool, full: bool, surface: &str) -> ExitCode {
     if let Some(message) = blocks_patch_file_error(file) {
         return refuse(json, 2, &message);
     }
@@ -3427,6 +3448,19 @@ fn run_blocks(file: &Path, json: bool) -> ExitCode {
         }
     };
     let blocks = va_harness::patcher::segment_blocks(&source);
+    let full_retrieval = if surface == "patch --list" {
+        format!(
+            "vibe-assembly patch {} --list --full{}",
+            file.display(),
+            if json { " --json" } else { "" }
+        )
+    } else {
+        format!(
+            "vibe-assembly blocks {} --full{}",
+            file.display(),
+            if json { " --json" } else { "" }
+        )
+    };
     if json {
         let rows: Vec<serde_json::Value> = blocks
             .iter()
@@ -3440,25 +3474,110 @@ fn run_blocks(file: &Path, json: bool) -> ExitCode {
                 })
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::json!({"status": "ok", "file": file.display().to_string(), "blocks": rows})
-        );
+        let document =
+            serde_json::json!({"status": "ok", "file": file.display().to_string(), "blocks": rows});
+        let document = if full {
+            document
+        } else {
+            va_harness::patcher::bounded_blocks_document(
+                document,
+                serde_json::json!({}),
+                &full_retrieval,
+            )
+        };
+        println!("{document}");
         return ExitCode::SUCCESS;
     }
     if blocks.is_empty() {
         println!("(no blocks - file is empty)");
         return ExitCode::SUCCESS;
     }
-    for b in &blocks {
-        println!(
-            "{:<5}  lines {:>4}-{:<4}  {}",
-            va_harness::patcher::short_hash(b.hash),
-            b.start_line,
-            b.end_line,
-            b.signature
-        );
+    let lines: Vec<String> = blocks
+        .iter()
+        .map(|b| {
+            format!(
+                "{:<5}  lines {:>4}-{:<4}  {}",
+                va_harness::patcher::short_hash(b.hash),
+                b.start_line,
+                b.end_line,
+                b.signature
+            )
+        })
+        .collect();
+    let total_bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
+    if full || total_bytes <= va_harness::patcher::BLOCKS_DOCUMENT_MAX_BYTES {
+        for line in &lines {
+            println!("{line}");
+        }
+        return ExitCode::SUCCESS;
     }
+    // Bounded human list (ADR-640): longest line prefix in
+    // file order that fits beside the omission line, which
+    // counts the shed blocks and names the exact retrieval.
+    let total = lines.len();
+    let omission = |shown: usize, signature_dropped: usize| {
+        if signature_dropped > 0 {
+            format!(
+                "({} of {total} blocks omitted, {signature_dropped} signature bytes omitted; exact list: {full_retrieval})",
+                total - shown
+            )
+        } else {
+            format!(
+                "({} of {total} blocks omitted; exact list: {full_retrieval})",
+                total - shown
+            )
+        }
+    };
+    let prefix_bytes: Vec<usize> = lines
+        .iter()
+        .scan(0usize, |sum, line| {
+            *sum += line.len() + 1;
+            Some(*sum)
+        })
+        .collect();
+    let fits = |shown: usize| {
+        let shown_bytes = if shown == 0 {
+            0
+        } else {
+            prefix_bytes[shown - 1]
+        };
+        shown_bytes + omission(shown, 0).len() < va_harness::patcher::BLOCKS_DOCUMENT_MAX_BYTES
+    };
+    let (mut lo, mut hi) = (0usize, total);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        // One line alone passes the budget (a very long
+        // first line): keep its longest prefix that fits
+        // beside the omission line, shed bytes counted.
+        let first = &lines[0];
+        let budget = va_harness::patcher::BLOCKS_DOCUMENT_MAX_BYTES;
+        let mut keep = budget.saturating_sub(omission(1, first.len()).len() + 2);
+        while keep > 0 && !first.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        // The exact omission count can only shrink from the
+        // widest placeholder above; re-trim until it fits.
+        while keep > 0 && keep + 1 + omission(1, first.len() - keep).len() + 1 > budget {
+            keep -= 1;
+            while keep > 0 && !first.is_char_boundary(keep) {
+                keep -= 1;
+            }
+        }
+        println!("{}", &first[..keep]);
+        println!("{}", omission(1, first.len() - keep));
+        return ExitCode::SUCCESS;
+    }
+    for line in &lines[..lo] {
+        println!("{line}");
+    }
+    println!("{}", omission(lo, 0));
     ExitCode::SUCCESS
 }
 
@@ -3478,6 +3597,7 @@ fn run_patch(
     target: Option<&str>,
     replacement: Option<&str>,
     list: bool,
+    full: bool,
     json: bool,
 ) -> ExitCode {
     // ADR-472: the same file judgement as blocks, before
@@ -3496,7 +3616,17 @@ fn run_patch(
                 "--list only shows block hashes and would ignore --target and the replacement, leaving the file unpatched; drop --list to patch, or drop --target and the replacement to list",
             );
         }
-        return run_blocks(file, json);
+        return run_blocks(file, json, full, "patch --list");
+    }
+    if full {
+        // ADR-640: --full states the exact block list beside
+        // --list; beside a patch it would be ignored while
+        // the file is rewritten, so it refuses by name.
+        return refuse(
+            json,
+            2,
+            "--full only binds beside --list, where it prints the exact unbounded block list; drop --full to patch, or add --list to list",
+        );
     }
     let target = match target {
         Some(target) => target,

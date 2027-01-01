@@ -3550,6 +3550,119 @@ fn blocks_and_patch_refuse_secret_and_ai_state_files() {
 }
 
 #[test]
+fn blocks_bounded_by_default_full_exact() {
+    // ADR-640: `blocks` printed every block unbounded on
+    // both shapes (774,827 compact JSON / 362,292 human
+    // stdout bytes on this repo's largest source file). The
+    // default now fits 8192 bytes keeping the file-order
+    // prefix with the omission counted and --full named,
+    // --full is exact on both shapes and beside
+    // `patch --list`, --full without --list refuses instead
+    // of dropping beside a patch, and a small file is
+    // unchanged.
+    let base = std::env::temp_dir().join(format!("va-blocks-bounded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let mut content = String::new();
+    for i in 0..201 {
+        content.push_str(&format!(
+            "pub fn func_{i}(x: i32) -> i32 {{\n    x + {i}\n}}\n"
+        ));
+    }
+    std::fs::write(base.join("big.rs"), &content).unwrap();
+    std::fs::write(base.join("small.rs"), "pub fn a() {}\n").unwrap();
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["blocks", "big.rs", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.len() <= 8192,
+        "bounded JSON is {} bytes",
+        stdout.len()
+    );
+    let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["status"], "ok");
+    assert_eq!(doc["file"], "big.rs");
+    let total = doc["blocks_total"].as_u64().unwrap() as usize;
+    let shown = doc["blocks_shown"].as_u64().unwrap() as usize;
+    assert!(total > shown && shown > 0, "total {total} shown {shown}");
+    assert_eq!(shown, doc["blocks"].as_array().unwrap().len());
+    assert_eq!(doc["document_omitted"]["blocks"]["dropped"], total - shown);
+    assert_eq!(
+        doc["document_full"],
+        "vibe-assembly blocks big.rs --full --json"
+    );
+    assert_eq!(
+        doc["blocks"][0]["signature"],
+        "pub fn func_0(x: i32) -> i32 {"
+    );
+
+    let (code, stdout, stderr) = run_cli_full(&base, &["blocks", "big.rs"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(
+        stdout.len() <= 8192,
+        "bounded human is {} bytes",
+        stdout.len()
+    );
+    assert!(
+        stdout.contains(&format!("({} of {total} blocks omitted;", total - shown))
+            || stdout.contains("blocks omitted;"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("exact list: vibe-assembly blocks big.rs --full)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("func_0"), "{stdout}");
+    assert!(!stdout.contains("func_200"), "bounded human kept the tail");
+
+    // --full is exact on both shapes, and beside patch --list.
+    let (code, stdout, stderr) = run_cli_full(&base, &["blocks", "big.rs", "--json", "--full"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.len() > 8192, "full JSON is {} bytes", stdout.len());
+    let full_doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(full_doc["blocks"].as_array().unwrap().len(), total);
+    assert!(full_doc.get("document_omitted").is_none(), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["patch", "big.rs", "--list", "--full"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("func_200"), "full list truncated");
+    assert!(!stdout.contains("blocks omitted"), "full list bounded");
+
+    // --full without --list would drop beside a patch: refuse.
+    let (code, stdout, stderr) = run_cli_full(
+        &base,
+        &[
+            "patch",
+            "small.rs",
+            "--target",
+            "0000",
+            "pub fn b() {}",
+            "--full",
+        ],
+    );
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(
+        stdout.contains("--full only binds beside --list")
+            || stderr.contains("--full only binds beside --list"),
+        "{stdout} {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base.join("small.rs")).unwrap(),
+        "pub fn a() {}\n"
+    );
+
+    // Small file: unchanged, no omission accounting.
+    let (code, stdout, stderr) = run_cli_full(&base, &["blocks", "small.rs", "--json"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(!stdout.contains("document_omitted"), "{stdout}");
+    let (code, stdout, stderr) = run_cli_full(&base, &["blocks", "small.rs"]);
+    assert_eq!(code, 0, "{stdout} {stderr}");
+    assert!(stdout.contains("pub fn a() {}"), "{stdout}");
+    assert!(!stdout.contains("omitted"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn broken_ai_marker_refuses_by_name_instead_of_absent() {
     // ADR-477: a `.ai` that exists but is not a directory (a
     // regular file, a symlink to a file, a dangling symlink)

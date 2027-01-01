@@ -233,6 +233,146 @@ pub fn short_hash(hash: u64) -> String {
     format!("{:04X}", (hash >> 48) as u16)
 }
 
+/// Default byte budget for a blocks document (ADR-640), the
+/// same 8192 every other default agent-facing document
+/// carries since ADR-630.
+pub const BLOCKS_DOCUMENT_MAX_BYTES: usize = 8192;
+
+/// Bound one blocks document to BLOCKS_DOCUMENT_MAX_BYTES
+/// pretty-printed bytes by default (ADR-640). Listing every
+/// block of a large file was the largest remaining default
+/// agent-facing document in the tree (1,024,984 MCP text
+/// bytes on this repo's largest source file, census wave
+/// 555): the discovery step before patching taxed an outer
+/// agent's context with thousands of hashes it mostly never
+/// patches. The document is either the bare row array (MCP)
+/// or an object carrying the rows under `blocks` (CLI); a
+/// document already inside the budget is returned unchanged,
+/// byte-identical. A larger one keeps the longest prefix of
+/// rows in file order that fits (a first row too large whole
+/// keeps its identity plus the longest signature prefix),
+/// states the file identity passed in `identity` (merged
+/// only into the bounded shape), the block total, and how
+/// many rows are shown, and counts every shed row (and shed
+/// signature bytes) in `document_omitted`, with the
+/// unbounded size in `document_full_bytes` and the exact
+/// full retrieval named in `document_full`, so a cold agent
+/// never reads a bounded list as the whole file or guesses
+/// how to get the rest. An explicit full read never calls
+/// this; it is the caller's own budget decision and stays
+/// exact.
+pub fn bounded_blocks_document(
+    document: serde_json::Value,
+    identity: serde_json::Value,
+    full_retrieval: &str,
+) -> serde_json::Value {
+    let pretty_len = |value: &serde_json::Value| {
+        serde_json::to_string_pretty(value).map_or(usize::MAX, |text| text.len())
+    };
+    let full_bytes = pretty_len(&document);
+    if full_bytes <= BLOCKS_DOCUMENT_MAX_BYTES {
+        return document;
+    }
+    let rows: Vec<serde_json::Value> = match &document {
+        serde_json::Value::Array(rows) => rows.clone(),
+        serde_json::Value::Object(object) => object
+            .get("blocks")
+            .and_then(|blocks| blocks.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        _ => return document,
+    };
+    let total = rows.len();
+    // Placeholder accounting at its widest (the totals), so
+    // the exact counts written after selection can only
+    // shrink the document, never push it back over.
+    let candidate = |shown_rows: Vec<serde_json::Value>, signature_dropped: usize| {
+        let mut doc = match &document {
+            serde_json::Value::Object(object) => {
+                let mut object = object.clone();
+                object.insert("blocks".to_string(), serde_json::Value::Array(shown_rows));
+                serde_json::Value::Object(object)
+            }
+            _ => serde_json::json!({ "blocks": shown_rows }),
+        };
+        if let (Some(object), Some(identity)) = (doc.as_object_mut(), identity.as_object()) {
+            for (key, value) in identity {
+                object.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        let mut omitted = serde_json::json!({
+            "blocks": { "dropped": total, "unit": "items" },
+        });
+        if signature_dropped > 0 {
+            omitted["signature"] =
+                serde_json::json!({ "dropped": signature_dropped, "unit": "bytes" });
+        }
+        doc["blocks_total"] = serde_json::json!(total);
+        doc["blocks_shown"] = serde_json::json!(total);
+        doc["document_budget_bytes"] = serde_json::json!(BLOCKS_DOCUMENT_MAX_BYTES);
+        doc["document_full_bytes"] = serde_json::json!(full_bytes);
+        doc["document_full"] = serde_json::json!(full_retrieval);
+        doc["document_omitted"] = omitted;
+        doc
+    };
+    // Longest row prefix in file order that fits.
+    let (mut lo, mut hi) = (0usize, total);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if pretty_len(&candidate(rows[..mid].to_vec(), 0)) <= BLOCKS_DOCUMENT_MAX_BYTES {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut shown = lo;
+    let mut signature_dropped = 0usize;
+    let mut shown_rows: Vec<serde_json::Value> = rows[..shown].to_vec();
+    if shown == 0 && total > 0 {
+        // One row alone passes the budget (a very long first
+        // line): keep the first block's identity beside the
+        // longest signature prefix that fits, shed signature
+        // bytes counted, never silent.
+        if let Some(signature) = rows[0]
+            .get("signature")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+        {
+            let with_prefix = |keep: usize| {
+                let mut row = rows[0].clone();
+                row["signature"] = serde_json::json!(&signature[..keep]);
+                candidate(vec![row], signature.len() - keep)
+            };
+            let (mut keep_lo, mut keep_hi) = (0usize, signature.len());
+            while keep_lo < keep_hi {
+                let mid = (keep_lo + keep_hi).div_ceil(2);
+                let mut end = mid;
+                while end > 0 && !signature.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if pretty_len(&with_prefix(end)) <= BLOCKS_DOCUMENT_MAX_BYTES {
+                    keep_lo = mid;
+                } else {
+                    keep_hi = mid - 1;
+                }
+            }
+            let mut end = keep_lo;
+            while end > 0 && !signature.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut row = rows[0].clone();
+            row["signature"] = serde_json::json!(&signature[..end]);
+            signature_dropped = signature.len() - end;
+            shown_rows = vec![row];
+            shown = 1;
+        }
+    }
+    let mut doc = candidate(shown_rows, signature_dropped);
+    doc["blocks_shown"] = serde_json::json!(shown);
+    doc["document_omitted"]["blocks"]["dropped"] = serde_json::json!(total - shown);
+    doc
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchError {
     /// No block in the file carries this hash.
@@ -1699,5 +1839,121 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("999#0000"), "err: {err}");
+    }
+
+    #[test]
+    fn bounded_blocks_document_fits_budget_counts_omitted_keeps_prefix() {
+        // ADR-640: listing every block of a large file was
+        // the largest remaining default document (1,024,984
+        // MCP text bytes on this repo's largest file). The
+        // bounded default fits 8192 pretty-printed bytes,
+        // keeps the longest row prefix in file order with
+        // identity and totals, and counts every shed row
+        // beside the exact full retrieval; a small list is
+        // byte-identical on both document shapes.
+        let rows: Vec<serde_json::Value> = (0..201)
+            .map(|i| {
+                serde_json::json!({
+                    "start_line": i * 3 + 1,
+                    "end_line": i * 3 + 3,
+                    "short_hash": format!("{i:04X}"),
+                    "full_hash": i,
+                    "signature": format!("pub fn func_{i}(x: i32) -> i32 {{"),
+                })
+            })
+            .collect();
+        let bounded = bounded_blocks_document(
+            serde_json::Value::Array(rows.clone()),
+            serde_json::json!({ "file": "src/big.rs" }),
+            "vibe_assembly_list_blocks with full:true",
+        );
+        let text = serde_json::to_string_pretty(&bounded).unwrap();
+        assert!(
+            text.len() <= BLOCKS_DOCUMENT_MAX_BYTES,
+            "bounded document is {} bytes",
+            text.len()
+        );
+        assert_eq!(bounded["file"], "src/big.rs");
+        assert_eq!(bounded["blocks_total"], 201);
+        assert_eq!(bounded["document_budget_bytes"], 8192);
+        assert_eq!(
+            bounded["document_full"],
+            "vibe_assembly_list_blocks with full:true"
+        );
+        assert!(
+            bounded["document_full_bytes"].as_u64().unwrap() as usize > BLOCKS_DOCUMENT_MAX_BYTES
+        );
+        let shown = bounded["blocks_shown"].as_u64().unwrap() as usize;
+        assert_eq!(shown, bounded["blocks"].as_array().unwrap().len());
+        assert!((1..201).contains(&shown), "shown {shown}");
+        assert_eq!(
+            bounded["document_omitted"]["blocks"]["dropped"],
+            201 - shown
+        );
+        // Prefix in file order: first and last shown rows are
+        // the file's first rows, never a re-ranked subset.
+        assert_eq!(bounded["blocks"][0], rows[0]);
+        assert_eq!(bounded["blocks"][shown - 1], rows[shown - 1]);
+
+        // One row alone past the budget keeps its identity
+        // beside a signature prefix, shed bytes counted.
+        let huge = vec![serde_json::json!({
+            "start_line": 1,
+            "end_line": 1,
+            "short_hash": "ABCD",
+            "full_hash": 7,
+            "signature": "x".repeat(20_000),
+        })];
+        let bounded_huge = bounded_blocks_document(
+            serde_json::Value::Array(huge),
+            serde_json::json!({ "file": "src/min.rs" }),
+            "exact retrieval",
+        );
+        let text = serde_json::to_string_pretty(&bounded_huge).unwrap();
+        assert!(
+            text.len() <= BLOCKS_DOCUMENT_MAX_BYTES,
+            "bounded huge-row document is {} bytes",
+            text.len()
+        );
+        assert_eq!(bounded_huge["blocks_shown"], 1);
+        assert_eq!(bounded_huge["blocks"][0]["short_hash"], "ABCD");
+        let kept = bounded_huge["blocks"][0]["signature"]
+            .as_str()
+            .unwrap()
+            .len();
+        assert!((1..20_000).contains(&kept), "kept {kept}");
+        assert_eq!(
+            bounded_huge["document_omitted"]["signature"]["dropped"],
+            20_000 - kept
+        );
+        assert_eq!(bounded_huge["document_omitted"]["blocks"]["dropped"], 0);
+
+        // Small lists: byte-identical, no omission accounting,
+        // on the bare-array and the object shape alike.
+        let small = serde_json::Value::Array(rows[..2].to_vec());
+        let bounded_small = bounded_blocks_document(
+            small.clone(),
+            serde_json::json!({ "file": "src/big.rs" }),
+            "exact retrieval",
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(&bounded_small).unwrap(),
+            serde_json::to_string_pretty(&small).unwrap()
+        );
+        let small_object = serde_json::json!({
+            "status": "ok",
+            "file": "src/big.rs",
+            "blocks": rows[..2].to_vec(),
+        });
+        let bounded_object = bounded_blocks_document(
+            small_object.clone(),
+            serde_json::json!({}),
+            "exact retrieval",
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(&bounded_object).unwrap(),
+            serde_json::to_string_pretty(&small_object).unwrap()
+        );
+        assert!(bounded_small.get("document_omitted").is_none());
     }
 }

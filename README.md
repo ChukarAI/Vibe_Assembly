@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1840 tests in the workspace (1838 passing locally; the 2
+**Current status:** 1843 tests in the workspace (1841 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -790,7 +790,7 @@ Chat / Architect remains a hard read-only boundary.
 | `mcp` | Start the Model Context Protocol server over stdio |
 | `agent` | Agent-facing surface: per-role model map, Router model discovery, structured runs (all with `--json`) |
 | `patch` | Apply a hash-anchored patch by block hash (a secret-looking or `.ai/` state file refuses with `fix_arguments`, symlink included, ADR-472; a non-hex `--target` refuses with `fix_arguments` at its established exit 1, ADR-480) |
-| `blocks` | List block hashes in a file (a secret-looking or `.ai/` state file refuses with `fix_arguments`, symlink included, so no first line ever prints; ADR-472) |
+| `blocks` | List block hashes in a file, bounded by default to 8192 bytes on either shape with any omission counted, `--full` exact (also beside `patch --list`; a secret-looking or `.ai/` state file refuses with `fix_arguments`, symlink included, so no first line ever prints; ADR-472, ADR-640) |
 | `harness inspect` | Show the six harness surfaces, per-task overlays, and EXPERIENCE.md lessons; an overlay or experience file that cannot bind (wrong name, suffix, or folder) refuses instead of reporting pristine or zero lessons, as does a lesson stated as orphan fields with no heading or an entry carrying a stray line no reader binds (ADR-487) |
 | `computer-use policy` | Print the default Computer Use safety policy (dry-run core) |
 | `computer-use dry-run <plan.json>` | Validate and simulate a Computer Use action batch against the safety policy without touching the OS (a secret-looking or `.ai/` state plan file refuses with `fix_arguments`, symlink included, on dry-run and live alike, ADR-475; a malformed stated plan, dry-run-only live fields, and the live enable/allowlist/approver shapes refuse with `fix_arguments`, ADR-480) |
@@ -1434,7 +1434,9 @@ chunks inside an explicit byte budget),
 before implementing),
 `vibe_assembly_record_incident` (record one incident for prior-art
 search),
-`vibe_assembly_list_blocks` / `vibe_assembly_patch_block` /
+`vibe_assembly_list_blocks` (bounded by default to 8192 bytes with
+any omission counted, `full: true` exact, ADR-640) /
+`vibe_assembly_patch_block` /
 `vibe_assembly_diagnose_blocks` (hash-anchored block inspection and
 patching), `vibe_assembly_judge_diff` (deterministic diff gate),
 `vibe_assembly_session_dag` (status / fork / rollback / compact),
@@ -1932,7 +1934,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1840 tests (1838 passing locally; 2 pre-existing sandbox
+Current workspace: **1843 tests (1841 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock
