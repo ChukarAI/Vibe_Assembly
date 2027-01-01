@@ -720,7 +720,7 @@ and the MCP-first agent binary.
   checkout; that is an internal rehearsal, not external-user
   proof. The exact stranger demo is `docs/launch-demo.md`
   (offline path guaranteed, Router path optional and labelled).
-- **Suite:** 1846 tests in the workspace (1844 passing locally;
+- **Suite:** 1849 tests in the workspace (1847 passing locally;
   the 2 failures are the pre-existing sandbox UDP-discovery
   tests), clippy clean with `-D warnings`.
 

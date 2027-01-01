@@ -218,7 +218,7 @@ its checksum the same way, replace the binary. Uninstall: delete the
 binary (and the project's `.ai/` if you want the state gone; the
 Windows desktop also keeps `%APPDATA%\Vibe Assembly\preferences.conf`).
 
-**Current status:** 1846 tests in the workspace (1844 passing locally; the 2
+**Current status:** 1849 tests in the workspace (1847 passing locally; the 2
 failures are the pre-existing sandbox UDP-discovery tests, where UDP loopback
 is unavailable), clippy clean with `-D warnings`, all release binaries
 build. GitHub Actions runs the full workspace on Windows and the
@@ -999,6 +999,7 @@ Common environment variables:
 | `VIBE_WORKSPACE` | Desktop checkout root; when set it is the only checkout considered, never a silent fallthrough to the launch directory |
 | `VIBE_ASSEMBLY_PROFILE` | Force `auto`, `vps`, `portable`, or `workstation`; a malformed value is named in `profile` output (`profile_env_error`, exit 2), never silently auto |
 | `VIBE_ASSEMBLY_EDIT_FORMAT` | Edit-format opt-in `block`, `whole_file`, or `hashline`; a malformed value refuses the run/eval before any spend |
+| `VIBE_ASSEMBLY_MCP_TOOLS` | Restrict which MCP tools the server exposes: `read_only` (exactly the tools stating `readOnlyHint`) or a comma-separated allowlist of exact tool names; hidden tools are unlisted, undescribed, and uncallable, and a malformed value refuses server startup by name instead of exposing everything (unset/blank exposes all 31) |
 | `VIBE_RUST_ANALYZER_TIMEOUT_MS` | rust-analyzer graph timeout `0..=600000` ms (`0` disables); a malformed value disables the attempt with the reason stated |
 
 Router endpoint variables resolve as one endpoint (ADR-057):
@@ -1936,7 +1937,7 @@ and excludes Windows-targeted GPUI on Linux, where `va-core`, `va-harness`,
 `va-cli`, and `va-agent` are checked and tested headlessly. On Windows with limited resources,
 append `-j 2` to Cargo commands.
 
-Current workspace: **1846 tests (1844 passing locally; 2 pre-existing sandbox
+Current workspace: **1849 tests (1847 passing locally; 2 pre-existing sandbox
 UDP-discovery failures)**, clippy clean, all release binaries built. GitHub
 Actions verifies the Windows workspace and the headless Linux
 core/harness/CLI/agent crates. The live HTTP planner is tested against a local mock

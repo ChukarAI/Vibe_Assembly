@@ -70,6 +70,15 @@
 //! for what was already tried, with ranked matches and one
 //! exact next_action; an unreadable archive refuses by name.
 //!
+//! ADR-642: server-side tool visibility. The operator may
+//! restrict which tools this server exposes at all with
+//! `VIBE_ASSEMBLY_MCP_TOOLS` (`read_only`, or a comma-separated
+//! allowlist of exact tool names); one predicate then gates
+//! `tools/list`, `vibe_assembly_tool_detail`, and dispatch, so a
+//! hidden tool is neither listed, described, nor callable. A
+//! malformed value refuses startup by name instead of silently
+//! exposing everything; unset keeps every tool visible.
+//!
 //! ADR-310: the request envelope states one coherent JSON-RPC
 //! 2.0 / MCP request or refuses as an invalid request before
 //! anything executes: the stated version, only request fields
@@ -78,7 +87,7 @@
 //! tool (`name`, `arguments`, `_meta` only), and the standard
 //! `ping` request answers instead of reading as unknown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -237,11 +246,11 @@ fn read_mcp_frame<R: BufRead>(reader: &mut R, cap: usize) -> std::io::Result<Opt
 /// read as one bounded UTF-8 line (ADR-219): `id` is null
 /// because the request's own id is exactly what could not be
 /// trusted or read.
-fn mcp_frame_error(code: i64, message: String) -> String {
+fn mcp_frame_error(code: i64, message: String, visibility: &ToolVisibility) -> String {
     json!({
         "jsonrpc": "2.0",
         "id": Value::Null,
-        "error": structured_bare_error(json!({ "code": code, "message": message }), None)
+        "error": structured_bare_error(json!({ "code": code, "message": message }), None, visibility)
     })
     .to_string()
 }
@@ -260,7 +269,7 @@ fn mcp_frame_error(code: i64, message: String) -> String {
 /// tool_detail route named when the tool is known. A runtime
 /// failure (-32000) is `inspect`, never mislabelled as an
 /// argument refusal.
-fn structured_bare_error(error: Value, tool: Option<&str>) -> Value {
+fn structured_bare_error(error: Value, tool: Option<&str>, visibility: &ToolVisibility) -> Value {
     if error.get("data").is_some() {
         return error;
     }
@@ -283,9 +292,13 @@ fn structured_bare_error(error: Value, tool: Option<&str>) -> Value {
             "invalid_params",
             "fix_arguments",
             match tool {
-                Some(tool) => format!(
+                Some(tool) if visibility.visible("vibe_assembly_tool_detail") => format!(
                     "correct the arguments named in the error, or call vibe_assembly_tool_detail with tool {tool} for its exact argument shape, then retry"
                 ),
+                Some(_) => {
+                    "correct the arguments named in the error, then retry; nothing executed"
+                        .to_string()
+                }
                 None => {
                     "correct the params named in the error and resend; nothing executed"
                         .to_string()
@@ -296,9 +309,12 @@ fn structured_bare_error(error: Value, tool: Option<&str>) -> Value {
             "tool_error",
             "inspect",
             match tool {
-                Some(tool) => format!(
+                Some(tool) if visibility.visible("vibe_assembly_tool_detail") => format!(
                     "fix the cause named in the error, then retry; if the cause is an argument, vibe_assembly_tool_detail with tool {tool} states the exact shape"
                 ),
+                Some(_) => {
+                    "fix the cause named in the error, then retry".to_string()
+                }
                 None => "fix the cause named in the error, then retry".to_string(),
             },
         ),
@@ -326,6 +342,7 @@ fn serve_mcp_frames<R: BufRead, W: Write>(
     writer: &mut W,
     start: &Path,
     cap: usize,
+    visibility: &ToolVisibility,
 ) -> std::io::Result<()> {
     while let Some(frame) = read_mcp_frame(reader, cap)? {
         let response = match frame {
@@ -335,6 +352,7 @@ fn serve_mcp_frames<R: BufRead, W: Write>(
                     "Invalid request: frame exceeds the {cap}-byte MCP request cap; \
                      send smaller arguments or pass large content by file path"
                 ),
+                visibility,
             )),
             McpFrame::Line(bytes) => match std::str::from_utf8(&bytes) {
                 Ok(text) => {
@@ -342,12 +360,13 @@ fn serve_mcp_frames<R: BufRead, W: Write>(
                     if trimmed.is_empty() {
                         None
                     } else {
-                        handle_mcp_request(trimmed, start)
+                        handle_mcp_request_with(trimmed, start, visibility)
                     }
                 }
                 Err(_) => Some(mcp_frame_error(
                     -32700,
                     "Parse error: request frame is not valid UTF-8".to_string(),
+                    visibility,
                 )),
             },
         };
@@ -411,6 +430,11 @@ fn mcp_terminal_refusal(stdin_is_terminal: bool) -> Option<String> {
 }
 
 pub fn run_mcp_server(start: &Path) -> std::io::Result<()> {
+    // ADR-642: a stated visibility filter that cannot bind
+    // refuses startup before any frame is read; it never
+    // falls back to exposing every tool.
+    let visibility = ToolVisibility::from_env()
+        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
     if let Some(refusal) = mcp_terminal_refusal(std::io::IsTerminal::is_terminal(&std::io::stdin()))
     {
         return Err(std::io::Error::new(
@@ -421,7 +445,13 @@ pub fn run_mcp_server(start: &Path) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = StdoutWriter;
     let mut handle = stdin.lock();
-    serve_mcp_frames(&mut handle, &mut stdout, start, MAX_MCP_REQUEST_BYTES)
+    serve_mcp_frames(
+        &mut handle,
+        &mut stdout,
+        start,
+        MAX_MCP_REQUEST_BYTES,
+        &visibility,
+    )
 }
 
 /// The full tool catalog: every tool's complete description and
@@ -1265,6 +1295,116 @@ fn tool_annotations(name: &str) -> Value {
     })
 }
 
+/// Environment variable restricting which MCP tools this
+/// server exposes (ADR-642). Absent or blank means every
+/// registered tool; `read_only` means exactly the tools whose
+/// ADR-621 risk class states `readOnlyHint`; anything else is
+/// a comma-separated allowlist of exact tool names. A stated
+/// value that cannot bind refuses startup by name, never a
+/// silent fall back to all-visible (the ADR-207 shape).
+pub const MCP_TOOLS_ENV: &str = "VIBE_ASSEMBLY_MCP_TOOLS";
+
+/// The one visibility predicate (ADR-642): `tools/list`,
+/// `vibe_assembly_tool_detail`, and dispatch all gate on
+/// `visible`, so a hidden tool cannot stay callable or
+/// describable behind an unlisted name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolVisibility {
+    All,
+    Only(BTreeSet<String>),
+}
+
+impl ToolVisibility {
+    fn visible(&self, name: &str) -> bool {
+        match self {
+            ToolVisibility::All => true,
+            ToolVisibility::Only(names) => names.contains(name),
+        }
+    }
+
+    /// Resolve the stated environment value. `read_only`
+    /// derives from the one risk-class table, so the preset
+    /// can never drift from the hints clients already see.
+    fn parse(value: Option<&std::ffi::OsStr>) -> Result<ToolVisibility, String> {
+        let Some(value) = value else {
+            return Ok(ToolVisibility::All);
+        };
+        let Some(text) = value.to_str() else {
+            return Err(format!(
+                "{MCP_TOOLS_ENV} is set to a non-UTF8 value; unset it, or set read_only or a comma-separated list of exact tool names; nothing was executed"
+            ));
+        };
+        if text.trim().is_empty() {
+            return Ok(ToolVisibility::All);
+        }
+        let catalog = tool_catalog();
+        let registered: Vec<&str> = catalog
+            .as_array()
+            .map(|entries| entries.iter().filter_map(|e| e["name"].as_str()).collect())
+            .unwrap_or_default();
+        let stated: Vec<&str> = text.split(',').map(str::trim).collect();
+        if stated == ["read_only"] {
+            return Ok(ToolVisibility::Only(
+                registered
+                    .into_iter()
+                    .filter(|name| tool_annotations(name)["readOnlyHint"].as_bool() == Some(true))
+                    .map(str::to_string)
+                    .collect(),
+            ));
+        }
+        let mut names = BTreeSet::new();
+        for name in stated {
+            if name.is_empty() {
+                return Err(format!(
+                    "{MCP_TOOLS_ENV} states an empty tool name; state exact tool names separated by commas, read_only alone, or unset it; nothing was executed"
+                ));
+            }
+            if name == "read_only" {
+                return Err(format!(
+                    "{MCP_TOOLS_ENV}: read_only must stand alone, not beside tool names; nothing was executed"
+                ));
+            }
+            if !registered.contains(&name) {
+                return Err(format!(
+                    "{MCP_TOOLS_ENV} names `{}`, which is not a registered tool; valid names: {}; nothing was executed",
+                    va_core::runtime::bounded_value_echo(name),
+                    registered.join(", ")
+                ));
+            }
+            if !names.insert(name.to_string()) {
+                return Err(format!(
+                    "{MCP_TOOLS_ENV} states `{name}` twice; state each tool once; nothing was executed"
+                ));
+            }
+        }
+        Ok(ToolVisibility::Only(names))
+    }
+
+    fn from_env() -> Result<ToolVisibility, String> {
+        ToolVisibility::parse(std::env::var_os(MCP_TOOLS_ENV).as_deref())
+    }
+}
+
+/// The refusal a hidden tool earns at dispatch and at tool
+/// detail (ADR-642): machine-readable, naming the operator
+/// fix, executing and describing nothing.
+fn hidden_tool_error(name: &str) -> Value {
+    let message =
+        format!("tool `{name}` is hidden by this server's {MCP_TOOLS_ENV} visibility filter");
+    json!({
+        "code": -32601,
+        "message": message,
+        "data": {
+            "kind": "tool_hidden",
+            "message": message,
+            "next_action": "list_tools",
+            "next_action_detail": format!(
+                "call tools/list for the tools this server exposes and use one of those; to enable `{name}` the operator must restart this server with {MCP_TOOLS_ENV} unset or naming it; nothing executed"
+            ),
+        }
+    })
+}
+
 /// Fail-closed argument validation against the catalog schema
 /// (ADR-179, nested since ADR-192, map keys since ADR-193,
 /// discriminated items since ADR-197): an
@@ -1750,8 +1890,16 @@ fn strip_schema_descriptions(value: &mut Value) {
 /// summary, schema shape. The full catalog taxed every agent
 /// session ~29 KB before its first call; detail now loads only
 /// for the tools actually used.
-fn slim_tool_catalog() -> Value {
+fn slim_tool_catalog(visibility: &ToolVisibility) -> Value {
     let mut tools = tool_catalog();
+    // ADR-642: hidden tools are omitted, never listed.
+    if let Some(entries) = tools.as_array_mut() {
+        entries.retain(|entry| {
+            entry["name"]
+                .as_str()
+                .is_some_and(|name| visibility.visible(name))
+        });
+    }
     if let Some(entries) = tools.as_array_mut() {
         for entry in entries {
             let name = entry["name"].as_str().unwrap_or("").to_string();
@@ -1782,9 +1930,17 @@ fn slim_tool_catalog() -> Value {
     tools
 }
 
+/// The initialize instructions, byte-identical whenever
+/// `vibe_assembly_tool_detail` is visible (ADR-642).
+const MCP_INSTRUCTIONS: &str = "tools/list is a slim catalog (name, one-line summary, schema shape with machine-readable minimum/maximum/default where an argument has them): before the first use of a tool, or whenever a summary leaves any doubt about arguments, ranges, defaults, or side effects, call vibe_assembly_tool_detail with its name for the full description instead of guessing. Tools whose summary ends in [workspace] (plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Unmarked tools work anywhere. A top-level argument given as null counts as omitted; a nested null (inside an object, map, or array argument) refuses with its exact path unless the schema states nullable, so omit nested fields instead of nulling them. On any error, switch on data.next_action instead of parsing prose; every error carries it.";
+
 /// Process a single JSON-RPC string, returning the serialized response (if not a notification).
 /// `start` is the launch directory the workspace is discovered from.
 pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
+    handle_mcp_request_with(raw, start, &ToolVisibility::All)
+}
+
+fn handle_mcp_request_with(raw: &str, start: &Path, visibility: &ToolVisibility) -> Option<String> {
     let frame_error = |id: Value, code: i64, message: String| {
         Some(
             json!({
@@ -1793,6 +1949,7 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
                 "error": structured_bare_error(
                     json!({ "code": code, "message": message }),
                     None,
+                    visibility,
                 )
             })
             .to_string(),
@@ -1899,6 +2056,16 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
         return frame_error(id, -32602, message);
     }
 
+    // ADR-642: the instructions name tool_detail only when
+    // this server exposes it; the default text is unchanged.
+    let instructions = if visibility.visible("vibe_assembly_tool_detail") {
+        MCP_INSTRUCTIONS.to_string()
+    } else {
+        MCP_INSTRUCTIONS.replace(
+            "call vibe_assembly_tool_detail with its name for the full description instead of guessing",
+            "use only the tools tools/list states; a tool it does not list is not available on this server",
+        )
+    };
     let result = match req.method.as_str() {
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
@@ -1909,16 +2076,16 @@ pub fn handle_mcp_request(raw: &str, start: &Path) -> Option<String> {
                 "name": "vibe-assembly",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "tools/list is a slim catalog (name, one-line summary, schema shape with machine-readable minimum/maximum/default where an argument has them): before the first use of a tool, or whenever a summary leaves any doubt about arguments, ranges, defaults, or side effects, call vibe_assembly_tool_detail with its name for the full description instead of guessing. Tools whose summary ends in [workspace] (plus vibe_assembly_agent_roles action set and vibe_assembly_agent_doctor with local_offer) need a Vibe Assembly workspace: outside one they refuse with next_action init_workspace and create nothing: run `vibe-assembly-agent init .` in the launch directory, then retry on this same server (no restart). Unmarked tools work anywhere. A top-level argument given as null counts as omitted; a nested null (inside an object, map, or array argument) refuses with its exact path unless the schema states nullable, so omit nested fields instead of nulling them. On any error, switch on data.next_action instead of parsing prose; every error carries it."
+            "instructions": instructions
         })),
         // The standard MCP liveness request; refusing it as an
         // unknown method told clients the server was broken.
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": slim_tool_catalog() })),
+        "tools/list" => Ok(json!({ "tools": slim_tool_catalog(visibility) })),
         "tools/call" => match tools_call_params(req.params.as_ref()) {
-            Ok((tool_name, args)) => execute_tool(&tool_name, &args, start)
-                .map_err(|error| structured_bare_error(error, Some(&tool_name))),
-            Err(error) => Err(structured_bare_error(error, None)),
+            Ok((tool_name, args)) => execute_tool(&tool_name, &args, start, visibility)
+                .map_err(|error| structured_bare_error(error, Some(&tool_name), visibility)),
+            Err(error) => Err(structured_bare_error(error, None, visibility)),
         },
         other => Err(unknown_method_error(other)),
     };
@@ -2579,10 +2746,16 @@ fn closest_names<'a>(stated: &str, known: &[&'a str]) -> Vec<&'a str> {
 /// vibe_assembly_tool_detail already gave for an unknown
 /// name (ADR-166) instead of a bare not-found a cold agent
 /// must guess past.
-fn unknown_tool_error(unknown: &str) -> Value {
+fn unknown_tool_error(unknown: &str, visibility: &ToolVisibility) -> Value {
     let catalog = tool_catalog();
     let entries = catalog.as_array().cloned().unwrap_or_default();
-    let valid: Vec<&str> = entries.iter().filter_map(|e| e["name"].as_str()).collect();
+    // ADR-642: suggestions and the valid set state visible
+    // names only, so a typo near a hidden tool leaks nothing.
+    let valid: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .filter(|name| visibility.visible(name))
+        .collect();
     let suggestions = closest_names(unknown, &valid);
     let message = if suggestions.is_empty() {
         format!("Unknown tool: {unknown}")
@@ -2604,7 +2777,11 @@ fn unknown_tool_error(unknown: &str) -> Value {
                 valid.join(", ")
             ),
             "next_action": "list_tools",
-            "next_action_detail": "call tools/list for the catalog, or vibe_assembly_tool_detail with a valid name for its full description; nothing executed",
+            "next_action_detail": if visibility.visible("vibe_assembly_tool_detail") {
+                "call tools/list for the catalog, or vibe_assembly_tool_detail with a valid name for its full description; nothing executed"
+            } else {
+                "call tools/list for the catalog this server exposes; nothing executed"
+            },
         }
     })
 }
@@ -2947,7 +3124,23 @@ fn persist_mcp_session(root: &Path, session: &Session) -> Result<(), String> {
     )
 }
 
-fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> {
+fn execute_tool(
+    name: &str,
+    args: &Value,
+    start: &Path,
+    visibility: &ToolVisibility,
+) -> Result<Value, Value> {
+    // ADR-642: dispatch gates on the same predicate as the
+    // list and detail surfaces, before argument validation
+    // can leak a hidden tool's schema. An unregistered name
+    // keeps its unknown-tool answer below.
+    if !visibility.visible(name)
+        && tool_catalog()
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|e| e["name"].as_str() == Some(name)))
+    {
+        return Err(hidden_tool_error(name));
+    }
     validate_tool_args(name, args)?;
     // ADR-198: a top-level argument given as null counts as
     // omitted — strip it here, once, so every handler reads it
@@ -3007,14 +3200,37 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 return Err(structured_error(
                     "missing_tool_name",
                     "pass `tool` (one name) or `tools` (array of names)".to_string(),
-                    Some("e.g. {\"tool\": \"vibe_assembly_run_task\"}; names come from tools/list"),
+                    Some(if visibility.visible("vibe_assembly_run_task") {
+                        "e.g. {\"tool\": \"vibe_assembly_run_task\"}; names come from tools/list"
+                    } else {
+                        "pass one exact name from tools/list"
+                    }),
                 ));
             }
             let catalog = tool_catalog();
-            let entries = catalog.as_array().cloned().unwrap_or_default();
+            // ADR-642: detail serves visible entries only, and
+            // its valid-name list states visible names only.
+            let entries: Vec<Value> = catalog
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| {
+                    e["name"]
+                        .as_str()
+                        .is_some_and(|name| visibility.visible(name))
+                })
+                .collect();
             let valid: Vec<&str> = entries.iter().filter_map(|e| e["name"].as_str()).collect();
             let mut loaded: Vec<Value> = Vec::new();
             for name in &wanted {
+                if !visibility.visible(name)
+                    && catalog
+                        .as_array()
+                        .is_some_and(|all| all.iter().any(|e| e["name"].as_str() == Some(name)))
+                {
+                    return Err(hidden_tool_error(name));
+                }
                 match entries
                     .iter()
                     .find(|e| e["name"].as_str() == Some(name.as_str()))
@@ -5929,7 +6145,7 @@ fn execute_tool(name: &str, args: &Value, start: &Path) -> Result<Value, Value> 
                 &serde_json::to_value(&doc).unwrap_or(Value::Null),
             ))
         }
-        unknown => Err(unknown_tool_error(unknown)),
+        unknown => Err(unknown_tool_error(unknown, visibility)),
     }
 }
 
@@ -6010,7 +6226,7 @@ mod tests {
 
         let mut reader = std::io::Cursor::new(input);
         let mut out: Vec<u8> = Vec::new();
-        serve_mcp_frames(&mut reader, &mut out, &bare, cap).unwrap();
+        serve_mcp_frames(&mut reader, &mut out, &bare, cap, &ToolVisibility::All).unwrap();
         let text = String::from_utf8(out).unwrap();
         let responses: Vec<Value> = text
             .lines()
@@ -6411,7 +6627,7 @@ mod tests {
         );
         // The slim projection keeps the non-default hints a
         // client approval UI switches on.
-        let slim = slim_tool_catalog();
+        let slim = slim_tool_catalog(&ToolVisibility::All);
         let slim_tools = slim.as_array().unwrap();
         let judge = slim_tools
             .iter()
@@ -6428,6 +6644,210 @@ mod tests {
             "default hints are elided in slim: {}",
             live["annotations"]
         );
+    }
+
+    /// ADR-642: the stated visibility filter binds or refuses
+    /// by name; it never falls back to all-visible. Absent and
+    /// blank keep every tool, `read_only` is exactly the
+    /// ADR-621 read-only set, and an allowlist is exact.
+    #[test]
+    fn mcp_tool_visibility_filter_binds_or_refuses_by_name() {
+        use std::ffi::OsStr;
+        assert_eq!(ToolVisibility::parse(None).unwrap(), ToolVisibility::All);
+        assert_eq!(
+            ToolVisibility::parse(Some(OsStr::new("  "))).unwrap(),
+            ToolVisibility::All
+        );
+        let read_only = ToolVisibility::parse(Some(OsStr::new("read_only"))).unwrap();
+        let catalog = tool_catalog();
+        let mut visible: Vec<&str> = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .filter(|name| read_only.visible(name))
+            .collect();
+        visible.sort_unstable();
+        assert_eq!(visible.len(), 18, "{visible:?}");
+        assert!(visible.contains(&"vibe_assembly_tool_detail"));
+        assert!(!read_only.visible("vibe_assembly_patch_block"));
+        assert!(!read_only.visible("vibe_assembly_run_task"));
+        let allow = ToolVisibility::parse(Some(OsStr::new(
+            "vibe_assembly_judge_diff, vibe_assembly_tool_detail",
+        )))
+        .unwrap();
+        assert!(allow.visible("vibe_assembly_judge_diff"));
+        assert!(!allow.visible("vibe_assembly_list_blocks"));
+        for bad in [
+            "vibe_assembly_nope",
+            "vibe_assembly_judge_diff,,vibe_assembly_tool_detail",
+            "vibe_assembly_judge_diff,vibe_assembly_judge_diff",
+            "read_only,vibe_assembly_judge_diff",
+            "READ_ONLY",
+        ] {
+            let err = ToolVisibility::parse(Some(OsStr::new(bad)))
+                .expect_err("malformed filter must refuse");
+            assert!(err.contains(MCP_TOOLS_ENV), "{bad}: {err}");
+            assert!(err.contains("nothing was executed"), "{bad}: {err}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let err = ToolVisibility::parse(Some(OsStr::from_bytes(&[0xff])))
+                .expect_err("non-UTF8 filter must refuse");
+            assert!(err.contains("non-UTF8"), "{err}");
+        }
+    }
+
+    /// ADR-642: one predicate gates list, detail, and dispatch.
+    /// Before this wave a stated filter was ignored: all 31
+    /// tools listed and `vibe_assembly_patch_block` detail
+    /// loaded under `read_only`. Now hidden tools are unlisted,
+    /// undescribed, and uncallable, visible tools still work,
+    /// and no error surface names a hidden tool the caller did
+    /// not state. The default stays the full 31-tool catalog.
+    #[test]
+    fn mcp_hidden_tools_are_unlisted_undescribed_and_uncallable() {
+        let bare = mcp_bare_root("visibility");
+        let call = |visibility: &ToolVisibility, name: &str, arguments: Value| -> Value {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+            .to_string();
+            serde_json::from_str(
+                &handle_mcp_request_with(&req, &bare, visibility).expect("response"),
+            )
+            .unwrap()
+        };
+        let list = |visibility: &ToolVisibility| -> (String, Vec<String>) {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}
+            })
+            .to_string();
+            let raw = handle_mcp_request_with(&req, &bare, visibility).expect("list");
+            let resp: Value = serde_json::from_str(&raw).unwrap();
+            let names = resp["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect();
+            (raw, names)
+        };
+        let read_only = ToolVisibility::parse(Some(std::ffi::OsStr::new("read_only"))).unwrap();
+        let (filtered_raw, filtered) = list(&read_only);
+        assert_eq!(filtered.len(), 18, "{filtered:?}");
+        assert!(!filtered.iter().any(|n| n == "vibe_assembly_patch_block"));
+        let (default_raw, default) = list(&ToolVisibility::All);
+        assert_eq!(default.len(), 31);
+        assert!(
+            filtered_raw.len() < default_raw.len(),
+            "filtered {} !< default {}",
+            filtered_raw.len(),
+            default_raw.len()
+        );
+        // Detail refuses a hidden tool, serves a visible one.
+        let resp = call(
+            &read_only,
+            "vibe_assembly_tool_detail",
+            json!({ "tool": "vibe_assembly_patch_block" }),
+        );
+        assert_eq!(resp["error"]["data"]["kind"], "tool_hidden", "{resp}");
+        assert_eq!(resp["error"]["data"]["next_action"], "list_tools");
+        assert!(
+            resp["error"]["data"]["next_action_detail"]
+                .as_str()
+                .unwrap()
+                .contains(MCP_TOOLS_ENV),
+            "{resp}"
+        );
+        let resp = call(
+            &read_only,
+            "vibe_assembly_tool_detail",
+            json!({ "tool": "vibe_assembly_judge_diff" }),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        // Dispatch refuses before validation or workspace checks.
+        let resp = call(&read_only, "vibe_assembly_patch_block", json!({}));
+        assert_eq!(resp["error"]["data"]["kind"], "tool_hidden", "{resp}");
+        // A visible tool still executes.
+        let resp = call(
+            &read_only,
+            "vibe_assembly_judge_diff",
+            json!({ "diff": "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-pub fn a() {}\n+pub fn a() { }\n" }),
+        );
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        // Unknown-name errors state visible names only: a typo
+        // beside a hidden tool suggests and lists no hidden name.
+        let resp = call(&read_only, "vibe_assembly_patch_bloc", json!({}));
+        assert_eq!(resp["error"]["data"]["kind"], "unknown_tool", "{resp}");
+        let text = resp.to_string();
+        assert!(!text.contains("vibe_assembly_patch_block"), "{resp}");
+        assert!(!text.contains("vibe_assembly_run_task"), "{resp}");
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// ADR-642: an allowlist without `vibe_assembly_tool_detail`
+    /// hides detail itself, and no surface then prescribes
+    /// calling it: initialize instructions, argument refusals,
+    /// and unknown-tool refusals all stay inside the exposed set.
+    #[test]
+    fn mcp_allowlist_without_tool_detail_never_prescribes_it() {
+        let bare = mcp_bare_root("visibility-no-detail");
+        let visibility =
+            ToolVisibility::parse(Some(std::ffi::OsStr::new("vibe_assembly_judge_diff"))).unwrap();
+        let req = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+        })
+        .to_string();
+        let resp: Value = serde_json::from_str(
+            &handle_mcp_request_with(&req, &bare, &visibility).expect("initialize"),
+        )
+        .unwrap();
+        let instructions = resp["result"]["instructions"].as_str().unwrap();
+        assert!(
+            !instructions.contains("vibe_assembly_tool_detail"),
+            "{instructions}"
+        );
+        let call = |name: &str, arguments: Value| -> Value {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+            .to_string();
+            serde_json::from_str(
+                &handle_mcp_request_with(&req, &bare, &visibility).expect("response"),
+            )
+            .unwrap()
+        };
+        let resp = call(
+            "vibe_assembly_tool_detail",
+            json!({ "tool": "vibe_assembly_judge_diff" }),
+        );
+        assert_eq!(resp["error"]["data"]["kind"], "tool_hidden", "{resp}");
+        // A bad argument on the one visible tool refuses without
+        // prescribing the hidden detail tool.
+        let resp = call("vibe_assembly_judge_diff", json!({ "diff": 7 }));
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        assert!(
+            !resp.to_string().contains("vibe_assembly_tool_detail"),
+            "{resp}"
+        );
+        let resp = call("vibe_assembly_nope", json!({}));
+        assert_eq!(resp["error"]["data"]["kind"], "unknown_tool", "{resp}");
+        assert!(
+            !resp.to_string().contains("vibe_assembly_tool_detail"),
+            "{resp}"
+        );
+        assert!(
+            resp["error"]["data"]["fix"]
+                .as_str()
+                .unwrap()
+                .contains("vibe_assembly_judge_diff"),
+            "{resp}"
+        );
+        let _ = std::fs::remove_dir_all(&bare);
     }
 
     /// ADR-166: `tools/list` is a slim catalog under a byte
